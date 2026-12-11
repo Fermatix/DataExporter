@@ -1,23 +1,17 @@
-PYTHON ?= python3
+.DEFAULT_GOAL := export
+EXPORT_DIR ?= $(CURDIR)/exports
 
-.PHONY: export refresh test help
+.PHONY: export refresh full full-refresh help test mattermost mattermost-full mattermost-refresh mattermost-full-refresh mattermost-help
 
-export:
-	@$(PYTHON) jira_exporter.py
+full export refresh full-refresh help:
+	@$(MAKE) -C jira $@ EXPORT_DIR="$(abspath $(EXPORT_DIR))"
 
-refresh:
-	@$(PYTHON) jira_exporter.py --overwrite
+mattermost:
+	@$(MAKE) -C Matermost export EXPORT_DIR="$(abspath $(EXPORT_DIR))"
+
+mattermost-full mattermost-refresh mattermost-full-refresh mattermost-help:
+	@$(MAKE) -C Matermost $(@:mattermost-%=%) EXPORT_DIR="$(abspath $(EXPORT_DIR))"
 
 test:
-	@$(PYTHON) -m unittest discover -s tests -v
-
-help:
-	@$(PYTHON) jira_exporter.py --help
-
-.PHONY: full full-refresh
-
-full:
-	@$(PYTHON) jira_exporter.py --full
-
-full-refresh:
-	@$(PYTHON) jira_exporter.py --full --overwrite
+	@$(MAKE) -C jira test
+	@$(MAKE) -C Matermost test
