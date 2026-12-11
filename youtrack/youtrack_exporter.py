@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""Read-only, permission-scoped YouTrack REST export."""
+from __future__ import annotations
+
+import sys
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.parse import quote, unquote, urlsplit
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from service_export import ApiError, run_cli, segment
+if __package__:
+    from .yt_schema import Catalog
+else:
+    from yt_schema import Catalog
+
+
+BUNDLES = "admin/customFieldSettings/bundles/"
+CUSTOM_FIELDS = "admin/customFieldSettings/customFields"
+PROJECTS = "admin/projects"
+ROOTS = (
+    "issues", "articles", PROJECTS, "agiles", "users", "users/me", "groups", "roles", "assignedRoles",
+    "permissions", "admin/organizations", "issueLinkTypes", "savedQueries", "tags",
+    CUSTOM_FIELDS, "admin/customFieldSettings/types",
+    *(BUNDLES + name for name in ("build", "enum", "ownedField", "state", "user", "version")),
+    "admin/timeTrackingSettings", "admin/timeTrackingSettings/workTimeSettings",
+    "admin/timeTrackingSettings/workItemTypes",
+    *("admin/globalSettings/" + name for name in
+      ("appearanceSettings", "localeSettings", "notificationSettings", "restSettings", "systemSettings")),
+)
+CHILDREN = {
+    "issues": ("attachments", "comments", "customFields", "links", "sprints", "tags",
+               "timeTracking", "timeTracking/workItems", "vcsChanges"),
+    "articles": ("attachments", "comments", "childArticles", "tags"),
+    PROJECTS: ("customFields", "team", "team/groups", "team/ownUsers", "team/users",
+               "timeTrackingSettings", "timeTrackingSettings/workItemTypes"),
+    "agiles": ("sprints",), "groups": ("ownUsers", "subGroups", "users"),
+    "users": ("tags", "savedQueries", "profiles/general", "profiles/notifications",
+              "profiles/timetracking"),
+    CUSTOM_FIELDS: ("fieldDefaults", "instances"),
+    **{BUNDLES + n: ("values",) for n in ("build", "enum", "ownedField", "state", "version")},
+    BUNDLES + "user": ("aggregatedUsers", "individuals", "groups"),
+}
+# /activitiesPage requires explicit ActivityCategory IDs, even without a filter.
+ISSUE_CATEGORIES = (
+    "AttachmentsCategory", "AttachmentRenameCategory", "AttachmentRecognizedTextCategory",
+    "AttachmentVisibilityCategory", "CommentsCategory",
+    "CommentAttachmentsCategory", "CommentVisibilityCategory", "CommentTextCategory",
+    "CustomFieldCategory", "DescriptionCategory", "IssueCreatedCategory",
+    "IssueResolvedCategory", "LinksCategory", "ProjectCategory", "SprintCategory",
+    "SummaryCategory", "TagsCategory", "VcsChangeCategory", "IssueVisibilityCategory",
+    "VotersCategory", "TotalVotesCategory", "VcsChangeStateCategory", "PullRequestChangeCategory",
+)
+ARTICLE_CATEGORIES = ("ArticleCommentAttachmentsCategory", "ArticleTagsCategory")
+
+
+def identifier(row):
+    value = row.get("id")
+    if not isinstance(value, str) or not value or value in {".", ".."}:
+        raise ValueError("Missing or invalid YouTrack resource ID")
+    return value
+
+
+def objects(value, path):
+    if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+        raise ValueError(f"Expected an array of objects from {path}")
+    return value
+
+
+def pages(api, path, fields, note):
+    skip = 0
+    seen = set()
+    while True:
+        params = {"fields": fields, "$top": 100, "$skip": skip}
+        try:
+            response = api.get("api/" + path, params)
+        except ApiError as exc:
+            # Some projects have no startingNumber, although the schema marks
+            # it as non-null. YouTrack can return 500 for the entire page.
+            if exc.status != 500 or path != PROJECTS or "startingNumber" not in fields.split(","):
+                raise
+            fields = ",".join(k for k in fields.split(",") if k != "startingNumber")
+            response = api.get("api/" + path, {**params, "fields": fields})
+            note(f"{path}: omitted startingNumber from offset {skip} after HTTP 500")
+        batch = objects(response, path)
+        if not batch:
+            return
+        for row in batch:
+            key = row.get("id")
+            if key is not None and key in seen:
+                raise ValueError(f"Duplicate ID during pagination of {path}; retry on a stable instance")
+            if key is not None:
+                seen.add(key)
+            yield row
+        # The server can enforce a smaller page size than requested.
+        skip += len(batch)
+
+
+def history(api, path, fields, categories):
+    params = {"fields": f"activities({fields}),afterCursor,hasAfter",
+              "categories": ",".join(categories), "reverse": "false"}
+    seen = set()
+    while True:
+        page = api.get("api/" + path, params)
+        yield from objects(page["activities"], path)
+        if page["hasAfter"] is False:
+            return
+        cursor = page.get("afterCursor")
+        if page["hasAfter"] is not True or not isinstance(cursor, str) or not cursor or cursor in seen:
+            raise ValueError(f"Invalid or repeated activity cursor for {path}")
+        seen.add(cursor)
+        params["cursor"] = cursor
+
+
+def download_source(base_url, url):
+    """Return a service-relative path (including signature) or an explicit HTTPS URL."""
+    base, src = urlsplit(base_url), urlsplit(url)
+    if src.username is not None or src.password is not None or src.fragment or "\\" in url:
+        raise ValueError("Invalid attachment URL")
+    if src.scheme or src.netloc:
+        def origin(parts):
+            return parts.scheme, parts.hostname, parts.port or (443 if parts.scheme == "https" else 80)
+        if src.scheme not in {"https", "http"} or not src.hostname:
+            raise ValueError("Invalid absolute attachment URL")
+        if origin(base) != origin(src):
+            if src.scheme != "https":
+                raise ValueError("External attachment requires HTTPS")
+            return True, url
+    context = base.path.rstrip("/") + "/"
+    path = src.path
+    if path.startswith(context):
+        path = path[len(context):]
+    elif not src.netloc and path.startswith("/api/files/"):
+        path = path[1:]  # Some installations return a product-relative URL.
+    elif src.netloc or path.startswith("/"):
+        raise ValueError("Attachment outside configured YouTrack path")
+    if not path or path.startswith("/") or any(p in {".", ".."} for p in unquote(path).split("/")):
+        raise ValueError("Invalid attachment path")
+    return False, path + ("?" + src.query if src.query else "")
+
+
+class Export:
+    def __init__(self, api, out, catalog):
+        self.api, self.out, self.catalog = api, out, catalog
+
+    def available(self, template):
+        return self.catalog.supports(template)
+
+    def read(self, template, path, member, visit=None):
+        if not self.available(template):
+            return
+        fields, collection = self.catalog.response(template)
+        if template in {"issues/{id}/links/{issueLinkId}/issues", "articles/{id}/childArticles",
+                        "issues/{id}/sprints"}:
+            # Membership edges have full records in their own inventories.
+            fields = "id,$type"
+
+        def rows():
+            if collection:
+                records = pages(self.api, path, fields, self.out.note)
+            else:
+                record = self.api.get("api/" + path, {"fields": fields})
+                if not isinstance(record, dict):
+                    raise ValueError(f"Expected an object from {path}")
+                records = (record,)
+            for record in records:
+                if visit is not None:
+                    visit(record)
+                yield record
+        self.out.rows(member + ".jsonl", rows(), scope=path)
+
+    def activities(self, template, path, member, categories):
+        if self.available(template):
+            self.out.rows(member + ".jsonl",
+                          history(self.api, path, self.catalog.fields("ActivityItem"), categories),
+                          scope=path)
+
+    def attachment(self, record, directory, saved, no_url):
+        key = identifier(record)
+        if key in saved:
+            return
+        prefix = f"{directory}/files/{segment(key)}"
+        url = record.get("url")
+        if not url:
+            no_url.add(key)
+            return
+        try:
+            external, source = download_source(self.api.base_url, url)
+        except ValueError as exc:
+            self.out.note(f"{prefix}: {exc}")
+            return
+
+        def fetch(target):
+            download = self.api.external_download if external else self.api.download
+            count = download(source, target)
+            if isinstance(record.get("size"), int) and count != record["size"]:
+                raise ValueError(f"Attachment size mismatch at {prefix}: expected {record['size']}, got {count}")
+            return count
+
+        try:
+            self.out.file(prefix + "/" + segment(record.get("name") or "attachment"), fetch, scope=directory)
+        except ApiError as exc:
+            if exc.status not in (403, 404):
+                raise
+            self.out.note(f"{prefix}: download unavailable (HTTP {exc.status})")
+        saved.add(key)
+
+    def details(self, root, row):
+        key = identifier(row)
+        path = root + "/" + quote(key, safe="")
+        directory = root + "/" + segment(key)
+        template = root + "/{id}"
+        saved, no_url = set(), set()
+
+        def binary(item):
+            self.attachment(item, directory, saved, no_url)
+
+        def comment(item):
+            cid = identifier(item)
+            for att in item.get("attachments") or ():
+                binary(att)
+            self.read(template + "/comments/{" + ("issue" if root == "issues" else "article")
+                      + "CommentId}/reactions", path + "/comments/" + quote(cid, safe="") + "/reactions",
+                      directory + "/comments/" + segment(cid) + "/reactions")
+
+        def link(item):
+            lid = identifier(item)
+            self.read(template + "/links/{issueLinkId}/issues", path + "/links/" + quote(lid, safe="")
+                      + "/issues", directory + "/links/" + segment(lid) + "/issues")
+
+        for child in CHILDREN[root]:
+            handler = {"attachments": binary, "comments": comment, "links": link}.get(child)
+            self.read(template + "/" + child, path + "/" + child, directory + "/" + child, handler)
+        for missing in sorted(no_url - saved):
+            self.out.note(f"{directory}/files/{segment(missing)}: no download URL in attachment metadata")
+        if root == "issues":
+            self.activities(template + "/activitiesPage", path + "/activitiesPage",
+                            directory + "/activities", ISSUE_CATEGORIES)
+
+
+def export_fn(api, out, args):
+    schema = api.get("api/openapi.json")
+    catalog = Catalog(schema)
+    export = Export(api, out, catalog)
+    templates = set(ROOTS) | {"activitiesPage", "issues/{id}/activitiesPage",
+                              "issues/{id}/links/{issueLinkId}/issues",
+                              "issues/{id}/comments/{issueCommentId}/reactions",
+                              "articles/{id}/comments/{articleCommentId}/reactions"}
+    for root, children in CHILDREN.items():
+        templates.update(f"{root}/{{id}}/{child}" for child in children)
+    missing = sorted(t for t in templates if not export.available(t))
+    out.groups["youtrack_api"] = {"version": schema.get("info", {}).get("version"),
+                                  "issue_activity_categories": ISSUE_CATEGORIES,
+                                  "article_activity_categories": ARTICLE_CATEGORIES,
+                                  "not_advertised": missing}
+    if missing:
+        out.note("Endpoints absent from this installation's OpenAPI: " + ", ".join(missing))
+    if not export.available("issues"):
+        raise ValueError("The configured site does not advertise the YouTrack issues REST endpoint")
+    out.note("Visibility is limited to the token; pagination is not a point-in-time snapshot. "
+             "See the YouTrack README for omitted resources and embedded collection limits.")
+
+    # The producer pages inventories. Workers handle independent parents; no
+    # worker waits on another worker. Bound outstanding jobs and live records.
+    workers = max(1, args.workers)
+    pending = deque()
+    with ThreadPoolExecutor(max_workers=max(1, workers - 1)) as pool:
+        def submit(root, row):
+            if workers == 1:
+                export.details(root, row)
+            else:
+                pending.append(pool.submit(export.details, root, row))
+                if len(pending) >= 2 * workers:
+                    pending.popleft().result()
+
+        for root in ROOTS:
+            visit = (lambda row, r=root: submit(r, row)) if root in CHILDREN else None
+            export.read(root, root, root, visit)
+        export.activities("activitiesPage", "activitiesPage", "articles/activities", ARTICLE_CATEGORIES)
+        while pending:
+            pending.popleft().result()
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_cli("youtrack", export_fn))

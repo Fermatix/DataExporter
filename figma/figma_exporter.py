@@ -1,0 +1,236 @@
+"""Export Figma documents, rendered PNGs and image assets."""
+from __future__ import annotations
+
+from collections import deque
+import os
+from pathlib import Path
+import re
+import sys
+from urllib.parse import urlsplit
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from export_support import prefetch
+from service_export import ApiError, run_cli, segment
+
+
+def valid_key(raw):
+    if not isinstance(raw, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,160}", raw):
+        raise ValueError("Invalid Figma file, team or folder ID.")
+    return raw
+
+
+def file_key(raw):
+    if "://" not in raw:
+        return valid_key(raw)
+    url = urlsplit(raw)
+    parts = url.path.strip("/").split("/")
+    if url.scheme != "https" or url.hostname not in ("figma.com", "www.figma.com") or len(parts) < 2:
+        raise ValueError("Expected a Figma design link or file key.")
+    if parts[0] not in ("design","file","board","slides","proto","site","make","buzz","deck"):
+        raise ValueError("Unrecognized Figma file link.")
+    if len(parts) >= 4 and parts[2] == "branch":
+        return valid_key(parts[3])
+    return valid_key(parts[1])
+
+
+def configure(p):
+    for opt, env, desc in (("file","FIGMA_FILES","file keys or design URLs"),("team","FIGMA_TEAMS","team IDs"),
+                           ("folder","FIGMA_FOLDERS","folder IDs")):
+        p.add_argument("--"+opt, action="append", default=os.environ.get(env,"").split(),
+                       help=f"Repeat for multiple {desc}; or set {env} (space-separated).")
+    p.add_argument("--skip-version-documents", action="store_true",
+                   help="Save version metadata but skip downloading each historical JSON document.")
+
+
+def records(obj, field):
+    rows = obj.get(field)
+    if not isinstance(rows, list) or not all(isinstance(item, dict) for item in rows):
+        raise ValueError(f"Figma returned no valid {field} list.")
+    return rows
+
+
+def pages(api, path, prop, params=None):
+    seen = set()
+    link = path
+    while link:
+        page = api.get(link, params)
+        yield from records(page, prop)
+        pagination = page["pagination"]
+        link = pagination.get("next_page")
+        if link:
+            parsed = urlsplit(link)
+            if parsed.path != path or not parsed.query or link in seen:
+                raise ValueError("Invalid or repeated Figma pagination link.")
+            seen.add(link)
+        params = None
+
+
+def render_targets(doc):
+    for page in records(doc, "children"):
+        stack = [(node, True) for node in reversed(page.get("children", []))]
+        while stack:
+            node, top = stack.pop()
+            if top or node.get("exportSettings") or node.get("type") in ("FRAME","COMPONENT","COMPONENT_SET","SECTION","SLIDE"):
+                yield node
+            stack.extend((child, False) for child in reversed(node.get("children", [])))
+
+
+def _png(api, url, target):
+    size = api.external_download(url, target)
+    with target.open("rb") as f:
+        if f.read(8) != b"\x89PNG\r\n\x1a\n":
+            raise ValueError("Figma render was not a PNG.")
+    return size
+
+
+def export(api, out, args):
+    keys = list(map(file_key, args.file))
+    folders = deque(map(valid_key, args.folder))
+    if not (keys or folders or args.team):
+        if not sys.stdin.isatty():
+            raise ValueError("Supply --file, --team, --folder, or FIGMA_FILES/FIGMA_TEAMS/FIGMA_FOLDERS.")
+        keys.extend(map(file_key, input("Figma file URLs or keys (space-separated): ").split()))
+        if not keys:
+            raise ValueError("At least one Figma file or team is needed.")
+
+    for team in dict.fromkeys(map(valid_key, args.team)):
+        def roots():
+            try:
+                payload = api.get(f"/v2/teams/{team}/folders")
+            except ApiError as exc:
+                if exc.status not in (403,404):
+                    raise
+                out.note(f"Team {team}: folder discovery returned HTTP {exc.status}; tried legacy projects instead.")
+                for row in records(api.get(f"/v1/teams/{team}/projects"), "projects"):
+                    folders.append(valid_key(row["id"]))
+                    yield row
+            else:
+                for row in records(payload, "folders"):
+                    folders.append(valid_key(row["id"]))
+                    yield row
+        out.rows(f"teams/{segment(team)}/folders.jsonl", roots(), scope=team)
+    visited = set()
+    while folders:
+        folder = folders.popleft()
+        if folder in visited:
+            continue
+        visited.add(folder)
+        base = f"/v2/folders/{folder}"
+        prefix = f"folders/{segment(folder)}"
+        def children():
+            for row in records(api.get(base+"/folders"), "folders"):
+                folders.append(valid_key(row["id"]))
+                yield row
+        out.rows(prefix+"/children.jsonl", children(), scope=folder)
+        out.rows(prefix+"/meta.jsonl", (api.get(base+"/meta") for _ in (0,)), scope=folder)
+        def files():
+            try:
+                listing = api.get(base+"/files", {"branch_data":"true"})
+            except ApiError as exc:
+                if exc.status not in (403,404):
+                    raise
+                out.note(f"Folder {folder}: file listing returned HTTP {exc.status}; tried legacy project files.")
+                listing = api.get(f"/v1/projects/{folder}/files", {"branch_data":"true"})
+            for row in records(listing, "files"):
+                keys.append(valid_key(row["key"]))
+                keys.extend(valid_key(item["key"]) for item in row.get("branches") or [])
+                yield row
+        out.rows(prefix+"/files.jsonl", files(), scope=folder)
+
+    def one_file(key):
+        prefix = f"files/{segment(key)}/"
+        path = f"/v1/files/{key}"
+        branches = []
+        stats = {"render_targets":0, "null_renders":0}
+        out.groups[key] = stats
+        def rows(name, it):
+            return out.rows(prefix+name+".jsonl", it, scope=key)
+        def one(name, fn):
+            return rows(name, (fn() for _ in (0,)))
+        current = {}
+        def document():
+            params = {"geometry":"paths","plugin_data":"shared","branch_data":"true"}
+            try:
+                data = api.get(path, params)
+            except ApiError as exc:
+                if exc.status not in (400,413):
+                    raise
+                del params["geometry"]
+                data = api.get(path, params)
+                out.note(f"{key}: full geometry rejected (HTTP {exc.status}); saved document without vector paths.")
+            if not isinstance(data.get("document"),dict):
+                raise ValueError("Figma returned no document.")
+            current.update(data)
+            branches.extend(valid_key(item["key"]) for item in data.get("branches") or [])
+            return data
+        one("document", document)
+        if current:
+            stats["name"] = current.get("name")
+            stats["version"] = current.get("version")
+            stats["editor_type"] = current.get("editorType")
+            if current.get("thumbnailUrl"):
+                out.file(prefix+"thumbnail", lambda target:api.external_download(current["thumbnailUrl"], target), scope=key)
+            nodes = list(render_targets(current["document"]))
+            stats["render_targets"] = len(nodes)
+            def renders():
+                for offset in range(0,len(nodes),40):
+                    batch = nodes[offset:offset+40]
+                    params = {"format":"png","scale":1,"ids":",".join(n["id"] for n in batch)}
+                    if current.get("version"):
+                        params["version"] = current["version"]
+                    images = api.get("/v1/images/"+key, params)["images"]
+                    for n in batch:
+                        node_id = n["id"]
+                        url = images[node_id]
+                        member = prefix+"png/"+segment(node_id)+".png" if url else None
+                        if member:
+                            out.file(member, lambda t: _png(api, url, t), scope=key)
+                        else:
+                            stats["null_renders"] += 1
+                        yield dict(node_id=node_id, name=n.get("name"), type=n.get("type"), requested_path=member)
+            rows("renders", renders())
+            current.clear()
+        def fills():
+            images = api.get(path+"/images")["meta"]["images"]
+            for ref, url in images.items():
+                member = prefix+"fills/"+segment(ref) if url else None
+                if member:
+                    out.file(member, lambda t:api.external_download(url,t), scope=key)
+                yield dict(image_ref=ref, requested_path=member)
+        rows("fills", fills())
+        def comments():
+            for comment in records(api.get(path+"/comments"),"comments"):
+                cid = valid_key(comment["id"])
+                rows("reactions/"+segment(cid), pages(api, path+"/comments/"+cid+"/reactions","reactions"))
+                yield comment
+        rows("comments", comments())
+        for name in ("meta","components","component_sets","styles","variables/local","variables/published","dev_resources"):
+            one(name, lambda:api.get(path+"/"+name))
+        def versions():
+            seen_versions = set()
+            for item in pages(api,path+"/versions","versions",{"page_size":50}):
+                ver = valid_key(item["id"])
+                if ver in seen_versions:
+                    raise ValueError("Figma repeated a version ID.")
+                seen_versions.add(ver)
+                if not args.skip_version_documents:
+                    one("versions/"+segment(ver), lambda:api.get(path, {"version":ver,"geometry":"paths","plugin_data":"shared"}))
+                yield item
+        rows("versions", versions())
+        return branches
+
+    seen_files = set()
+    while batch := sorted(set(keys)-seen_files):
+        keys = []
+        seen_files.update(batch)
+        with prefetch(one_file, batch, args.workers) as result:
+            for branches in result:
+                keys.extend(branches)
+    out.note("PNG: top-level objects, nested frames/components/sections/slides and nodes with export settings, at 1x. Null renders are counted per file.")
+    out.note("Private plugin data and undiscovered teams/drafts are outside scope. Assets and comments can change during export.")
+    if args.skip_version_documents:
+        out.note("Historical document downloads disabled; version metadata only.")
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_cli("figma", export, configure=configure))

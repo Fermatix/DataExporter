@@ -1,0 +1,48 @@
+# YouTrack exporter
+
+Export the data visible to a YouTrack account into a ZIP containing JSON Lines and original attachment files. The exporter uses Python 3.10+ and the standard library. It makes GET requests to the official YouTrack REST API and uses the repository's shared `service_export.py` for authentication, transport, and archive writing.
+
+## Run
+
+Create a permanent token in your YouTrack profile with the **YouTrack** service scope. Its permissions are those of its owner. Choose an account that can read the projects, private issues, comments, articles, and work items you intend to export. Access to users, memberships, role assignments, and administration settings can require additional permissions.
+
+From the repository root:
+
+```sh
+export YOUTRACK_URL='https://example.youtrack.cloud'
+# Set YOUTRACK_TOKEN in the environment, or enter it at the hidden interactive prompt.
+python3 youtrack/youtrack_exporter.py --output exports/youtrack.zip --workers 4
+```
+
+For a server under a context path, set the site URL to e.g. `https://tracker.example.org/youtrack`. **Do not append `/api`.** The shared CLI sends `YOUTRACK_TOKEN` as a Bearer token. Use `--url` to override the site URL and `--overwrite` to replace an archive. Unattended runs need both settings. The installed version must serve `<site>/api/openapi.json`; this lets the exporter select fields and resources advertised by that server.
+
+## What is in the ZIP?
+
+Each JSONL line is the API object as returned, including nulls, unknown response properties, nested values, and type discriminators. Singleton reads have one line. The exporter requests explicit fields because YouTrack normally returns only an identifier when fields are omitted. Parent IDs live in the paths, so the exporter does not inject synthetic fields into the records.
+
+| Path or group | Contents |
+| --- | --- |
+| `issues.jsonl`, `issues/<id>/` | Issues, text and descriptions, visible voters/watchers, visibility, custom field values, comments and reactions, links and their paginated target IDs, sprint membership, tags, time tracking and work items, VCS changes, issue history, and attachments. |
+| `articles.jsonl`, `articles/<id>/` | Knowledge base content, parent and child relationships, comments and reactions, tags, and attachments. `articles/activities.jsonl` contains the global activity feed filtered to the documented article tag and comment attachment categories. The API does not expose a complete article revision history. |
+| `admin/projects*`, `admin/customFieldSettings/`, `admin/timeTrackingSettings*` | Projects, teams and memberships, project field instances, defaults, field types, build/enum/owned/state/user/version bundles and their members, time tracking configuration and work item types. |
+| `agiles*`, `issueLinkTypes.jsonl`, `tags.jsonl`, `savedQueries.jsonl` | Boards and their configuration, sprints, link types, tags and saved search definitions. |
+| `users*`, `groups*`, `roles.jsonl`, `assignedRoles.jsonl`, `permissions.jsonl` | Visible directory records, current account, user preferences, personal tags and searches, group memberships, roles and grants, when advertised by the installation. |
+| `admin/organizations.jsonl`, `admin/globalSettings/` | Organizations and visible appearance, locale, notification, REST, and system settings. |
+| `report.json`, `report.txt` | Counts, read outcomes, partial or unavailable resources, notes for missing files, API version, and endpoint templates the server did not advertise. |
+
+For example, join an issue in `issues.jsonl` to `issues/<id>/comments.jsonl` using its database `id`, not the display key `idReadable`. Attachments are stored in the issue or article's `files/<attachment-id>/<safe-name>` directory. Metadata retains the original name and URL. Files referenced only by comments are also downloaded; repeated references within one parent reuse the same binary. A byte count differing from the attachment metadata fails the export. Same-site downloads use the shared authenticated client; an explicit external HTTPS URL or a redirect to a public HTTPS CDN is fetched without the YouTrack token. Treat the archive as sensitive: records can include private text, email addresses, and signed URLs.
+
+## Reading the coverage report
+
+- Collections use `$skip` and `$top` until an empty response, including when a server returns short pages. Activity feeds instead follow `afterCursor` while `hasAfter` is true. Independent parent reads can run concurrently. This is a live export: changing records can move between pages, and the API does not expose a count of hidden items. A repeated collection ID or a stuck history cursor fails the run.
+- A successful ZIP can contain gaps. Check `report.json` for individual read outcomes, including partial collections, inaccessible files, and missing endpoints. An empty successful page does not prove that the account could see every object. If a server fails to read the documented project `startingNumber` field, the exporter retries the page without it and notes the omission.
+- The exporter pages child collections separately where the API provides a route. Relationships are represented by IDs or short references; it does not recursively copy entire object graphs. Collections available only as embedded fields (for example watchers or board settings) are limited to what YouTrack returns. Custom values and activity payloads have explicit projections for their different object types. History contains visible events in the requested categories, not a reconstruction of every past object state or every future category.
+- Attachment bytes come from the API-provided download URL. Removed, hidden, or unavailable files may have metadata only. Thumbnails, avatars, links in Markdown, and external VCS content are not crawled. Inline base64 duplicates, license keys, and SSL key material are excluded from field selections.
+- This is not a restorable YouTrack database backup. It does not retrieve server backups, Hub-only administration data, credentials, workflow source, apps, dashboards, mailboxes, or drafts/deleted content not exposed by the listed API resources. Saved search definitions are exported without running every search. An older installation without the OpenAPI description cannot run this exporter.
+
+## JetBrains API references
+
+- [REST API reference and installation-specific OpenAPI specification](https://www.jetbrains.com/help/youtrack/devportal/youtrack-openapi-specification.html)
+- [Permanent token authentication](https://www.jetbrains.com/help/youtrack/devportal/authentication-with-permanent-token.html) and [field selection](https://www.jetbrains.com/help/youtrack/devportal/api-fields-syntax.html)
+- [General pagination](https://www.jetbrains.com/help/youtrack/devportal/api-concept-pagination.html), [activity cursors](https://www.jetbrains.com/help/youtrack/devportal/operations-api-activitiesPage.html), and [activity categories](https://www.jetbrains.com/help/youtrack/devportal/api-entity-ActivityCategory.html)
+- [Issue resources](https://www.jetbrains.com/help/youtrack/devportal/resource-api-issues.html), [article resources](https://www.jetbrains.com/help/youtrack/devportal/resource-api-articles.html), and [issue attachment attributes](https://www.jetbrains.com/help/youtrack/devportal/api-entity-IssueAttachment.html)

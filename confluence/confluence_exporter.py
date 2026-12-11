@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Read visible Confluence Cloud data using the v2 and supported v1 REST APIs."""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from pathlib import Path
+import sys
+from urllib.parse import quote, urlsplit
+
+# The root Makefile executes this file directly.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from service_export import ApiError, run_cli, segment
+from confluence.confluence_reads import Jobs, pages
+
+
+STORAGE = {"body-format": "storage"}
+SPACE = {"description-format": "plain", "include-icon": "true"}
+COMMENTS = ("footer-comments", "inline-comments")
+TEXT = ("pages", "blogposts", *COMMENTS)
+TREE = {"page": "pages", "folder": "folders", "whiteboard": "whiteboards",
+        "database": "databases", "embed": "embeds"}
+
+
+def component(value):
+    """IDs in API paths are URL components; ZIP names independently use segment()."""
+    return quote(str(value), safe="")
+
+
+class Export:
+    def __init__(self, api, out, args, jobs):
+        self.api, self.out, self.args, self.jobs = api, out, args, jobs
+        self.context = "" if urlsplit(api.base_url).path.rstrip("/").endswith("/wiki") else "wiki/"
+        self.v1 = self.context + "rest/api/"
+        self.v2 = self.context + "api/v2/"
+        self.roles = False
+        self.unknown_types = set()
+
+    def many(self, name, path, params=None, *, visit=None, scope=None, offset=False):
+        def read():
+            for item in pages(self.api, path, params, offset=offset):
+                if visit:
+                    visit(item)
+                yield item
+        return self.out.rows(name + ".jsonl", read(), scope=scope)
+
+    def one(self, name, path, params=None, *, scope=None):
+        value = None
+
+        def read():
+            nonlocal value
+            value = self.api.get(path, params)
+            if not isinstance(value, dict):
+                raise ValueError(f"{path}: expected an object")
+            yield value
+
+        self.out.rows(name + ".jsonl", read(), scope=scope)
+        return value
+
+    def array(self, name, path, *, scope=None):
+        def read():
+            items = self.api.get(path)
+            if not isinstance(items, list):
+                raise ValueError(f"{path}: expected an array")
+            yield from items
+        self.out.rows(name + ".jsonl", read(), scope=scope)
+
+    def discover(self, kind):
+        return lambda row: self.jobs.add(kind, row)
+
+    def tree_child(self, row):
+        if row["type"] in TREE:
+            self.jobs.add(TREE[row["type"]], row)
+        else:
+            self.out.note(f"Tree child {row['id']}: no detail reader for {row['type']}.")
+
+    def search_result(self, row):
+        item = row.get("content") or {}
+        kind = item.get("type")
+        if kind in TREE:
+            self.jobs.add(TREE[kind], item)
+        elif kind and ":" in kind:  # Connect and Forge custom types have namespaced keys.
+            self.jobs.add("custom-content", item)
+        elif kind and kind not in self.unknown_types:
+            self.unknown_types.add(kind)
+            self.out.note(f"Search results retained for type {kind}; no dedicated detail reader.")
+
+    def templates(self, name, scope=None, key=None):
+        params = {"expand": "body.storage"}
+        if key:
+            params["spaceKey"] = key
+        for kind in ("blueprint", "page"):
+            self.many(f"{name}/templates/{kind}", self.v1 + "template/" + kind, params,
+                      offset=True, scope=scope)
+
+    def inventory(self):
+        for kind, params in [
+            ("pages", STORAGE), ("blogposts", STORAGE), ("attachments", {}),
+            *((c, STORAGE) for c in COMMENTS),
+            ("tasks", {**STORAGE, "include-blank-tasks": "true"}), ("labels", {}),
+        ]:
+            self.many("inventory/" + kind, self.v2 + kind, params,
+                      visit=None if kind in ("labels", "tasks") else self.discover(kind))
+        for status in ("current", "archived"):
+            self.many("inventory/spaces-" + status, self.v2 + "spaces", {**SPACE, "status": status},
+                      visit=self.discover("spaces"))
+        self.many("inventory/other-content", self.v1 + "search", {
+            "cql": "type NOT IN (page, blogpost, attachment, comment)",
+            "includeArchivedSpaces": "true",
+        }, visit=self.search_result)
+        for key in dict.fromkeys(self.args.custom_content_type):
+            self.many("inventory/custom/" + segment(key), self.v2 + "custom-content", {"type": key},
+                      visit=self.discover("custom-content"))
+        self.many("site/groups", self.v1 + "group", offset=True, visit=self.discover("groups"))
+        self.many("site/audit", self.v1 + "audit", offset=True)
+        for path in ("settings/systemInfo", "settings/lookandfeel", "user/current", "audit/retention"):
+            self.one("site/" + path, self.v1 + path)
+        self.array("site/content-states", self.v1 + "content-states")
+        self.templates("site")
+        mode = self.one("site/space-role-mode", self.v2 + "space-role-mode")
+        self.roles = bool(mode and mode.get("mode") in ("ROLES", "ROLES_TRANSITION"))
+        if self.roles:
+            for path in ("space-roles", "space-permissions"):
+                self.many("site/" + path, self.v2 + path)
+
+    def file_link(self, url, target):
+        # Space icons and parentless attachments can supply a site-context link.
+        base = urlsplit(self.api.base_url)
+        link = urlsplit(url)
+        if link.netloc:
+            if link.scheme != "https":
+                raise ValueError("Expected an HTTPS asset link")
+            if link.netloc.lower() != base.netloc.lower():
+                return self.api.external_download(url, target)
+            if (not base.path.rstrip("/") or
+                    link.path.startswith(base.path.rstrip("/") + "/")):
+                return self.api.download(url, target)
+        elif link.scheme:
+            raise ValueError("Unexpected asset link scheme")
+        path = link.path.removeprefix("/wiki/").lstrip("/")
+        return self.api.download(self.context + path + ("?" + link.query if link.query else ""), target)
+
+    def space(self, row, name, route, scope):
+        detail = self.one(name + "/detail", route, SPACE, scope=scope) or row
+        for kind in ("pages", "blogposts"):
+            self.many(name + "/" + kind, route + "/" + kind, scope=scope, visit=self.discover(kind))
+        for path in ("properties", "labels", "permissions", "content/labels"):
+            self.many(name + "/" + path, route + "/" + path, scope=scope)
+        if self.roles:
+            self.many(name + "/role-assignments", route + "/role-assignments", scope=scope)
+        self.one(name + "/operations", route + "/operations", scope=scope)
+        key = detail.get("key") or row.get("key")
+        if key:
+            self.templates(name, scope, key)
+            space_route = self.v1 + "space/" + component(key)
+            self.one(name + "/settings", space_route + "/settings", scope=scope)
+            self.one(name + "/state-settings", space_route + "/state/settings", scope=scope)
+            self.array(name + "/suggested-states", space_route + "/state", scope=scope)
+        icon = detail.get("icon") or {}
+        link = icon.get("apiDownloadLink") or icon.get("path")
+        if link and not self.args.skip_binaries:
+            self.out.file(name + "/icon", lambda target: self.file_link(link, target), scope=scope)
+        self.out.groups[scope] = {k: detail[k] for k in ("key", "name", "status") if k in detail}
+
+    def attachment_file(self, row, name, scope, version, current):
+        if self.args.skip_binaries:
+            return
+        parent = next((row[k] for k in ("pageId", "blogPostId", "customContentId") if row.get(k)), None)
+        link = row.get("downloadLink") or (row.get("_links") or {}).get("download")
+        if not parent and not (current and link):
+            self.out.note(f"{scope}: no documented download route for version {version}.")
+            return
+
+        def fetch(target):
+            if parent:
+                path = (self.v1 + "content/" + component(parent) + "/child/attachment/" +
+                        component(row["id"]) + "/download")
+                params = {"version": version} if version is not None else {}
+                if row.get("status"):
+                    params["status"] = row["status"]
+                try:
+                    size = self.api.download(path, target, params)
+                except ApiError as exc:
+                    if exc.status not in (403, 404) or not (current and link):
+                        raise
+                    size = self.file_link(link, target)
+            else:
+                size = self.file_link(link, target)
+            if current and row.get("fileSize") is not None and size != row["fileSize"]:
+                raise ValueError(f"{scope}: downloaded size differs from attachment metadata")
+            return size
+
+        filename = segment(row.get("title") or "content")
+        self.out.file(f"{name}/files/{segment(version or 'current')}/{filename}", fetch, scope=scope)
+
+    def content(self, kind, row, name, route, scope):
+        custom = kind == "custom-content"
+        attachment = kind == "attachments"
+        params = dict(STORAGE) if kind in TEXT or custom else {}
+        if kind in ("pages", "blogposts") and row.get("status"):
+            params["status"] = row["status"]
+        if kind not in COMMENTS:
+            params["include-collaborators"] = "true"
+
+        # App content can use a raw body instead of Confluence storage.
+        if custom:
+            def get_custom():
+                nonlocal params, detail
+                try:
+                    detail = self.api.get(route, params)
+                except ApiError as exc:
+                    if exc.status != 400:
+                        raise
+                if detail is None or not (detail.get("body") or {}).get("storage"):
+                    params["body-format"] = "raw"
+                    detail = self.api.get(route, params)
+                yield detail
+            detail = None
+            self.out.rows(name + "/detail.jsonl", get_custom(), scope=scope)
+        else:
+            detail = self.one(name + "/detail", route, params, scope=scope)
+        record = {**row, **(detail or {})}
+        prop = self.v2 + "comments/" + component(row["id"]) if kind in COMMENTS else route
+        self.many(name + "/properties", prop + "/properties", scope=scope)
+        self.one(name + "/operations", route + "/operations", scope=scope)
+        if kind in ("pages", "blogposts", "attachments", "custom-content"):
+            self.many(name + "/labels", route + "/labels", scope=scope)
+        if kind in TEXT:
+            self.many(name + "/likes/users", route + "/likes/users", scope=scope)
+            self.one(name + "/likes/count", route + "/likes/count", scope=scope)
+        if kind in (*TREE.values(), "blogposts") and kind != "embeds":
+            self.many(name + "/permissions", route + "/permissions", scope=scope)
+            self.one(name + "/restriction-state", route + "/restriction-state", scope=scope)
+        if kind in ("pages", "blogposts"):
+            state_params = {"status": row["status"]} if row.get("status") in ("current", "archived") else {}
+            self.one(name + "/state", self.v1 + "content/" + component(row["id"]) + "/state",
+                     state_params, scope=scope)
+        if kind in ("pages", "blogposts", "custom-content"):
+            self.many(name + "/attachments", route + "/attachments", scope=scope,
+                      visit=self.discover("attachments"))
+        if kind in TREE.values():
+            self.many(name + "/direct-children", route + "/direct-children", scope=scope,
+                      visit=self.tree_child)
+        if kind == "databases":
+            for path in ("fields", "views", "entries"):
+                self.many(name + "/" + path, route + "/" + path, scope=scope)
+        if custom:
+            self.many(name + "/children", route + "/children", scope=scope, visit=self.discover(kind))
+        if kind in COMMENTS:
+            self.many(name + "/children", route + "/children", STORAGE, scope=scope,
+                      visit=self.discover(kind))
+        if kind in ("pages", "blogposts", "attachments", "custom-content"):
+            for c in COMMENTS if kind in ("pages", "blogposts") else COMMENTS[:1]:
+                self.many(name + "/" + c, route + "/" + c, STORAGE, scope=scope, visit=self.discover(c))
+        if kind in TEXT or custom or attachment:
+            self.history(kind, record, name, route, scope, params.get("body-format"))
+
+    def history(self, kind, row, name, route, scope, fmt):
+        attachment = kind == "attachments"
+        current = (row.get("version") or {}).get("number")
+        if attachment:
+            self.attachment_file(row, name, scope, current, True)
+        params = {"body-format": fmt} if fmt else {}
+        seen = set()
+
+        def version(item):
+            number = item["number"]
+            if number in seen:
+                return
+            seen.add(number)
+            stem = name + "/versions/" + segment(number)
+            self.one(stem + "/detail", route + "/versions/" + component(number), scope=scope)
+            if attachment:
+                if number != current:
+                    self.attachment_file(row, name, scope, number, False)
+            else:
+                key = {"pages": "page", "blogposts": "blogpost", "custom-content": "custom"}.get(kind, "comment")
+                if "value" not in (((item.get(key) or {}).get("body") or {}).get(fmt) or {}):
+                    content = self.one(stem + "/content", route, {**params, "version": number}, scope=scope)
+                    if content is not None and "value" not in ((content.get("body") or {}).get(fmt) or {}):
+                        self.out.note(f"{scope}: version {number} returned without a {fmt} body.")
+
+        self.many(name + "/versions", route + "/versions", params, scope=scope, visit=version)
+
+    def process(self, job):
+        kind, row = job
+        name = f"{kind}/{segment(row['id'])}"
+        route = self.v2 + kind + "/" + component(row["id"])
+        if kind == "groups":
+            self.many(name + "/members", self.v1 + "group/" + component(row["id"]) + "/membersByGroupId",
+                      offset=True, scope=name)
+        elif kind == "spaces":
+            self.space(row, name, route, name)
+        else:
+            self.content(kind, row, name, route, name)
+
+
+def export_fn(api, out, args):
+    out.note("Visible live data only. Private drafts, trash, deleted data, hidden content and "
+             "app internals are not inventoried. Search indexing and concurrent edits can leave gaps.")
+    if args.skip_binaries:
+        out.note("Attachment binaries and space icons skipped by request.")
+    with closing(Jobs(out.tmp / "confluence-jobs.sqlite")) as jobs:
+        export = Export(api, out, args, jobs)
+        export.inventory()
+        with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            while batch := jobs.take(4 * args.workers):
+                for _ in pool.map(export.process, batch):
+                    pass
+
+
+def configure(parser):
+    parser.add_argument("--skip-binaries", action="store_true", help="Skip attachment files and space icons")
+    parser.add_argument("--custom-content-type", action="append", default=[], metavar="KEY",
+                        help="Also enumerate this app content type directly (repeatable)")
+
+
+if __name__ == "__main__":
+    sys.exit(run_cli("confluence", export_fn, configure=configure))
