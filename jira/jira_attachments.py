@@ -19,7 +19,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlsplit
 from urllib.request import Request
 
-from jira_errors import ExportError
+from jira_errors import ExportError, JiraHTTPError
 
 if TYPE_CHECKING:
     from jira_exporter import JiraClient
@@ -108,7 +108,7 @@ def _download(client: JiraClient, url: str, size: int, output: BinaryIO) -> None
         request.add_unredirected_header("Authorization", client.authorization)
         headers = None
         try:
-            with client.opener.open(request, timeout=client.timeout) as response:
+            with client.network_slots, client.opener.open(request, timeout=client.timeout) as response:
                 if response.status != 200 or response.headers.get("Content-Range") is not None:
                     raise ExportError("Jira не вернула полное содержимое вложения (HTTP 200).")
                 length = response.headers.get("Content-Length")
@@ -130,7 +130,7 @@ def _download(client: JiraClient, url: str, size: int, output: BinaryIO) -> None
         except HTTPError as exc:
             with exc:
                 if exc.code not in _RETRYABLE or attempt == client.retries:
-                    raise ExportError(f"Не удалось скачать вложение: HTTP {exc.code}.") from None
+                    raise JiraHTTPError(exc.code, f"Не удалось скачать вложение: HTTP {exc.code}.") from None
                 headers = exc.headers
         except (URLError, OSError, HTTPException) as exc:
             if isinstance(getattr(exc, "reason", exc), ssl.SSLCertVerificationError):
@@ -140,7 +140,7 @@ def _download(client: JiraClient, url: str, size: int, output: BinaryIO) -> None
         time.sleep(client._retry_delay(headers, attempt))
 
 
-def save_attachments(client: JiraClient, issue: dict[str, Any], staging: Path) -> None:
+def save_attachments(client: JiraClient, issue: dict[str, Any], staging: Path, skipped=None) -> None:
     """Download all visible attachments; publish relative POSIX paths only on success.
 
     staging is an existing private export directory. The caller owns the files
@@ -155,7 +155,13 @@ def save_attachments(client: JiraClient, issue: dict[str, Any], staging: Path) -
         return
     cloud = client.detect_type() == "cloud"
     if items is None:
-        items = _lookup(client, issue, "3" if cloud else "2")
+        try:
+            items = _lookup(client, issue, "3" if cloud else "2")
+        except JiraHTTPError as exc:
+            if skipped is None or exc.status not in (403, 404):
+                raise
+            skipped.append({"resource": "attachment_list", "status": exc.status})
+            return
     if not isinstance(items, list):
         raise ExportError("Поле attachment не содержит списка вложений Jira.")
 
@@ -185,7 +191,14 @@ def save_attachments(client: JiraClient, issue: dict[str, Any], staging: Path) -
                 path = directory / _member_name(identifier, item.get("filename"))
                 with path.open("xb") as output:
                     cleanup.callback(path.unlink, missing_ok=True)
-                    _download(client, url, size, output)
+                    try:
+                        _download(client, url, size, output)
+                    except JiraHTTPError as exc:
+                        if skipped is None or exc.status not in (403, 404):
+                            raise
+                        skipped.append({"resource": "attachment", "id": identifier, "status": exc.status})
+                        item.pop("archivePath", None)
+                        continue
                 saved.append((item, path.relative_to(staging).as_posix()))
             for item, relative in saved:
                 item["archivePath"] = relative

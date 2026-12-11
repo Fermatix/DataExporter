@@ -17,10 +17,12 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import ssl
 import sys
 import tempfile
 import time
+from threading import BoundedSemaphore
 from typing import Any, Iterator
 from zipfile import ZIP_DEFLATED, ZipFile
 from urllib.error import HTTPError, URLError
@@ -30,7 +32,11 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from jira_attachments import save_attachments
 from jira_details import enrich_issue
-from jira_errors import ExportError
+from jira_errors import ExportError, JiraHTTPError
+from jira_inventory import JiraInventory
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from export_support import DEFAULT_WORKERS, Report, prefetch, worker_count
 
 
 CSV_FIELDS = (
@@ -82,6 +88,8 @@ class JiraClient:
         self.timeout = timeout
         self.retries = retries
         self.page_size = page_size
+        self.network_slots = BoundedSemaphore(1)
+        self.search_checks = {}
         self.opener = build_opener(NoRedirects())
         if not token:
             raise ExportError("Не задан токен Jira. Используйте JIRA_TOKEN или введите его при запуске.")
@@ -123,11 +131,11 @@ class JiraClient:
             req = Request(
                 self.api_url + path, data=data,
                 headers={"Authorization": self.authorization, "Accept": "application/json",
-                         "Content-Type": "application/json", "User-Agent": "JiraExporter/1.0"},
+                         "Content-Type": "application/json", "User-Agent": "DataExporter/1.0"},
                 method="POST" if payload is not None else "GET",
             )
             try:
-                with self.opener.open(req, timeout=self.timeout) as response:
+                with self.network_slots, self.opener.open(req, timeout=self.timeout) as response:
                     body = response.read()
                 result = json.loads(body)
                 if not isinstance(result, list if expect_list else dict):
@@ -142,7 +150,7 @@ class JiraClient:
                     continue
                 message = self._http_error(exc)
                 exc.close()
-                raise ExportError(message) from None
+                raise JiraHTTPError(exc.code, message) from None
             except (URLError, OSError, HTTPException) as exc:
                 reason = getattr(exc, "reason", exc)
                 if isinstance(reason, ssl.SSLCertVerificationError):
@@ -232,6 +240,8 @@ class JiraClient:
             for issue in self.issues(project_jql(key), fields):
                 count += 1
                 yield issue
+        except JiraHTTPError as exc:
+            raise JiraHTTPError(exc.status, f"Проект {key}: {exc}") from None
         except ExportError as exc:
             raise ExportError(f"Проект {key}: {exc}") from None
         print(f"Проект {key}: задач {count}.", file=sys.stderr)
@@ -241,6 +251,8 @@ class JiraClient:
         start = 0
         token = None
         seen_tokens: set[str] = set()
+        expected_total = None
+        received = 0
         while True:
             payload: dict[str, Any] = {"jql": jql, "fields": fields, "maxResults": self.page_size}
             if jira_type == "cloud":
@@ -254,6 +266,7 @@ class JiraClient:
             batch = page.get("issues")
             if not isinstance(batch, list) or any(not isinstance(issue, dict) for issue in batch):
                 raise ExportError("Ответ Jira не содержит корректного списка issues.")
+            received += len(batch)
             yield from batch
             if jira_type == "cloud":
                 if page.get("isLast") is True:
@@ -270,6 +283,10 @@ class JiraClient:
                 total = page.get("total")
                 if total is not None and (not isinstance(total, int) or isinstance(total, bool) or total < 0):
                     raise ExportError("Ответ поиска Jira не содержит корректного total.")
+                if total is not None:
+                    if (expected_total is not None and total != expected_total) or received > total:
+                        raise ExportError("Количество задач не совпадает с total Jira. Повторите выгрузку.")
+                    expected_total = total
                 returned_start = page.get("startAt", start)
                 if not isinstance(returned_start, int) or isinstance(returned_start, bool) or returned_start != start:
                     raise ExportError("Jira вернула неожиданный startAt; выгрузка прервана, чтобы не пропустить задачи.")
@@ -280,6 +297,11 @@ class JiraClient:
                     if total is None:
                         break
                     raise ExportError("Jira вернула пустую страницу до завершения выгрузки. Повторите запрос.")
+
+        if expected_total is not None and received != expected_total:
+            raise ExportError("Получены не все задачи, указанные в total Jira.")
+        self.search_checks[jql] = {"rows": received, "server_total": expected_total,
+                                   "check": "matched_total" if expected_total is not None else "pagination_only"}
 
 
 def project_jql(key: str) -> str:
@@ -382,22 +404,53 @@ def issue_project(issue: dict[str, Any]) -> str:
     return key
 
 
-def archive_issue_details(client: JiraClient, issue: dict[str, Any], staging: Path, archive: ZipFile) -> None:
+def prepare_issue(client, issue, staging):
+    # A worker owns its issue and files. Only the main thread touches the ZIP.
+    local = Path(tempfile.mkdtemp(dir=staging))
     try:
-        enrich_issue(client, issue)
-        save_attachments(client, issue, staging)
-        for attachment in issue["fields"].get("attachment") or []:
-            name = attachment["archivePath"]
-            if name in archive.NameToInfo:
-                raise ExportError("Вложение с таким путём уже есть в архиве.")
-            member = staging / name
-            archive.write(member, name)
-            member.unlink()
+        skipped = []
+        enrich_issue(client, issue, skipped)
+        save_attachments(client, issue, local, skipped)
+        with ZipFile(local / "inventory.zip", "x") as spool:
+            inventory = JiraInventory(client, spool)
+            inventory.issue(issue)
+        return issue, local, skipped, inventory.coverage
     except ExportError as exc:
         raise ExportError(f"Задача {issue.get('key', '?')}: {exc}") from None
 
 
-def write_archive(client, jql, project, dest, staging, fields, extra_fields, delimiter, full):
+@contextmanager
+def quick_project_reads(groups, staging, workers):
+    if workers == 1:
+        yield groups
+        return
+
+    # Pages within each query depend on one another. Fetch separate projects in
+    # parallel and spool their rows to disk so the writer retains project order.
+    def fetch(group):
+        key, issues = group
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=staging, delete=False) as out:
+            for issue in issues:
+                out.write(json_line(issue))
+        return key, Path(out.name)
+
+    with prefetch(fetch, groups, workers) as results:
+        def read_groups():
+            for key, path in results:
+                with path.open(encoding="utf-8") as source:
+                    yield key, map(json.loads, source)
+                path.unlink()
+        yield read_groups()
+
+
+def write_archive(client, jql, project, dest, staging, fields, extra_fields, delimiter, full, workers):
+    client.network_slots = BoundedSemaphore(workers)
+    client.search_checks.clear()
+    report = Report("Jira", full, workers if full or jql is None else 1, jql or "All projects returned by the project API")
+    r = report.data
+    seen_issues = set()
+    query_ids = {}
+    r["unavailable"] = {}
     projects = staging / "projects"
     projects.mkdir(parents=True)
     if jql is None:
@@ -412,7 +465,20 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
     used: set[str] = set()
     count = 0
     with ZipFile(dest, "w", compression=ZIP_DEFLATED) as archive:
-        with open_pair(staging / "issues", columns, delimiter) as (all_csv, all_raw):
+        inventory = JiraInventory(client, archive) if full else None
+        if inventory and jql is None:
+            inventory.site()
+            def include_archived(live):
+                seen_projects = set()
+                for key, issues in live:
+                    seen_projects.add(key)
+                    yield key, issues
+                for key in sorted(inventory.archived_keys - seen_projects):
+                    yield key, client.project_issues(key, fields)
+            groups = include_archived(groups)
+        project_workers = workers if not full and jql is None else 1
+        with quick_project_reads(groups, staging, project_workers) as groups, open_pair(
+                staging / "issues", columns, delimiter) as (all_csv, all_raw):
             for key, issues in groups:
                 append = key in stems
                 if not append:
@@ -422,31 +488,126 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
                     stem = key if portable and key.lower() not in used else f"~project-{len(stems)+1}"
                     stems[key] = stem
                     used.add(stem.lower())
+                    if inventory:
+                        inventory.project(key)
+                    r["groups"][key] = dict(issues=0, files=0, file_bytes=0, comments=0, worklogs=0, histories=0)
+                stats = r["groups"][key]
+                if inventory and key in inventory.archived_keys:
+                    stats["archived"] = True
+                if full and jql is None:
+                    # Only project-scoped permission changes are recoverable here.
+                    # Wrap the source, so already fetched issues still drain from the worker queue.
+                    def visible_issues(source, key, stats):
+                        try:
+                            yield from source
+                        except JiraHTTPError as exc:
+                            if exc.status not in (403, 404) and not (key in inventory.archived_keys and exc.status == 400):
+                                raise
+                            stats["access_error"] = f"HTTP {exc.status}"
+                            client.search_checks[project_jql(key)] = {"check": "incomplete", "reason": str(exc)}
+                    issues = visible_issues(issues, key, stats)
                 with open_pair(projects / stems[key], columns, delimiter, append) as (project_csv, project_raw):
-                    for issue in issues:
-                        if full:
-                            archive_issue_details(client, issue, staging, archive)
-                        row = issue_row(issue, client.url, extra_fields)
-                        line = json_line(issue)
-                        all_csv.writerow(row)
-                        project_csv.writerow(row)
-                        all_raw.write(line)
-                        project_raw.write(line)
-                        count += 1
-                        if full and count % 100 == 0:
-                            print(f"Выгружено задач с подробностями: {count}", file=sys.stderr)
+                    prepare = (lambda issue: prepare_issue(client, issue, staging)) if full else (lambda issue: (issue, None, [], {}))
+                    with prefetch(prepare, issues, workers if full else 1) as prepared:
+                        for issue, local, skipped, coverage in prepared:
+                            if skipped:
+                                r["unavailable"][issue.get("key") or issue["id"]] = skipped
+                            identity = issue.get("id") or issue.get("key")
+                            if not identity or identity in seen_issues:
+                                raise ExportError("Jira вернула задачу без ID/ключа или повторила её. Повторите выгрузку.")
+                            seen_issues.add(identity)
+                            if full:
+                                query_ids.setdefault(jql or project_jql(key), set()).add(identity)
+                            if inventory:
+                                inventory.coverage.update(coverage)
+                                with ZipFile(local / "inventory.zip") as spool:
+                                    for info in spool.infolist():
+                                        with spool.open(info) as src, archive.open(info.filename, "w", force_zip64=True) as out:
+                                            shutil.copyfileobj(src, out)
+                            f = issue.get("fields") or {}
+                            if full:
+                                for item in f.get("attachment") or []:
+                                    name = item.get("archivePath")
+                                    if not name:
+                                        continue
+                                    if name in archive.NameToInfo:
+                                        raise ExportError(f"Повтор вложения задачи {issue.get('key')}.")
+                                    archive.write(local / name, name)
+                                    stats["files"] += 1
+                                    stats["file_bytes"] += archive.getinfo(name).file_size
+                                shutil.rmtree(local)
+                            stats["issues"] += 1
+                            for column, collection, member in (
+                                    ("comments", f.get("comment"), "comments"),
+                                    ("worklogs", f.get("worklog"), "worklogs"),
+                                    ("histories", issue.get("changelog"), "histories")):
+                                if isinstance(collection, dict) and isinstance(collection.get(member), list):
+                                    stats[column] += len(collection[member])
+                            row = issue_row(issue, client.url, extra_fields)
+                            line = json_line(issue)
+                            all_csv.writerow(row)
+                            project_csv.writerow(row)
+                            all_raw.write(line)
+                            project_raw.write(line)
+                            count += 1
+                            if full and count % 100 == 0:
+                                print(f"Выгружено задач с подробностями: {count}", file=sys.stderr)
         for stem in [staging / "issues", *(projects / name for name in stems.values())]:
             for ext in (".csv", ".jsonl"):
                 member = stem.with_suffix(ext)
                 archive.write(member, member.relative_to(staging))
                 member.unlink()
+        r["counts"] = {k: sum(g[k] for g in r["groups"].values())
+                       for k in ("issues", "files", "file_bytes", "comments", "worklogs", "histories")}
+        r["counts"]["projects"] = len(stems)
+        r["search_queries"] = dict(client.search_checks)
+        if full:
+            archived_queries = {project_jql(key) for key in inventory.archived_keys}
+            for query, check in r["search_queries"].items():
+                saved = query_ids.get(query, set())
+                again = set()
+                if check["check"] == "incomplete":
+                    check["id_recheck"] = {"status": "incomplete", "saved": len(saved)}
+                    continue
+                try:
+                    for issue in client.issues(query, ["key"]):
+                        identity = issue.get("id") or issue.get("key")
+                        if not identity or identity in again:
+                            raise ExportError("Некорректный ID при повторной сверке задач Jira.")
+                        again.add(identity)
+                except JiraHTTPError as exc:
+                    if exc.status not in (403, 404) and not (query in archived_queries and exc.status == 400):
+                        raise
+                    check["id_recheck"] = {"status": "unavailable", "reason": f"HTTP {exc.status}", "saved": len(saved)}
+                else:
+                    check["id_recheck"] = {
+                        "status": "matched" if saved == again else "changed",
+                        "saved": len(saved), "on_recheck": len(again),
+                        "only_in_archive": len(saved - again), "only_on_recheck": len(again - saved)}
+            r["checks"]["id_recheck"] = ("Second search found the same issue IDs in every query."
+                if all(q["id_recheck"]["status"] == "matched" for q in r["search_queries"].values())
+                else "WARNING: some queries changed or could not be verified. See search_queries.")
+        r["checks"]["issues"] = "One unique ID/key per row. See search_queries: matched_total compares with the API; pagination_only has no independent count."
+        if inventory:
+            r["inventory"] = inventory.coverage
+            r["checks"]["details"] = "Read comment, worklog and history pages through total or final-page marker. Unavailable or truncated collections retain retrieved pages or previews and are listed in unavailable."
+            r["checks"]["files"] = f'{r["counts"]["files"]} attachment sizes matched server metadata.'
+            if jql is not None:
+                r["not_verified"].append("Site-wide inventory was not requested for this filtered export.")
+        else:
+            r["not_verified"].append("Quick mode: detail counts cover only search previews; attachment bodies and extended inventory were not requested.")
+        r["not_verified"] += ["Live API pagination is not a snapshot. Hidden, deleted and archived issues have no independent total.",
+                              "No guarantee for vendor app data, Jira Service Management Assets, automation, audit logs or server configuration."]
+        report.write(archive)
     return count
 
 
-def write_single(client, jql, dest, file_format, fields, extra_fields, delimiter):
+def write_single(client, jql, dest, file_format, fields, extra_fields, delimiter, workers):
+    client.network_slots = BoundedSemaphore(workers)
     groups = client.project_groups(fields) if jql is None else [(None, client.issues(jql, fields))]
     count = 0
-    with dest.open("w", encoding="utf-8-sig" if file_format == "csv" else "utf-8", newline="") as handle:
+    with quick_project_reads(groups, dest.parent, workers if jql is None else 1) as groups, dest.open(
+            "w", encoding="utf-8-sig" if file_format == "csv" else "utf-8", newline="") as handle:
         if file_format == "csv":
             writer = csv.DictWriter(handle, fieldnames=[*CSV_COLUMNS, *extra_fields], delimiter=delimiter)
             writer.writeheader()
@@ -473,7 +634,7 @@ def write_single(client, jql, dest, file_format, fields, extra_fields, delimiter
 def export_issues(
     client: JiraClient, jql: str | None, output: Path, file_format: str = "csv",
     extra_fields: list[str] | None = None, delimiter: str = ";", overwrite: bool = False,
-    *, project: str | None = None, full: bool = False,
+    *, project: str | None = None, full: bool = False, workers: int = DEFAULT_WORKERS,
 ) -> int:
     if full and file_format != "zip":
         raise ExportError("--full сохраняет файлы вложений и требует формат ZIP.")
@@ -488,9 +649,9 @@ def export_issues(
         dest = Path(tmp) / "result"
         dest.touch(mode=0o600)
         if file_format == "zip":
-            count = write_archive(client, jql, project, dest, Path(tmp) / "members", fields, extra_fields, delimiter, full)
+            count = write_archive(client, jql, project, dest, Path(tmp) / "members", fields, extra_fields, delimiter, full, worker_count(workers))
         else:
-            count = write_single(client, jql, dest, file_format, fields, extra_fields, delimiter)
+            count = write_single(client, jql, dest, file_format, fields, extra_fields, delimiter, worker_count(workers))
         if overwrite:
             os.replace(dest, output)
         else:
@@ -513,6 +674,7 @@ def parser() -> argparse.ArgumentParser:
     query.add_argument("--project", help="Ключ проекта, например TEAM")
     query.add_argument("--jql", help="Любой JQL-фильтр задач")
     result.add_argument("--output", type=Path, help="Путь результата; по умолчанию exports/issues.zip")
+    result.add_argument("--workers", type=worker_count, default=DEFAULT_WORKERS, help="Параллельные загрузки: 1–8 (по умолчанию %(default)s)")
     result.add_argument("--full", action="store_true", help="Включить в ZIP вложения, историю, все видимые комментарии и трудозатраты")
     result.add_argument("--format", choices=("csv", "json", "jsonl", "zip"), help="По умолчанию определяется по расширению --output")
     result.add_argument("--extra-fields", default="", help="Дополнительные поля CSV через запятую, например customfield_10016,customfield_10020")
@@ -556,8 +718,10 @@ def main(argv: list[str] | None = None) -> int:
                             args.cloud_id, args.timeout, args.retries, args.page_size)
         count = export_issues(client, jql, output, file_format,
                               [field.strip() for field in args.extra_fields.split(",") if field.strip()],
-                              args.delimiter, args.overwrite, project=args.project, full=args.full)
+                              args.delimiter, args.overwrite, project=args.project, full=args.full, workers=args.workers)
         print(f"Готово. Выгружено задач: {count}. Файл: {output.resolve()}")
+        if file_format == "zip":
+            print("Сверка и ограничения выгрузки: report.txt и report.json внутри архива.")
         return 0
     except ExportError as exc:
         print(f"Ошибка: {exc}", file=sys.stderr)

@@ -1,12 +1,20 @@
-# Jira and Mattermost exporters
+# DataExporter: Jira and Mattermost
 
-From the repository root, run one of these commands. Both tools require Make and Python 3.10+ and write ZIP files to `exports/`.
+Requires Python 3.10+ and Make. Clone the repo, then run either exporter:
 
-| Source | Quick export | Export with attachments | Full archive |
-| --- | --- | --- | --- |
-| [Jira](jira/) | `make export` | `make full` | `exports/full.zip` |
-| [Mattermost](Matermost/) | `make mattermost` | `make mattermost-full` | `exports/mattermost-full.zip` |
+```sh
+git clone https://github.com/Fermatix/DataExporter.git
+cd DataExporter
+make jira-full        # Jira → exports/full.zip
+make mattermost-full  # Mattermost → exports/mattermost-full.zip
+```
 
-Enter the server URL and credentials when prompted. Jira exports issues across projects; Mattermost exports messages from your joined channels. Each archive contains combined and per-project or per-channel CSV and JSONL files.
+Enter your server URL and credentials when prompted. Unzip the result and read **report.txt** first: it lists projects or channels, counts, checks and gaps. **report.json** gives individual results. CSV is for Excel; JSONL keeps structured data. Both formats are included together, combined and split by project or channel.
 
-To replace a full archive, run `make full-refresh` (Jira) or `make mattermost-full-refresh` (Mattermost). A failed export leaves the previous archive in place.
+| Task | Jira | Mattermost |
+| --- | --- | --- |
+| Quick export (no file downloads) | `make export` | `make mattermost` |
+| Replace an existing full archive | `make full-refresh` | `make mattermost-full-refresh` |
+| Run sequentially | `make jira-full WORKERS=1` | `make mattermost-full WORKERS=1` |
+
+The default is 8 workers (range 1–8). A fatal error leaves the previous archive intact. A **successful** export can still have permission gaps or changes between reads; check the report before replacing your backup. See [Jira](jira/) and [Mattermost](Matermost/) for scope and limits.

@@ -5,14 +5,14 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
-from jira_errors import ExportError
+from jira_errors import ExportError, JiraHTTPError
 
 if TYPE_CHECKING:
     from jira_exporter import JiraClient
 
 
 def _read_collection(client: JiraClient, path: str, member: str, *, server: bool = False,
-                     expanded: bool = False) -> dict[str, Any]:
+                     expanded: bool = False, partial=None) -> dict[str, Any]:
     records: list[dict[str, Any]] = []
     seen: set[str] = set()
     expected_total = None
@@ -23,10 +23,18 @@ def _read_collection(client: JiraClient, path: str, member: str, *, server: bool
     while True:
         start = len(records)
         # Older Server resources return everything and do not accept paging parameters.
-        if expanded or (server and start == 0):
-            page = client.request(path)
-        else:
-            page = client.request(f"{path}?startAt={start}&maxResults={client.page_size}")
+        try:
+            if expanded or (server and start == 0):
+                page = client.request(path)
+            else:
+                page = client.request(f"{path}?startAt={start}&maxResults={client.page_size}")
+        except JiraHTTPError as exc:
+            if not records or partial is None or exc.status not in (403, 404):
+                raise
+            partial.append({"resource": member, "status": exc.status, "saved": len(records),
+                            "server_total": expected_total, "note": "Later page was unavailable."})
+            return {"startAt": 0, "total": expected_total, "isLast": False,
+                    "histories" if member == "values" else member: records}
         if expanded and isinstance(page, dict):
             page = page.get("changelog")
         if not isinstance(page, dict) or not isinstance(page.get(member), list):
@@ -72,13 +80,17 @@ def _read_collection(client: JiraClient, path: str, member: str, *, server: bool
             output_member = "histories" if member == "values" else member
             return {"startAt": 0, "maxResults": end, "total": end, output_member: records}
         if expanded:
+            if partial is not None:
+                partial.append({"resource": "changelog", "status": "partial", "saved": end,
+                                "server_total": expected_total, "note": "Server returned a truncated expanded history."})
+                return {**page, member: records}
             raise invalid(f"expand=changelog вернул только {end} записей истории")
         if not batch:
             raise invalid("получена пустая промежуточная страница")
 
 
-def enrich_issue(client: JiraClient, issue: dict[str, Any]) -> None:
-    """Replace search previews only after all three collections have been verified."""
+def enrich_issue(client: JiraClient, issue: dict[str, Any], skipped=None) -> None:
+    """Replace previews only for fully read collections; report optional permission gaps."""
     identifier = issue.get("key") or issue.get("id")
     if not isinstance(identifier, str) or not identifier.strip():
         raise ExportError("У задачи Jira отсутствует ключ или id.")
@@ -88,12 +100,19 @@ def enrich_issue(client: JiraClient, issue: dict[str, Any]) -> None:
 
     server = client.detect_type() == "server"
     base = f"/rest/api/{2 if server else 3}/issue/{quote(identifier, safe='')}"
-    comments = _read_collection(client, f"{base}/comment", "comments", server=server)
-    worklog = _read_collection(client, f"{base}/worklog", "worklogs", server=server)
-    if server:
-        history = _read_collection(client, f"{base}?expand=changelog&fields=key", "histories",
-                                   server=True, expanded=True)
-    else:
-        history = _read_collection(client, f"{base}/changelog", "values")
-    fields.update(comment=comments, worklog=worklog)
-    issue["changelog"] = history
+    history = ((f"{base}?expand=changelog&fields=key", "histories") if server
+               else (f"{base}/changelog", "values"))
+    results = {}
+    for key, path, member in (("comment", f"{base}/comment", "comments"),
+                              ("worklog", f"{base}/worklog", "worklogs"),
+                              ("changelog", *history)):
+        try:
+            results[key] = _read_collection(client, path, member, server=server,
+                                            expanded=server and key == "changelog", partial=skipped)
+        except JiraHTTPError as exc:
+            if skipped is None or exc.status not in (403, 404):
+                raise
+            skipped.append({"resource": key, "status": exc.status, "note": "Search preview retained if present."})
+    if "changelog" in results:
+        issue["changelog"] = results.pop("changelog")
+    fields.update(results)

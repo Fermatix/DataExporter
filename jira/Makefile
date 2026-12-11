@@ -1,13 +1,14 @@
 PYTHON ?= python3
 EXPORT_DIR ?= exports
+WORKERS ?= 8
 
 .PHONY: export refresh test help
 
 export:
-	@$(PYTHON) jira_exporter.py --output "$(EXPORT_DIR)/issues.zip"
+	@$(PYTHON) jira_exporter.py --workers "$(WORKERS)" --output "$(EXPORT_DIR)/issues.zip"
 
 refresh:
-	@$(PYTHON) jira_exporter.py --output "$(EXPORT_DIR)/issues.zip" --overwrite
+	@$(PYTHON) jira_exporter.py --workers "$(WORKERS)" --output "$(EXPORT_DIR)/issues.zip" --overwrite
 
 test:
 	@$(PYTHON) -m unittest discover -s tests -v
@@ -15,10 +16,10 @@ test:
 help:
 	@$(PYTHON) jira_exporter.py --help
 
-.PHONY: full full-refresh
+.PHONY: jira-full full-refresh
 
-full:
-	@$(PYTHON) jira_exporter.py --full --output "$(EXPORT_DIR)/full.zip"
+jira-full:
+	@$(PYTHON) jira_exporter.py --full --workers "$(WORKERS)" --output "$(EXPORT_DIR)/full.zip"
 
 full-refresh:
-	@$(PYTHON) jira_exporter.py --full --output "$(EXPORT_DIR)/full.zip" --overwrite
+	@$(PYTHON) jira_exporter.py --full --workers "$(WORKERS)" --output "$(EXPORT_DIR)/full.zip" --overwrite

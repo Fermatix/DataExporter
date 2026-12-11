@@ -1,7 +1,9 @@
 # Mattermost exporter
 
-1. From the repository root, run `make mattermost` for messages or `make mattermost-full` to include uploaded files.
-2. Enter the HTTPS URL of your Mattermost server and your personal access token. For unattended runs, set `MATTERMOST_URL` and `MATTERMOST_TOKEN`.
-3. Unzip `exports/mattermost.zip` or `exports/mattermost-full.zip`. Open `messages.csv` in Excel, read `posts.jsonl` for raw messages, or look in `channels/` for a single conversation. In a full archive, `files.jsonl` maps each attachment under `files/` to its post. Use `channels.jsonl` to match channel IDs to names.
+1. From the repository root, run `make mattermost-full`. Enter your Mattermost HTTPS URL and personal access token, or set `MATTERMOST_URL` and `MATTERMOST_TOKEN`.
+2. Unzip `exports/mattermost-full.zip`. Start with `report.txt`. Open `messages.csv` in Excel or read raw posts in `posts.jsonl`. Look under `channels/` for individual conversations; `channels.jsonl` maps IDs to names. `files.jsonl` maps references to downloaded files.
+3. To replace the archive, run `make mattermost-full-refresh`. Channel histories and attached files are downloaded concurrently (default 8 workers, range 1–8); add `WORKERS=1` for serial reads. For joined channels and messages only, use `make mattermost` (`exports/mattermost.zip`). Run `make mattermost-help` for options.
 
-The export covers joined channels, including direct and group conversations returned for your account. It does not retrieve deleted messages or channels you have not joined. Run `make mattermost-help` for CLI options.
+Full mode requests joined channels (including archived channels and direct/group messages returned by the API), discovers public channels in visible teams, and attempts to read their posts without joining. Under `inventory/` it saves available team/channel membership, author profiles, pins, flags, bookmarks, reactions, edit history and custom emoji images. It also reads your synced drafts, scheduled posts and selected display, sidebar and notification settings.
+
+The report compares post IDs from two reads per channel and checks downloaded attachment sizes. See `report.json` for individual access errors and differences. The export can only see what the server returns to this account. For a system admin, full mode also requests retained deleted posts; a channel that refuses this request is retried without it if no posts were received. Purged posts, hidden edits, plugin data and server configuration are outside the checks. Attachments from bookmarks, revisions, synced drafts and scheduled posts are included when accessible.

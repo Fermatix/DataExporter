@@ -6,7 +6,7 @@ import re
 import ssl
 import time
 from collections.abc import Callable, Iterator
-from contextlib import closing
+from contextlib import closing, nullcontext
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException, HTTPResponse, HTTPSConnection, IncompleteRead
 from itertools import chain, count
@@ -24,6 +24,20 @@ class _StatusError(ExportError):
     def __init__(self, status: int):
         super().__init__(f"Mattermost returned HTTP {status}.")
         self.status = status
+
+
+class _ScheduledPostsDisabled(_StatusError):
+    pass
+
+
+def is_unavailable(exc: BaseException) -> bool:
+    """Only explicit HTTP denial or absence, never auth, retries or I/O errors."""
+    return isinstance(exc, _StatusError) and exc.status in (403, 404)
+
+
+def is_unsupported(exc: BaseException) -> bool:
+    """Some optional features (e.g. custom emoji) explicitly return HTTP 501."""
+    return isinstance(exc, _ScheduledPostsDisabled) or isinstance(exc, _StatusError) and exc.status == 501
 
 
 _T = TypeVar("_T")
@@ -55,16 +69,27 @@ def _id(value: object) -> str:
     return value
 
 
-def _records(data: object, seen: set[str]) -> Iterator[dict]:
+def _records(data: object, seen: set[str], key_field: str = "id") -> Iterator[dict]:
     if not isinstance(data, list):
         raise ExportError("Expected a list of Mattermost records.")
     for record in data:
         if not isinstance(record, dict):
             raise ExportError("Invalid Mattermost record.")
-        key = _id(record.get("id"))
+        key = _id(record.get(key_field))
         if key not in seen:
             seen.add(key)
             yield record
+
+
+def _listed_posts(data: object) -> Iterator[dict]:
+    # PostList.posts may also contain context outside the requested list.
+    if not isinstance(data, dict) or not isinstance(data.get("order"), list) or not isinstance(data.get("posts"), dict):
+        raise ExportError("Invalid Mattermost post list.")
+    for key in data["order"]:
+        post = data["posts"].get(_id(key))
+        if not isinstance(post, dict) or post.get("id") != key:
+            raise ExportError("Invalid post in Mattermost list.")
+        yield post
 
 
 def _copy_file(resp: HTTPResponse, target: BinaryIO, size: int) -> None:
@@ -114,6 +139,8 @@ class Client:
         prefix = parts.path.rstrip("/")
         self._api = prefix if prefix.endswith("/api/v4") else prefix + "/api/v4"
         self._token = token
+        self._own_id: str | None = None
+        self.network_slots = nullcontext()
 
     def _get(self, path: str, consume: Callable[[HTTPResponse], _T]) -> _T:
         # Only send origin-form paths over TLS to the configured host. http.client
@@ -122,11 +149,20 @@ class Client:
         for attempt in range(_ATTEMPTS):
             retry_after = None
             try:
-                with closing(HTTPSConnection(self._host, self._port, timeout=_TIMEOUT)) as conn:
+                with self.network_slots, closing(HTTPSConnection(self._host, self._port, timeout=_TIMEOUT)) as conn:
                     conn.request("GET", self._api + path, headers=headers)
                     with conn.getresponse() as resp:
                         if resp.status == 200:
                             return consume(resp)
+                        if resp.status == 400 and path.startswith("/posts/scheduled/team/"):
+                            try:
+                                error = json.loads(resp.read(8192))
+                            except (ValueError, RecursionError):
+                                error = None
+                            if isinstance(error, dict) and error.get("id") in (
+                                "api.scheduled_posts.feature_disabled", "api.scheduled_posts.license_error"
+                            ):
+                                raise _ScheduledPostsDisabled(400)
                         if resp.status not in _RETRYABLE or attempt == _ATTEMPTS - 1:
                             raise _StatusError(resp.status)
                         retry_after = resp.getheader("Retry-After")
@@ -165,14 +201,168 @@ class Client:
         for team in _records(self._json("/users/me/teams"), set()):
             yield from _records(self._json(f"/users/me/teams/{team['id']}/channels"), seen)
 
-    def posts(self, channel_id: str) -> Iterator[dict]:
+    def _pages(self, path: str, key_field: str = "id") -> Iterator[dict]:
+        seen: set[str] = set()
+        for page in count():
+            data = self._json(f"{path}?page={page}&per_page=200")
+            previous = len(seen)
+            yield from _records(data, seen, key_field)
+            if not data:
+                return
+            if len(seen) == previous:
+                raise ExportError("Mattermost list pagination made no progress.")
+
+    def joined_teams(self) -> Iterator[dict]:
+        yield from _records(self._json("/users/me/teams"), set())
+
+    def visible_teams(self) -> Iterator[dict]:
+        yield from self._pages("/teams")
+
+    def joined_including_archived(self, team_id: str | None = None) -> Iterator[dict]:
+        prefix = "/users/me" if team_id is None else f"/users/me/teams/{_id(team_id)}"
+        yield from _records(self._json(prefix + "/channels?include_deleted=true"), set())
+
+    def public_channels(self, team_id: str) -> Iterator[dict]:
+        yield from self._pages(f"/teams/{_id(team_id)}/channels")
+
+    def team_members(self, team_id: str) -> Iterator[dict]:
+        yield from self._pages(f"/teams/{_id(team_id)}/members", "user_id")
+
+    def channel_members(self, channel_id: str) -> Iterator[dict]:
+        yield from self._pages(f"/channels/{_id(channel_id)}/members", "user_id")
+
+    def emoji(self) -> Iterator[dict]:
+        yield from self._pages("/emoji")
+
+    def emoji_image(self, emoji_id: str, target: BinaryIO) -> str:
+        """Stage a complete image before writing a ZIP member; restart on retry."""
+        def copy(resp: HTTPResponse) -> str:
+            target.seek(0)
+            target.truncate()
+            length = resp.getheader("Content-Length")
+            if length is None:
+                while chunk := resp.read(_CHUNK):
+                    target.write(chunk)
+            elif re.fullmatch(r"[0-9]{1,19}", length):
+                _copy_file(resp, target, int(length))
+            else:
+                raise ExportError("Invalid Content-Length for Mattermost emoji.")
+            if not target.tell():
+                raise ExportError("Empty Mattermost emoji image.")
+            target.seek(0)
+            header = target.read(16)
+            target.seek(0)
+            if header.startswith(b"\x89PNG\r\n\x1a\n"):
+                return "png"
+            if header.startswith((b"GIF87a", b"GIF89a")):
+                return "gif"
+            if header.startswith(b"\xff\xd8\xff"):
+                return "jpg"
+            if header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+                return "webp"
+            return "bin"
+        return self._get(f"/emoji/{_id(emoji_id)}/image", copy)
+
+    def bookmarks(self, channel_id: str) -> Iterator[dict]:
+        yield from _records(self._json(f"/channels/{_id(channel_id)}/bookmarks"), set())
+
+    def edit_history(self, post_id: str) -> Iterator[dict]:
+        data = self._json(f"/posts/{_id(post_id)}/edit_history")
+        # Preserve the order and every version, even if IDs repeat.
+        if not isinstance(data, list):
+            raise ExportError("Expected a list of Mattermost post revisions.")
+        for version in data:
+            if not isinstance(version, dict):
+                raise ExportError("Invalid Mattermost post revision.")
+            _id(version.get("id"))
+            yield version
+
+    def pinned(self, channel_id: str) -> Iterator[dict]:
+        data = self._json(f"/channels/{_id(channel_id)}/pinned")
+        for post in _listed_posts(data):
+            if post.get("channel_id") != channel_id:
+                raise ExportError("Pinned post belongs to another channel.")
+            yield post
+
+    def flagged(self) -> Iterator[dict]:
+        seen: set[str] = set()
+        for page in count():
+            data = self._json(f"/users/me/posts/flagged?page={page}&per_page=200")
+            rows = list(_listed_posts(data))
+            if not rows:
+                return
+            previous = len(seen)
+            yield from _records(rows, seen)
+            if len(seen) == previous:
+                raise ExportError("Flagged post pagination made no progress.")
+
+    def _own_rows(self, data: object) -> Iterator[dict]:
+        if data is None:  # An empty Go slice can encode as null.
+            return
+        if not isinstance(data, list):
+            raise ExportError("Expected a list of personal Mattermost records.")
+        for row in data:
+            if self._own_id is None:
+                me = self._json("/users/me")
+                self._own_id = _id(me.get("id") if isinstance(me, dict) else None)
+            if not isinstance(row, dict) or row.get("user_id") != self._own_id:
+                raise ExportError("Personal Mattermost record does not match the authenticated account.")
+            yield row
+
+    def preferences(self) -> Iterator[dict]:
+        yield from self._own_rows(self._json("/users/me/preferences"))
+
+    def drafts(self, team_id: str) -> Iterator[dict]:
+        for row in self._own_rows(self._json(f"/users/me/teams/{_id(team_id)}/drafts")):
+            _id(row.get("channel_id"))
+            if row.get("root_id", "") != "":
+                _id(row["root_id"])
+            yield row
+
+    def scheduled_posts(self, team_id: str) -> Iterator[dict]:
+        data = self._json(f"/posts/scheduled/team/{_id(team_id)}?includeDirectChannels=true")
+        if not isinstance(data, dict) or not {team_id, "directChannels"} <= data.keys():
+            raise ExportError("Invalid Mattermost scheduled post groups.")
+        for group in (team_id, "directChannels"):
+            for row in self._own_rows(data[group]):
+                _id(row.get("id"))
+                _id(row.get("channel_id"))
+                yield row
+
+    def user(self, user_id: str) -> dict:
+        data = self._json(f"/users/{_id(user_id)}")
+        if not isinstance(data, dict) or data.get("id") != user_id:
+            raise ExportError("Invalid Mattermost user profile.")
+        return data
+
+    def reactions(self, post_id: str) -> Iterator[dict]:
+        data = self._json(f"/posts/{_id(post_id)}/reactions")
+        if not isinstance(data, list):
+            raise ExportError("Expected a list of Mattermost reactions.")
+        for reaction in data:
+            if not isinstance(reaction, dict) or reaction.get("post_id") != post_id:
+                raise ExportError("Invalid Mattermost reaction.")
+            _id(reaction.get("user_id"))
+            yield reaction
+
+    def can_read_deleted_posts(self) -> bool:
+        """Check the account's role; a particular channel request can still be denied."""
+        me = self._json("/users/me")
+        if not isinstance(me, dict) or not isinstance(me.get("roles"), str):
+            raise ExportError("Invalid Mattermost account roles.")
+        if "id" in me:
+            self._own_id = _id(me["id"])
+        return "system_admin" in me["roles"].split()
+
+    def posts(self, channel_id: str, *, include_deleted: bool = False) -> Iterator[dict]:
         """Yield each API post once. Concurrent changes can shift page offsets."""
         path = f"/channels/{_id(channel_id)}/posts"
+        deleted = "&include_deleted=true" if include_deleted else ""
         ordered: set[str] = set()
         emitted: set[str] = set()
         # A 'before' cursor can skip posts sharing its creation millisecond.
         for page in count():
-            data = self._json(f"{path}?page={page}&per_page=200&collapsedThreads=false&skipFetchThreads=true")
+            data = self._json(f"{path}?page={page}&per_page=200&collapsedThreads=false&skipFetchThreads=true{deleted}")
             if not isinstance(data, dict):
                 raise ExportError("Expected a Mattermost post list.")
             order, posts = data.get("order"), data.get("posts")

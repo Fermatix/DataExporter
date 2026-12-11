@@ -1,0 +1,121 @@
+"""Reporting and bounded I/O concurrency shared by both command-line exporters."""
+from __future__ import annotations
+
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import json
+from io import TextIOWrapper
+import sys
+
+
+DEFAULT_WORKERS = 8
+
+
+def timestamp():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def worker_count(value):
+    count = int(value)
+    if not 1 <= count <= 8:
+        raise ValueError("workers must be between 1 and 8")
+    return count
+
+
+@contextmanager
+def prefetch(function, items, workers):
+    """Bound submitted work; only the caller advances items and writes the ZIP."""
+    worker_count(workers)
+    if workers == 1:
+        yield map(function, items)
+        return
+    pool = ThreadPoolExecutor(max_workers=workers)
+    pending = deque()
+    source = iter(items)
+
+    def results():
+        while True:
+            while len(pending) < workers:
+                try:
+                    item = next(source)
+                except StopIteration:
+                    break
+                pending.append(pool.submit(function, item))
+            if not pending:
+                return
+            yield pending.popleft().result()
+    try:
+        yield results()
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
+class Report:
+    def __init__(self, source, full, workers, scope):
+        self.data = {"schema_version": 1, "source": source, "mode": "full" if full else "quick",
+                     "workers": workers, "scope": scope, "started_utc": timestamp(),
+                     "counts": {}, "groups": {}, "checks": {}, "not_verified": []}
+
+    def write(self, archive):
+        d = self.data
+        d["finished_utc"] = timestamp()
+        if "inventory" in d:
+            inventory = d["inventory"]
+            # Jira keys are archive paths; Mattermost lists its discovery and data reads.
+            entries = (inventory["objects"] if "objects" in inventory else
+                       (dict(item, object=path.rsplit("/", 1)[-1].split(".")[0], path=path)
+                        for path, item in inventory.items()))
+            by_resource = {}
+            status_counts = {}
+            for entry in entries:
+                status = entry["status"]
+                status_counts[status] = status_counts.get(status, 0) + 1
+                if entry.get("path"):
+                    kind = entry["object"]
+                    by_resource[kind] = by_resource.get(kind, 0) + entry.get("count", 0)
+            d["inventory_summary"] = {"collections_by_outcome": status_counts,
+                                      "reported_records_by_resource": by_resource}
+        discrepancies = {
+            "issue_details_unavailable": sum(map(len, d.get("unavailable", {}).values())),
+            "channels_with_deleted_post_access_errors": sum(
+                "deleted_posts_access_error" in group for group in d["groups"].values()),
+            "unique_files_unavailable": len(d.get("unavailable_files", {})),
+            "issue_queries_changed_or_unverified": sum(
+                q.get("id_recheck", {}).get("status") in {"changed", "incomplete", "unavailable"}
+                for q in d.get("search_queries", {}).values()),
+            "channels_changed_or_unverified": sum(
+                group.get("id_recheck", {}).get("status") in {"changed", "unavailable"}
+                for group in d["groups"].values()),
+            "supplemental_collections_with_gaps": sum(
+                n for state, n in d.get("inventory_summary", {}).get("collections_by_outcome", {}).items()
+                if state in {"partial", "skipped", "unavailable"}),
+        }
+        d["findings"] = {key: n for key, n in discrepancies.items() if n}
+        d["outcome"] = ("review_gaps" if d["findings"] else
+                        "quick_export_not_rechecked" if d["mode"] == "quick" else "no_gaps_detected_in_requested_data")
+        with archive.open("report.json", "w", force_zip64=True) as binary:
+            with TextIOWrapper(binary, encoding="utf-8", newline="\n") as out:
+                json.dump(d, out, ensure_ascii=False, indent=2)
+                out.write("\n")
+        lines = [f'{d["source"]} export ({d["mode"]})', f'Outcome: {d["outcome"]}', f'Scope: {d["scope"]}',
+                 f'{d["started_utc"]} — {d["finished_utc"]}', '', 'Saved:']
+        lines.extend(f'  {k}: {v}' for k, v in d["counts"].items())
+        if d["findings"]:
+            lines += ['', 'Review these gaps (individual reasons in report.json):']
+            lines.extend(f'  {k}: {v}' for k, v in d["findings"].items())
+        lines += ['', 'Processed groups:']
+        for key, group in d["groups"].items():
+            lines.append(f'  {key}: ' + json.dumps(group, ensure_ascii=False))
+        lines += ['', 'Checks:'] + [f'  {k}: {v}' for k, v in d["checks"].items()]
+        lines += ['', 'Not independently verified or outside scope:']
+        lines.extend('  ' + note for note in d["not_verified"])
+        if "inventory" in d:
+            lines += ['', 'Supplemental data (including empty or unavailable collections):',
+                      json.dumps(d["inventory_summary"], ensure_ascii=False),
+                      'See report.json → inventory for individual resources, reasons and counts.']
+        if d["findings"]:
+            warnings = ", ".join(f"{key}={value}" for key, value in d["findings"].items())
+            print(f'{d["source"]}: review report.txt ({warnings}).', file=sys.stderr)
+        archive.writestr("report.txt", '\n'.join(lines) + '\n')

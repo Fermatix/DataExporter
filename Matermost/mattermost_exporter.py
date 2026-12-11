@@ -14,9 +14,14 @@ import tempfile
 import unicodedata
 import warnings
 from contextlib import contextmanager
+from threading import BoundedSemaphore
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from mm_client import Client, ExportError
+from mm_inventory import Inventory, is_unavailable
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from export_support import DEFAULT_WORKERS, Report, prefetch, worker_count
 
 
 COLUMNS = ("id", "channel_id", "user_id", "root_id", "type", "create_at",
@@ -84,64 +89,212 @@ def add_post_outputs(archive: ZipFile, directory: Path, prefix: str = "") -> Non
         archive.write(directory / name, prefix + name)
 
 
-def add_files(client, archive, directory, manifest, paths, channel_id, post, file_ids):
-    metadata = {entry.get("id"): entry for entry in (post.get("metadata") or {}).get("files") or []
-                if isinstance(entry, dict)}
-    for file_id in file_ids:
-        info = metadata.get(file_id, {})
-        if file_id not in paths:
-            local = directory / "download"
-            info = {**info, **client.download(file_id, local)}
-            leaf = filename(info.get("name") or "attachment")
-            path = f"files/{id_component(file_id)}/{leaf}"
-            archive.write(local, path)
-            local.unlink()
-            paths[file_id] = path
-        json_line(manifest, {"file_id": file_id, "post_id": post.get("id"),
-                             "channel_id": channel_id, "archive_path": paths[file_id],
-                             "metadata": info})
+def write_refs(pending, refs, post_id=None):
+    for ref in refs:
+        metadata = {f.get("id"): f for f in ref["metadata"].get("files") or [] if isinstance(f, dict)}
+        for file_id in ref["file_ids"]:
+            json_line(pending, {"file_id": file_id, "post_id": post_id, "channel_id": ref["channel_id"],
+                                "origin": ref["origin_kind"], "origin_id": ref["origin_id"],
+                                "metadata": metadata.get(file_id, {})})
 
 
-def build_zip(client: Client, directory: Path, target: Path, full: bool) -> None:
+def archive_files(client, archive, directory, pending, manifest, groups, workers):
+    paths, denied = {}, {}
+    scheduled = set()
+
+    def jobs():
+        for number, line in enumerate(pending):
+            row = json.loads(line)
+            key = row["file_id"]
+            local = None
+            if key not in scheduled:
+                scheduled.add(key)
+                local = directory / f"download-{number}"
+            yield row, local
+
+    def download(job):
+        row, local = job
+        error = None
+        if local is not None:
+            try:
+                row["metadata"].update(client.download(row["file_id"], local))
+            except ExportError as exc:
+                if not is_unavailable(exc):
+                    raise
+                error = str(exc)
+        return row, local, error
+
+    with prefetch(download, jobs(), workers) as results:
+        for row, local, error in results:
+            key = row["file_id"]
+            if error:
+                denied[key] = error
+            elif local is not None:
+                leaf = filename(row["metadata"].get("name") or "attachment")
+                paths[key] = f"files/{id_component(key)}/{leaf}"
+                archive.write(local, paths[key])
+                local.unlink()
+                if row["channel_id"] in groups:
+                    groups[row["channel_id"]]["files_saved_first_here"] += 1
+            if key in denied:
+                row.update(status="unavailable", reason=denied[key])
+            else:
+                row.update(status="saved", archive_path=paths[key])
+            json_line(manifest, row)
+    return paths, denied
+
+
+def spool_channel(client, directory, channel, full, include_deleted):
+    """Fetch concurrently into private files; never write a shared ZIP from a worker."""
+    check = {"status": "not_requested"}
+    state = "read"
+    seen = set()
+    deleted_error = None
+
+    def posts():
+        if include_deleted:
+            return client.posts(channel["id"], include_deleted=True)
+        return client.posts(channel["id"])
+
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as spool:
+        while True:
+            try:
+                for post in posts():
+                    if post["id"] in seen:
+                        raise ExportError("Repeated post ID within a channel.")
+                    seen.add(post["id"])
+                    json_line(spool, post)
+                break
+            except ExportError as exc:
+                if not full or not is_unavailable(exc):
+                    raise
+                if include_deleted and not seen:
+                    deleted_error = str(exc)
+                    include_deleted = False
+                    continue
+                state = "partial" if seen else "unavailable"
+                check = {"status": "unavailable", "reason": str(exc)}
+                break
+    if full and state == "read":
+        try:
+            again = {post["id"] for post in posts()}
+        except ExportError as exc:
+            if not is_unavailable(exc):
+                raise
+            check = {"status": "unavailable", "reason": str(exc)}
+        else:
+            check = {"status": "matched" if seen == again else "changed",
+                     "saved": len(seen), "on_recheck": len(again),
+                     "only_in_archive": len(seen - again), "only_on_recheck": len(again - seen)}
+    return channel, Path(spool.name), state, check, deleted_error
+
+
+def build_zip(client: Client, directory: Path, target: Path, full: bool, workers: int) -> None:
     channel_dir = directory / "channel"
     channel_dir.mkdir()
     manifest_path = directory / "files.jsonl"
     channels_path = directory / "channels.jsonl"
     paths: dict[str, str] = {}
-    seen_channels: set[str] = set()
+    denied = {}
+    extra_file_refs = 0
+    report = Report("Mattermost", full, workers, "Channels returned for the authenticated account")
+    r = report.data
+    client.network_slots = BoundedSemaphore(workers)
 
     with ZipFile(target, "x", ZIP_DEFLATED) as archive:
+        inventory = Inventory(client, archive) if full else None
+        include_deleted = False
+        if inventory:
+            try:
+                include_deleted = client.can_read_deleted_posts()
+                r["checks"]["deleted_posts"] = ("Requested for each channel (system_admin)."
+                    if include_deleted else "Not requested: account lacks the system_admin role.")
+            except ExportError as exc:
+                if not is_unavailable(exc):
+                    raise
+                r["checks"]["deleted_posts"] = f"Not requested: could not read account role ({exc})."
+            inventory.site()
+        channels_iter = inventory.channels() if inventory else client.channels()
+        fetch = lambda channel: spool_channel(client, directory, channel, full, include_deleted)
         with channels_path.open("w", encoding="utf-8", newline="\n") as channels, \
-             manifest_path.open("w", encoding="utf-8", newline="\n") as manifest, \
-             post_outputs(directory) as (all_raw, all_csv):
-            for channel in client.channels():
+             (directory / "references").open("w+", encoding="utf-8", newline="\n") as pending, \
+             post_outputs(directory) as (all_raw, all_csv), prefetch(fetch, channels_iter, workers) as results:
+            for channel, spool, state, check, deleted_error in results:
                 channel_id = channel["id"]
-                if channel_id in seen_channels:
+                if channel_id in r["groups"]:
                     raise ExportError(f"Duplicate channel ID: {channel_id!r}")
-                seen_channels.add(channel_id)
+                stats = {"name": channel.get("display_name") or channel.get("name"), "type": channel.get("type"),
+                         "posts": 0, "deleted_posts": 0, "replies": 0, "file_references": 0, "files_saved_first_here": 0,
+                         "status": state, "id_recheck": check}
+                if deleted_error:
+                    stats["deleted_posts_access_error"] = deleted_error
+                r["groups"][channel_id] = stats
                 json_line(channels, channel)
-                with post_outputs(channel_dir) as (raw, table):
-                    for post in client.posts(channel_id):
-                        file_ids = post.get("file_ids") or []
+                def save_refs(refs, post_id=None):
+                    stats["file_references"] += sum(len(ref["file_ids"]) for ref in refs)
+                    write_refs(pending, refs, post_id)
+
+                if inventory:
+                    save_refs(inventory.channel(channel))
+                with post_outputs(channel_dir) as (raw, table), spool.open(encoding="utf-8") as incoming:
+                    for line in incoming:
+                        post = json.loads(line)
+                        metadata = post.get("metadata") or {}
+                        file_ids = list(dict.fromkeys([*(post.get("file_ids") or []),
+                            *(f["id"] for f in metadata.get("files") or [] if isinstance(f, dict) and f.get("id"))]))
                         row = {key: post.get(key) for key in COLUMNS}
                         row.update(channel_id=channel_id, file_ids=json.dumps(file_ids))
                         row = {key: csv_cell(value) for key, value in row.items()}
-                        json_line(raw, post)
-                        json_line(all_raw, post)
+                        raw.write(line)
+                        all_raw.write(line)
                         table.writerow(row)
                         all_csv.writerow(row)
-                        if full and file_ids:
-                            add_files(client, archive, directory, manifest, paths,
-                                      channel_id, post, file_ids)
+                        stats["posts"] += 1
+                        stats["deleted_posts"] += bool(post.get("delete_at"))
+                        stats["replies"] += bool(post.get("root_id"))
+                        if inventory:
+                            save_refs([dict(channel_id=channel_id, origin_kind="post", origin_id=post["id"],
+                                            file_ids=file_ids, metadata=metadata)], post["id"])
+                            save_refs(inventory.post(post), post["id"])
+                        else:
+                            stats["file_references"] += len(file_ids)
+                spool.unlink()
                 add_post_outputs(archive, channel_dir, f"channels/{id_component(channel_id)}/")
+            if full:
+                for ref in inventory.remaining_file_refs():
+                    extra_file_refs += len(ref["file_ids"])
+                    write_refs(pending, [ref])
+                pending.seek(0)
+                with manifest_path.open("w", encoding="utf-8", newline="\n") as manifest:
+                    paths, denied = archive_files(client, archive, directory, pending, manifest, r["groups"], workers)
         archive.write(channels_path, "channels.jsonl")
         add_post_outputs(archive, directory)
         if full:
             archive.write(manifest_path, "files.jsonl")
+            r["inventory"] = inventory.coverage
+        r["unavailable_files"] = denied
+        groups = list(r["groups"].values())
+        r["counts"] = {k: sum(g[k] for g in groups) for k in ("posts", "deleted_posts", "replies", "file_references")}
+        r["counts"].update(channels_discovered=len(groups), channels_read=sum(g["status"] == "read" for g in groups),
+                           files=len(paths), file_bytes=sum(archive.getinfo(name).file_size for name in paths.values()))
+        if full:
+            r["counts"]["file_references"] += extra_file_refs
+            r["counts"]["file_references_outside_channel_list"] = extra_file_refs
+            images = [item for item in archive.infolist() if item.filename.startswith("inventory/emoji/")]
+            r["counts"].update(emoji_images=len(images), emoji_image_bytes=sum(i.file_size for i in images))
+            r["checks"]["files"] = f"{len(paths)} unique attachment sizes matched server metadata."
+            r["checks"]["post_ids"] = (f'{sum(g["id_recheck"]["status"] == "matched" for g in groups)} of '
+                f'{len(groups)} channels matched a second read of post IDs. See each channel for differences or access errors.')
+        else:
+            r["checks"]["post_ids"] = "Read API pages; no second count or ID comparison was requested."
+            r["not_verified"].append("Quick mode: joined channels only; files and extended inventory not requested.")
+        r["not_verified"] += ["Live pagination is not a snapshot. Equal ID sets do not verify message versions or hidden history.",
+                              "No assurance for other users' private conversations, purged records, plugins, credentials or server configuration."]
+        report.write(archive)
 
 
 def export_archive(client: Client, output: Path, *, full: bool = False,
-                   overwrite: bool = False) -> None:
+                   overwrite: bool = False, workers: int = DEFAULT_WORKERS) -> None:
     exists_message = f"Output exists: {output}. Use --overwrite to replace it."
     if not overwrite and os.path.lexists(output):
         raise ExportError(exists_message)
@@ -149,7 +302,7 @@ def export_archive(client: Client, output: Path, *, full: bool = False,
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".mattermost-") as tmp:
         directory = Path(tmp)
         target = directory / "archive.zip"
-        build_zip(client, directory, target, full)
+        build_zip(client, directory, target, full, worker_count(workers))
         target.chmod(0o600)
         if overwrite:
             os.replace(target, output)
@@ -166,7 +319,8 @@ def main(argv: list[str] | None = None) -> int:
         "Set MATTERMOST_TOKEN for unattended use, or enter the token at the hidden prompt."))
     parser.add_argument("--url", default=os.environ.get("MATTERMOST_URL"),
                         help="Server URL (default: MATTERMOST_URL)")
-    parser.add_argument("--full", action="store_true", help="Download attached files")
+    parser.add_argument("--workers", type=worker_count, default=DEFAULT_WORKERS, help="Concurrent channel reads and file downloads (1–8; default: %(default)s)")
+    parser.add_argument("--full", action="store_true", help="Download files and supplemental data; recheck post IDs")
     parser.add_argument("--output", type=Path, help="ZIP path (default: exports/mattermost.zip, "
                         "or exports/mattermost-full.zip with --full)")
     parser.add_argument("--overwrite", action="store_true", help="Replace an existing ZIP on success")
@@ -186,11 +340,11 @@ def main(argv: list[str] | None = None) -> int:
                     raise ExportError("No secure token prompt available. Set MATTERMOST_TOKEN.") from None
         if not token.strip():
             raise ExportError("A Mattermost token is required.")
-        export_archive(Client(url.strip(), token.strip()), output, full=args.full, overwrite=args.overwrite)
+        export_archive(Client(url.strip(), token.strip()), output, full=args.full, overwrite=args.overwrite, workers=args.workers)
     except (ExportError, OSError, EOFError) as exc:
         print(f"Export failed: {exc}", file=sys.stderr)
         return 1
-    print(f"Exported to {output}")
+    print(f"Exported to {output}. Read report.txt and report.json in the archive for coverage and verification.")
     return 0
 
 
