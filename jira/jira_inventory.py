@@ -287,7 +287,8 @@ class JiraInventory:
                 fid = ref["id"]
                 name = f"inventory/filters/{fid}.json"
                 if name not in self.coverage:
-                    self._object(name, f"{self.api}/filter/{fid}")
+                    # Jira documents HTTP 400 when the filter is missing or not visible to the caller.
+                    self._object(name, f"{self.api}/filter/{fid}", optional_status=(400, 403, 404))
             sprints = f"{base}/sprints.jsonl"
             if kind == "kanban":
                 self.coverage[sprints] = {"status": "skipped", "count": 0, "reason": f"{kind} board: no Scrum sprint catalog"}

@@ -235,6 +235,10 @@ class JiraClient:
         try:
             me = self.request(f"/rest/api/{version}/myself")
         except JiraHTTPError as exc:
+            if exc.status == 403 and self.cloud_id:
+                # A scoped API token without read:jira-user cannot read /myself although exports may work.
+                print("Не удалось проверить пользователя: токену не хватает scope read:jira-user. Продолжаю.", file=sys.stderr)
+                return "не проверен"
             if exc.status not in (401, 403):
                 raise
             hint = ""
