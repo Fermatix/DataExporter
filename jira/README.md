@@ -1,6 +1,6 @@
 # Jira exporter
 
-1. From the repository root, run `make jira-full`. Enter your Jira HTTPS URL. For Cloud use your email and API token; for Server / Data Center with a personal access token, leave the login blank and enter the token.
+1. From the repository root, run `make jira-full`. Enter your Jira HTTPS address. A page URL copied from the browser works too: the page part, such as `/browse/KEY-1` or `/jira/software/projects/KEY/boards/1`, is dropped automatically, while a Server / Data Center context path like `https://jira.example/jira` is kept. If Jira answers with an HTTP error, the message names the requested URL so you can see which address was used. For Cloud use your email and API token; for Server / Data Center with a personal access token, leave the login blank and enter the token.
 2. Open `exports/full.zip`. Read `report.txt`, then open `issues.csv` in Excel or read `issues.jsonl` for all issue fields returned by search. Look under `projects/` for the same formats per project, including empty projects. In JSONL, each downloaded attachment has an `archivePath`.
 3. To replace the archive, run `make full-refresh`. Full mode processes up to eight issues concurrently. Quick mode reads up to eight projects concurrently when exporting all projects; set `WORKERS=1` for serial reads or choose up to 8. For issues only, use `make export` or `make refresh` (`exports/issues.zip`). Run `make help` for filters and other options.
 

@@ -26,7 +26,7 @@ from threading import BoundedSemaphore
 from typing import Any, Iterator
 from zipfile import ZIP_DEFLATED, ZipFile
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
@@ -59,6 +59,26 @@ class NoRedirects(HTTPRedirectHandler):
         return None
 
 
+# Path segments that start Jira pages or the API; nothing from them onwards belongs to the site address.
+UI_SEGMENTS = frozenset({"browse", "secure", "projects", "issues", "plugins", "rest", "servicedesk", "login.jsp"})
+# Cloud areas served under /jira/: there the /jira prefix is part of the page, not a context path.
+CLOUD_UI_SEGMENTS = frozenset({"software", "core", "servicedesk", "your-work", "dashboards", "people", "plans",
+                               "filters", "settings", "polaris", "discovery", "ops", "apps", "for-you"})
+
+
+def site_path(hostname: str, path: str) -> str:
+    """Drop a page path copied from the browser, keeping a Server / Data Center context path."""
+    if hostname.lower().endswith(".atlassian.net"):
+        return ""  # Cloud sites never have a context path.
+    segments = path.strip("/").split("/")
+    for index, segment in enumerate(segments):
+        if segment == "jira" and index + 1 < len(segments) and segments[index + 1] in CLOUD_UI_SEGMENTS:
+            return "".join("/" + part for part in segments[:index])
+        if segment in UI_SEGMENTS:
+            return "".join("/" + part for part in segments[:index])
+    return path
+
+
 def normalize_url(value: str) -> str:
     value = value.strip().rstrip("/")
     if any(ord(char) < 32 or ord(char) == 127 for char in value):
@@ -70,10 +90,13 @@ def normalize_url(value: str) -> str:
         raise ExportError("Некорректный адрес Jira: проверьте имя сервера и порт.") from None
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise ExportError("Укажите полный адрес Jira, например https://company.atlassian.net.")
-    if parsed.username or parsed.password or parsed.query or parsed.fragment:
-        raise ExportError("Адрес Jira не должен содержать логин, пароль, параметры или #fragment.")
+    if parsed.username or parsed.password:
+        raise ExportError("Адрес Jira не должен содержать логин и пароль.")
+    path = site_path(parsed.hostname, parsed.path).rstrip("/")
+    if path == parsed.path.rstrip("/") and (parsed.query or parsed.fragment):
+        raise ExportError("Адрес Jira не должен содержать параметры или #fragment.")
     # A context path such as https://company.example/jira is supported.
-    return value
+    return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
 
 
 class JiraClient:
@@ -148,7 +171,7 @@ class JiraClient:
                     print(f"Jira временно недоступна или ограничила запросы. Повтор через {delay:g} с.", file=sys.stderr)
                     time.sleep(delay)
                     continue
-                message = self._http_error(exc)
+                message = self._http_error(exc, req)
                 exc.close()
                 raise JiraHTTPError(exc.code, message) from None
             except (URLError, OSError, HTTPException) as exc:
@@ -164,7 +187,7 @@ class JiraClient:
         raise ExportError("Не удалось получить ответ Jira.")
 
     @staticmethod
-    def _http_error(exc: HTTPError) -> str:
+    def _http_error(exc: HTTPError, req: Request) -> str:
         explanations = {
             400: "Проверьте JQL, ключ проекта и имена дополнительных полей.",
             401: "Проверьте токен и способ входа. Для Cloud обычно нужны email и API token; для Data Center — Personal Access Token.",
@@ -173,10 +196,12 @@ class JiraClient:
             410: "Метод API больше недоступен. Проверьте тип Jira и версию экспортёра.",
             429: "Лимит запросов Jira: все повторные попытки исчерпаны. Повторите выгрузку позже.",
         }
+        # The request URL carries no credentials; the query string is dropped to keep the message short.
+        requested = f"{req.get_method()} {urlunsplit(urlsplit(req.full_url)._replace(query='', fragment=''))}"
         if 300 <= exc.code < 400:
-            return f"Jira вернула перенаправление HTTP {exc.code}. Укажите конечный HTTPS-адрес REST API; переход на страницу входа SSO не поддерживается."
+            return f"Jira вернула перенаправление HTTP {exc.code} на {requested}. Укажите конечный HTTPS-адрес REST API; переход на страницу входа SSO не поддерживается."
         # Do not echo arbitrary server bodies: they may contain credentials or HTML.
-        return f"Jira: HTTP {exc.code}. {explanations.get(exc.code, 'Сервер отклонил запрос; проверьте его доступность.')}"
+        return f"Jira: HTTP {exc.code} на {requested}. {explanations.get(exc.code, 'Сервер отклонил запрос; проверьте его доступность.')}"
 
     def detect_type(self) -> str:
         if self.cloud_id:
@@ -701,7 +726,10 @@ def main(argv: list[str] | None = None) -> int:
             args.url = input("Адрес Jira (https://…): ").strip()
         if not args.url:
             raise ExportError("Укажите --url или переменную окружения JIRA_URL.")
+        entered = args.url
         args.url = normalize_url(args.url)
+        if args.url != entered.strip().rstrip("/"):
+            print(f"Адрес Jira приведён к {args.url}: путь страницы отброшен.", file=sys.stderr)
         if not args.email and args.auth != "bearer" and interactive:
             args.email = input("Email / логин (Enter, если используете Personal Access Token): ").strip()
         token = os.environ.get("JIRA_TOKEN", "")
