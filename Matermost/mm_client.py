@@ -13,17 +13,78 @@ from itertools import chain, count
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import BinaryIO, TypeVar
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 
 class ExportError(Exception):
     """The export could not be completed."""
 
 
+_HINTS = {
+    401: "Check the token.",
+    403: "No permission for this resource, or the token lacks the required role.",
+    404: "Check the site URL and its context path; the resource may also be hidden from this account.",
+}
+
+
 class _StatusError(ExportError):
-    def __init__(self, status: int):
-        super().__init__(f"Mattermost returned HTTP {status}.")
+    def __init__(self, status: int, url: str | None = None, detail: str = ""):
+        where = f" on GET {url}" if url else ""
+        hint = _HINTS.get(status, "Server error; retry later." if status >= 500 else "")
+        super().__init__(f"Mattermost returned HTTP {status}{where}.{' ' + hint if hint else ''}{' ' + detail if detail else ''}")
         self.status = status
+
+
+# Documented error ids mapped to fixed phrases; server bodies are never echoed.
+_KNOWN_ERRORS = {
+    "api.context.session_expired.app_error": "The token is invalid or expired.",
+    "api.context.invalid_token.error": "The token is invalid or expired.",
+    "app.user_access_token.disabled": "Personal access tokens are disabled on this server.",
+    "app.user_access_token.invalid_or_missing": "The personal access token was revoked or is invalid.",
+    "api.context.mfa_required.app_error": "Multi-factor authentication is required for this account.",
+    "api.context.permissions.app_error": "The account lacks permission for this resource.",
+}
+
+
+def _known_reason(body: bytes) -> str:
+    try:
+        error = json.loads(body[:2048])
+    except (ValueError, RecursionError):
+        return ""
+    return _KNOWN_ERRORS.get(error.get("id"), "") if isinstance(error, dict) else ""
+
+
+def _redirect_message(url: str) -> str:
+    # The target is not shown: a Location header may carry a signed or private address.
+    return (f"Mattermost redirects GET {url} elsewhere; the site URL is probably different. "
+            "Use the address shown in the browser when you are signed in.")
+
+
+def is_server_error(exc: BaseException) -> bool:
+    """HTTP 5xx after retries; an optional object may be skipped, a core read may not."""
+    return isinstance(exc, _StatusError) and exc.status >= 500
+
+
+# Browser page paths that are never part of the site address.
+_TEAM_PAGES = frozenset({"channels", "messages", "pl", "threads", "drafts", "integrations", "emoji"})
+_SITE_PAGES = frozenset({"login", "signup_user_complete", "signup_email", "select_team", "admin_console", "api",
+                         "plugins", "error", "landing", "reset_password", "create_team", "terms_of_service",
+                         "boards", "playbooks", "help", "oauth", "static", "files"})
+
+
+def site_url(url: str) -> str:
+    """Drop a page path copied from the browser; keep a context path such as /chat."""
+    parts = urlsplit(url.strip().rstrip("/"))
+    segments = [part for part in parts.path.split("/") if part]
+    for index, segment in enumerate(segments):
+        if segment in _TEAM_PAGES and index >= 1:
+            cut = index - 1
+        elif segment in _SITE_PAGES:
+            cut = index
+        else:
+            continue
+        return urlunsplit((parts.scheme, parts.netloc, "".join("/" + part for part in segments[:cut]), "", ""))
+    return url.strip().rstrip("/")
 
 
 class _ScheduledPostsDisabled(_StatusError):
@@ -142,6 +203,24 @@ class Client:
         self._own_id: str | None = None
         self.network_slots = nullcontext()
 
+    def _url(self, path: str) -> str:
+        port = f":{self._port}" if self._port else ""
+        return f"https://{self._host}{port}{self._api}{path.partition('?')[0]}"
+
+    def verify_login(self) -> str:
+        """Fail fast with a clear reason when the token or site URL is wrong."""
+        try:
+            me = self._json("/users/me")
+        except _StatusError as err:
+            if err.status in (401, 403):
+                raise ExportError(f"Login failed. {err}") from None
+            if err.status == 404:
+                raise ExportError(f"The URL does not answer as a Mattermost server. {err}") from None
+            raise
+        if not isinstance(me, dict) or not isinstance(me.get("username"), str) or not me["username"]:
+            raise ExportError("Invalid Mattermost user profile.")
+        return me["username"]
+
     def _get(self, path: str, consume: Callable[[HTTPResponse], _T]) -> _T:
         # Only send origin-form paths over TLS to the configured host. http.client
         # neither follows redirects nor consults proxy or netrc settings.
@@ -154,9 +233,12 @@ class Client:
                     with conn.getresponse() as resp:
                         if resp.status == 200:
                             return consume(resp)
+                        if resp.status in (301, 302, 303, 307, 308):
+                            raise ExportError(_redirect_message(self._url(path)))
+                        body = resp.read(8192) if 400 <= resp.status < 500 else b""
                         if resp.status == 400 and path.startswith("/posts/scheduled/team/"):
                             try:
-                                error = json.loads(resp.read(8192))
+                                error = json.loads(body)
                             except (ValueError, RecursionError):
                                 error = None
                             if isinstance(error, dict) and error.get("id") in (
@@ -164,7 +246,7 @@ class Client:
                             ):
                                 raise _ScheduledPostsDisabled(400)
                         if resp.status not in _RETRYABLE or attempt == _ATTEMPTS - 1:
-                            raise _StatusError(resp.status)
+                            raise _StatusError(resp.status, self._url(path), _known_reason(body))
                         retry_after = resp.getheader("Retry-After")
             except ssl.SSLError:
                 raise ExportError("Mattermost TLS connection failed.") from None
@@ -182,7 +264,9 @@ class Client:
             try:
                 return json.loads(resp.read())
             except (ValueError, RecursionError):
-                raise ExportError("Invalid JSON in Mattermost response.") from None
+                raise ExportError(f"Mattermost returned a non-JSON response on GET {self._url(path)}. "
+                                  "If that address shows a web page, use the site root "
+                                  "(https://host or https://host/subpath).") from None
         return self._get(path, read)
 
     def channels(self) -> Iterator[dict]:

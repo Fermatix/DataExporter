@@ -14,7 +14,7 @@ from zipfile import ZipFile
 if __package__:
     from .mm_client import Client, ExportError, is_unavailable, is_unsupported
 else:
-    from mm_client import Client, ExportError, is_unavailable, is_unsupported
+    from mm_client import Client, ExportError, is_unavailable, is_unsupported, is_server_error
 
 
 # Directory exports exclude authentication fields, arbitrary user props,
@@ -136,7 +136,8 @@ class Inventory:
         try:
             yield
         except ExportError as exc:
-            if not (is_unavailable(exc) or is_unsupported(exc)):
+            # Mattermost documents HTTP 500 for single optional objects such as emoji images.
+            if not (is_unavailable(exc) or is_unsupported(exc) or is_server_error(exc)):
                 raise
             entry.update(status="partial" if entry["count"] else "unavailable", reason=f"HTTP {exc.status}")
         else:

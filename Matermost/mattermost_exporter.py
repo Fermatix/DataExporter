@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import getpass
 import hashlib
 import json
 import os
@@ -12,12 +11,11 @@ import re
 import sys
 import tempfile
 import unicodedata
-import warnings
 from contextlib import contextmanager
 from threading import BoundedSemaphore
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from mm_client import Client, ExportError
+from mm_client import Client, ExportError, is_unsupported, site_url
 from mm_inventory import Inventory, is_unavailable
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -119,7 +117,7 @@ def archive_files(client, archive, directory, pending, manifest, groups, workers
             try:
                 row["metadata"].update(client.download(row["file_id"], local))
             except ExportError as exc:
-                if not is_unavailable(exc):
+                if not (is_unavailable(exc) or is_unsupported(exc)):  # 501: file serving disabled
                     raise
                 error = str(exc)
         return row, local, error
@@ -316,7 +314,7 @@ def export_archive(client: Client, output: Path, *, full: bool = False,
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, epilog=(
-        "Set MATTERMOST_TOKEN for unattended use, or enter the token at the hidden prompt."))
+        "Set MATTERMOST_TOKEN for unattended use, or enter the token at the prompt."))
     parser.add_argument("--url", default=os.environ.get("MATTERMOST_URL"),
                         help="Server URL (default: MATTERMOST_URL)")
     parser.add_argument("--workers", type=worker_count, default=DEFAULT_WORKERS, help="Concurrent channel reads and file downloads (1–8; default: %(default)s)")
@@ -330,17 +328,19 @@ def main(argv: list[str] | None = None) -> int:
         url = args.url or (input("Mattermost URL: ") if sys.stdin.isatty() else "")
         if not url.strip():
             raise ExportError("Supply --url or set MATTERMOST_URL.")
+        entered, url = url.strip(), site_url(url)
+        if url != entered.rstrip("/"):
+            print(f"Server URL adjusted to {url}: page path dropped.", file=sys.stderr)
         token = os.environ.get("MATTERMOST_TOKEN")
         if not token:
-            with warnings.catch_warnings():
-                warnings.simplefilter("error", getpass.GetPassWarning)
-                try:
-                    token = getpass.getpass("Mattermost token: ")
-                except getpass.GetPassWarning:
-                    raise ExportError("No secure token prompt available. Set MATTERMOST_TOKEN.") from None
+            if not sys.stdin.isatty():
+                raise ExportError("No prompt available. Set MATTERMOST_TOKEN.")
+            token = input("Mattermost token: ")  # Shown while typing so pasting mistakes are visible.
         if not token.strip():
             raise ExportError("A Mattermost token is required.")
-        export_archive(Client(url.strip(), token.strip()), output, full=args.full, overwrite=args.overwrite, workers=args.workers)
+        client = Client(url, token.strip())
+        print(f"Signed in to Mattermost as @{client.verify_login()}.", file=sys.stderr)
+        export_archive(client, output, full=args.full, overwrite=args.overwrite, workers=args.workers)
     except (ExportError, OSError, EOFError) as exc:
         print(f"Export failed: {exc}", file=sys.stderr)
         return 1

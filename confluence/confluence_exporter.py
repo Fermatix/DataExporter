@@ -138,7 +138,14 @@ class Export:
         elif link.scheme:
             raise ValueError("Unexpected asset link scheme")
         path = link.path.removeprefix("/wiki/").lstrip("/")
-        return self.api.download(self.context + path + ("?" + link.query if link.query else ""), target)
+        try:
+            return self.api.download(self.context + path + ("?" + link.query if link.query else ""), target)
+        except ApiError as exc:
+            if exc.status != 401:
+                raise
+            # Credentials were verified at start-up; Atlassian retired /wiki/download/attachments
+            # for API-token access in November 2025 and now answers 401 there.
+            raise ApiError(410, f"Legacy download route is no longer served for API tokens. {exc}") from None
 
     def space(self, row, name, route, scope):
         detail = self.one(name + "/detail", route, SPACE, scope=scope) or row

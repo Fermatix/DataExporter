@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import base64
 from collections import Counter
-import getpass
 from email.utils import parsedate_to_datetime
 import hashlib
 from http.client import HTTPSConnection, HTTPException, IncompleteRead
@@ -31,6 +30,107 @@ class ApiError(Exception):
     def __init__(self, status, message=None):
         self.status = status
         super().__init__(message or f"HTTP {status}")
+
+
+HTTP_HINTS = {
+    401: "Check the token or credentials.",
+    403: "No permission for this resource, or the token is invalid or lacks a scope.",
+    404: "Not found: check the server URL and path, and that this account can see the resource.",
+    429: "Rate limited; retry later.",
+}
+
+
+# Documented service phrases mapped to fixed explanations; response bodies are never echoed.
+KNOWN_REASONS = (
+    ("invalid key", "Trello rejected the API key."),
+    ("invalid token", "The service rejected the token (revoked, expired, or issued for another key)."),
+    ("unauthorized permission requested", "This account cannot read that board, card or workspace."),
+    ("invalid scope", "The token lacks a required scope."),
+    ("limited by figma plan", "This resource is limited by the Figma plan."),
+)
+
+
+def known_reason(body):
+    text = body[:300].decode("utf-8", "replace").lower() if body else ""
+    return next((reason for phrase, reason in KNOWN_REASONS if phrase in text), "")
+
+
+def http_error(status, url, body=b"", retry_after=None):
+    """Name the request without its query string; URLs here never carry credentials."""
+    u = urlsplit(url)
+    hint = HTTP_HINTS.get(status, "Server error; retry later." if status >= 500 else "")
+    if retry_after is not None:
+        hint = f"{hint} The server asked to wait {retry_after:.0f} s."
+    detail = known_reason(body) if 400 <= status < 500 else ""
+    return ApiError(status, f"HTTP {status} on GET {urlunsplit((u.scheme, u.netloc, u.path, '', ''))}."
+                            f"{' ' + hint if hint else ''}{' ' + detail if detail else ''}")
+
+
+# Statuses that mean a single resource is unavailable to this account rather than a broken run.
+# 429 is only tolerated for Figma, whose per-endpoint buckets expect long render waits.
+OPTIONAL_STATUSES = frozenset({400, 402, 403, 404, 405, 410, 413, 414, 422, 449, 501})
+
+
+# Browser page paths that are never part of the API base address.
+CONFLUENCE_UI = frozenset({"spaces", "pages", "display", "people", "plugins", "rest", "api", "x", "label",
+                           "search", "admin", "home", "dashboard.action", "login.action", "collector", "download"})
+YOUTRACK_UI = frozenset({"issues", "issue", "agiles", "articles", "dashboard", "dashboards", "projects", "reports",
+                         "users", "groups", "admin", "api", "hub", "timesheets", "gantt", "settings", "oauth",
+                         "login", "newIssue", "tags", "saved-queries", "youtrack-help"})
+
+WHOAMI = {
+    "trello": ("1/members/me", {"fields": "fullName,username"}, ("fullName", "username")),
+    "confluence": ("rest/api/user/current", None, ("displayName", "publicName", "email")),
+    "figma": ("v1/me", None, ("handle", "email")),
+    "youtrack": ("api/users/me", {"fields": "login,name"}, ("name", "login")),
+}
+
+
+def site_url(service, value):
+    """Drop a page path copied from the browser; keep a context path such as /youtrack or /wiki."""
+    u = urlsplit(value.strip().rstrip("/"))
+    segments = [part for part in u.path.split("/") if part]
+    cut = None
+    if service == "confluence":
+        if "wiki" in segments:
+            cut = segments.index("wiki") + 1
+        else:
+            cut = next((i for i, part in enumerate(segments) if part in CONFLUENCE_UI), None)
+    elif service == "youtrack":
+        cut = next((i for i, part in enumerate(segments) if part in YOUTRACK_UI), None)
+    if cut is not None and cut < len(segments):
+        segments, query, fragment = segments[:cut], "", ""
+    else:
+        query, fragment = u.query, u.fragment
+    if service == "confluence" and not segments:
+        segments = ["wiki"]  # Atlassian Cloud serves Confluence under /wiki.
+    return urlunsplit((u.scheme, u.netloc, "".join("/" + part for part in segments), query, fragment))
+
+
+def verify_login(service, api):
+    """Fail fast on bad credentials: Atlassian sites answer wrong credentials as anonymous, Figma with 403."""
+    path, params, keys = WHOAMI[service]
+    try:
+        me = api.get(path, params)
+    except ApiError as exc:
+        if exc.status == 403 and service != "confluence":
+            print(f"Could not verify the account, continuing. {exc}", file=sys.stderr)
+            return None
+        if exc.status == 403:
+            raise ValueError("Login failed: this account has no Confluence access on this site, or the email "
+                             f"and API token were rejected (Confluence then answers as an anonymous user). {exc}") from None
+        if exc.status == 401:
+            raise ValueError(f"Login failed. {exc}") from None
+        if exc.status == 404:
+            extra = (" Confluence Cloud answers only on the original <site>.atlassian.net address under /wiki, "
+                     "not on a custom domain." if service == "confluence" else "")
+            raise ValueError(f"The server URL does not answer as {service}.{extra} {exc}") from None
+        raise
+    name = next((me[key] for key in keys if isinstance(me, dict) and isinstance(me.get(key), str) and me[key]), None)
+    if not name or (service == "confluence" and isinstance(me, dict) and me.get("type") == "anonymous"):
+        raise ValueError(f"Login failed: {service} did not recognise the credentials and answered as an anonymous user.")
+    print(f"Signed in to {service} as {name}.", file=sys.stderr)
+    return name
 
 
 def segment(value):
@@ -123,7 +223,7 @@ class Api:
                     if bucket:
                         with self.rate_lock:
                             if self.blocked_until.get(bucket, 0) > time.monotonic():
-                                raise ApiError(429)
+                                raise http_error(429, current)
                     conn = (_PublicHTTPS if public else HTTPSConnection)(
                         u.hostname, u.port or 443, timeout=60, context=self.tls)
                     with self.slots:
@@ -137,7 +237,7 @@ class Api:
                             if resp.status in (301,302,303,307,308):
                                 loc = resp.getheader("Location")
                                 if not loc:
-                                    raise ApiError(resp.status)
+                                    raise http_error(resp.status, current)
                                 current = urljoin(current, loc)
                                 dest = _url(current)
                                 if not public:
@@ -155,19 +255,29 @@ class Api:
                                         pause = (int(delay) if delay.isdecimal() else
                                                  max(0, parsedate_to_datetime(delay).timestamp()-time.time()))
                                     except (ValueError,TypeError,OverflowError):
-                                        raise ApiError(resp.status) from None
+                                        raise http_error(resp.status, current) from None
+                                elif resp.status == 429 and u.hostname == "api.trello.com":
+                                    pause = 10  # Trello limits per 10-second window and sends no Retry-After.
                                 else:
                                     pause = 2 ** attempt
-                                if resp.status == 429 and bucket and (pause > 30 or attempt == 2):
+                                # Honour a long Retry-After (Atlassian: up to the hourly reset; Figma: per-minute
+                                # tiers) rather than silently turning the rest of the run into gaps.
+                                if resp.status == 429 and bucket and (pause > 900 or attempt == 2):
                                     with self.rate_lock:
                                         self.blocked_until[bucket] = time.monotonic() + min(pause, 86400)
-                                if pause > 30 or attempt == 2:
-                                    raise ApiError(resp.status)
+                                if pause > 900 or attempt == 2:
+                                    raise http_error(resp.status, current, retry_after=pause)
                                 break
                             if resp.status != 200:
-                                raise ApiError(resp.status)
+                                raise http_error(resp.status, current, resp.read(300))
                             if target is None:
-                                return json.loads(resp.read())
+                                try:
+                                    return json.loads(resp.read())
+                                except ValueError:
+                                    u2 = urlsplit(current)
+                                    raise ValueError("Expected JSON but received another kind of response on GET "
+                                                     f"{urlunsplit((u2.scheme, u2.netloc, u2.path, '', ''))}. "
+                                                     "Check the server URL and its context path.") from None
                             if resp.getheader("Content-Encoding","identity").lower() != "identity":
                                 raise ValueError("Unexpected compressed binary response.")
                             size = 0
@@ -209,6 +319,7 @@ class Archive:
         self.groups, self.resources, self.paths = {}, {}, {}
         self.notes = []
         self.lock = Lock()
+        self.optional = set(OPTIONAL_STATUSES)
 
     def note(self, message):
         with self.lock:
@@ -244,9 +355,9 @@ class Archive:
                     f.write("\n")
                     entry["count"] += 1
             except ApiError as exc:
-                if exc.status not in (400,402,403,404,405,410,413,414,422,429,501):
+                if exc.status not in self.optional:
                     raise
-                entry.update(status="partial" if entry["count"] else "unavailable", http_status=exc.status)
+                entry.update(status="partial" if entry["count"] else "unavailable", http_status=exc.status, reason=str(exc))
             else:
                 if entry["status"] == "reading":
                     entry["status"] = "read"
@@ -262,8 +373,8 @@ class Archive:
         try:
             n = fetch(local)
         except ApiError as exc:
-            entry.update(status="unavailable", http_status=exc.status)
-            if exc.status not in (400,402,403,404,405,410,413,414,422,429,501):
+            entry.update(status="unavailable", http_status=exc.status, reason=str(exc))
+            if exc.status not in self.optional:
                 raise
             return 0
         size = local.stat().st_size
@@ -313,11 +424,13 @@ def run_cli(service, export_fn, argv=None, configure=None):
     parser.add_argument("--overwrite", action="store_true")
     if configure:
         configure(parser)
+    # Trello allows 100 requests per 10 seconds per token; Figma file and image reads are 10-20 per minute.
+    parser.set_defaults(workers={"trello": 3, "figma": 2}.get(service, DEFAULT_WORKERS))
     args = parser.parse_args(argv)
     def setting(key, label, hidden=False):
         value = os.environ.get(prefix+"_"+key)
         if not value and sys.stdin.isatty():
-            value = (getpass.getpass if hidden else input)(label+": ")
+            value = input(label+": ")  # Tokens are shown while typing so pasting mistakes are visible.
         if not value:
             raise ValueError("Set "+prefix+"_"+key)
         return value.strip()
@@ -328,6 +441,9 @@ def run_cli(service, export_fn, argv=None, configure=None):
         base = args.url or defaults.get(service) or setting("URL", "HTTPS server URL")
         if service in defaults and base.rstrip("/") != defaults[service]:
             raise ValueError("Use the official "+service+" API base URL.")
+        entered, base = base, site_url(service, base)
+        if base != entered.strip().rstrip("/"):
+            print(f"Server URL adjusted to {base}: page path dropped.", file=sys.stderr)
         if service == "trello":
             key = setting("KEY","Trello API key",True)
             token = setting("TOKEN","Trello token",True)
@@ -337,20 +453,33 @@ def run_cli(service, export_fn, argv=None, configure=None):
             email = setting("EMAIL","Atlassian email")
             token = setting("TOKEN","Atlassian API token",True)
             headers = {"Authorization":"Basic "+base64.b64encode(f"{email}:{token}".encode()).decode()}
-            if not urlsplit(base).path.rstrip("/"):
-                base = base.rstrip("/") + "/wiki"
         elif service == "figma":
             headers = {"X-Figma-Token":setting("TOKEN","Figma personal access token",True)}
         else:
             headers = {"Authorization":"Bearer "+setting("TOKEN","YouTrack permanent token",True)}
         api = Api(base, headers, args.workers)
+        verify_login(service, api)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=args.output.parent, prefix=".export-") as tmp:
             out = Archive(tmp, service, args.workers)
+            if service == "trello":
+                # Once the identity check passed, Trello's 401 means "no permission for this board".
+                out.optional.add(401)
+            if service == "figma":
+                out.optional.add(429)  # Render buckets stay blocked; other resources continue.
+                out.optional.add(401)  # After /v1/me passed, 401 is an endpoint-specific scope gap.
             export_fn(api, out, args)
             out.finish(args.output, args.overwrite)
         print(f"Saved {args.output}. See report.txt for coverage and gaps.")
         return 0
+    except (socket.gaierror, ConnectionError, TimeoutError, ssl.SSLError) as exc:
+        host = urlsplit(locals().get("base") or args.url or "").hostname or "the server"
+        print(f"Export failed: could not connect to {host} ({exc}). Check the server URL, VPN and network.", file=sys.stderr)
+        return 1
     except (OSError, EOFError, ValueError, ApiError, RuntimeError, HTTPException) as exc:
         print(f"Export failed: {exc}", file=sys.stderr)
+        return 1
+    except (KeyError, TypeError, AttributeError) as exc:
+        print(f"Export failed: {service} returned an unexpected response shape ({exc!r}). "
+              "Retry; if it repeats, report it with report.json.", file=sys.stderr)
         return 1

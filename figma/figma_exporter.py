@@ -19,6 +19,20 @@ def valid_key(raw):
     return raw
 
 
+def container_id(raw, kind):
+    """Accept a team or project ID, or the browser link that contains it."""
+    if "://" not in raw:
+        return valid_key(raw)
+    url = urlsplit(raw)
+    parts = url.path.strip("/").split("/")
+    markers = ("team",) if kind == "team" else ("project", "folder")
+    if url.scheme == "https" and url.hostname in ("figma.com", "www.figma.com"):
+        for index, part in enumerate(parts[:-1]):
+            if part in markers:
+                return valid_key(parts[index + 1])
+    raise ValueError(f"Expected a Figma {kind} link such as https://www.figma.com/files/{markers[0]}/ID/... or a {kind} ID.")
+
+
 def file_key(raw):
     if "://" not in raw:
         return valid_key(raw)
@@ -34,8 +48,8 @@ def file_key(raw):
 
 
 def configure(p):
-    for opt, env, desc in (("file","FIGMA_FILES","file keys or design URLs"),("team","FIGMA_TEAMS","team IDs"),
-                           ("folder","FIGMA_FOLDERS","folder IDs")):
+    for opt, env, desc in (("file","FIGMA_FILES","file keys or design URLs"),("team","FIGMA_TEAMS","team IDs or team links"),
+                           ("folder","FIGMA_FOLDERS","project (folder) IDs or links")):
         p.add_argument("--"+opt, action="append", default=os.environ.get(env,"").split(),
                        help=f"Repeat for multiple {desc}; or set {env} (space-separated).")
     p.add_argument("--skip-version-documents", action="store_true",
@@ -85,7 +99,7 @@ def _png(api, url, target):
 
 def export(api, out, args):
     keys = list(map(file_key, args.file))
-    folders = deque(map(valid_key, args.folder))
+    folders = deque(container_id(folder, "folder") for folder in args.folder)
     if not (keys or folders or args.team):
         if not sys.stdin.isatty():
             raise ValueError("Supply --file, --team, --folder, or FIGMA_FILES/FIGMA_TEAMS/FIGMA_FOLDERS.")
@@ -93,7 +107,7 @@ def export(api, out, args):
         if not keys:
             raise ValueError("At least one Figma file or team is needed.")
 
-    for team in dict.fromkeys(map(valid_key, args.team)):
+    for team in dict.fromkeys(container_id(team, "team") for team in args.team):
         def roots():
             try:
                 payload = api.get(f"/v2/teams/{team}/folders")
@@ -178,10 +192,20 @@ def export(api, out, args):
                     params = {"format":"png","scale":1,"ids":",".join(n["id"] for n in batch)}
                     if current.get("version"):
                         params["version"] = current["version"]
-                    images = api.get("/v1/images/"+key, params)["images"]
+                    try:
+                        images = api.get("/v1/images/"+key, params)["images"]
+                    except ApiError as exc:
+                        if exc.status != 500:
+                            raise
+                        # Figma documents HTTP 500 as "unexpected rendering error"; keep the other batches.
+                        out.note(f"{key}: Figma could not render {len(batch)} nodes (HTTP 500 from /v1/images); recorded as failed renders.")
+                        stats["failed_renders"] = stats.get("failed_renders", 0) + len(batch)
+                        for n in batch:
+                            yield dict(node_id=n["id"], name=n.get("name"), type=n.get("type"), requested_path=None, error="HTTP 500")
+                        continue
                     for n in batch:
                         node_id = n["id"]
-                        url = images[node_id]
+                        url = images.get(node_id) if isinstance(images, dict) else None
                         member = prefix+"png/"+segment(node_id)+".png" if url else None
                         if member:
                             out.file(member, lambda t: _png(api, url, t), scope=key)

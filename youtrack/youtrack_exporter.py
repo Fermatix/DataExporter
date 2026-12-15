@@ -73,6 +73,10 @@ def pages(api, path, fields, note):
     seen = set()
     while True:
         params = {"fields": fields, "$top": 100, "$skip": skip}
+        if path == "issues":
+            # The default order is "updated desc", so an edit during the export moves rows
+            # between pages. Creation order is stable while paging by offset.
+            params["query"] = "sort by: created asc"
         try:
             response = api.get("api/" + path, params)
         except ApiError as exc:
@@ -86,28 +90,35 @@ def pages(api, path, fields, note):
         batch = objects(response, path)
         if not batch:
             return
+        fresh = 0
         for row in batch:
             key = row.get("id")
             if key is not None and key in seen:
-                raise ValueError(f"Duplicate ID during pagination of {path}; retry on a stable instance")
+                note(f"{path}: {key} appeared twice while paging (edited during the export); kept the first copy")
+                continue
             if key is not None:
                 seen.add(key)
+            fresh += 1
             yield row
+        if not fresh:
+            raise ValueError(f"Pagination of {path} repeated a full page without new IDs; retry on a stable instance")
         # The server can enforce a smaller page size than requested.
         skip += len(batch)
 
 
 def history(api, path, fields, categories):
     params = {"fields": f"activities({fields}),afterCursor,hasAfter",
-              "categories": ",".join(categories), "reverse": "false"}
+              "categories": ",".join(categories), "reverse": "false", "$top": 100}
     seen = set()
     while True:
         page = api.get("api/" + path, params)
+        if not isinstance(page, dict) or not isinstance(page.get("activities"), list):
+            raise ValueError(f"Expected an activities page from {path}")
         yield from objects(page["activities"], path)
-        if page["hasAfter"] is False:
+        if page.get("hasAfter") is False:
             return
         cursor = page.get("afterCursor")
-        if page["hasAfter"] is not True or not isinstance(cursor, str) or not cursor or cursor in seen:
+        if page.get("hasAfter") is not True or not isinstance(cursor, str) or not cursor or cursor in seen:
             raise ValueError(f"Invalid or repeated activity cursor for {path}")
         seen.add(cursor)
         params["cursor"] = cursor
