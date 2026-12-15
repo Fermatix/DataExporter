@@ -164,7 +164,8 @@ def spool_channel(client, directory, channel, full, include_deleted):
                     json_line(spool, post)
                 break
             except ExportError as exc:
-                if not full or not is_unavailable(exc):
+                # A channel this account cannot read (403/404) is recorded, not fatal, in both modes.
+                if not is_unavailable(exc):
                     raise
                 if include_deleted and not seen:
                     deleted_error = str(exc)

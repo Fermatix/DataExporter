@@ -136,7 +136,7 @@ def export(api, out, args):
                 folders.append(valid_key(row["id"]))
                 yield row
         out.rows(prefix+"/children.jsonl", children(), scope=folder)
-        out.rows(prefix+"/meta.jsonl", (api.get(base+"/meta") for _ in (0,)), scope=folder)
+        # /v2/folders/{id}/meta accepts only plan tokens and OAuth, never personal access tokens, so it is not requested.
         def files():
             try:
                 listing = api.get(base+"/files", {"branch_data":"true"})

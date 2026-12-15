@@ -129,6 +129,15 @@ def verify_login(service, api):
     name = next((me[key] for key in keys if isinstance(me, dict) and isinstance(me.get(key), str) and me[key]), None)
     if not name or (service == "confluence" and isinstance(me, dict) and me.get("type") == "anonymous"):
         raise ValueError(f"Login failed: {service} did not recognise the credentials and answered as an anonymous user.")
+    if service == "confluence":
+        # The v1 user endpoint also exists on Server / Data Center, where the v2 API this exporter needs is absent.
+        try:
+            api.get("api/v2/spaces", {"limit": 1})
+        except ApiError as exc:
+            if exc.status == 404:
+                raise ValueError("This looks like Confluence Server / Data Center (no /wiki/api/v2). "
+                                 f"The exporter supports Confluence Cloud only. {exc}") from None
+            raise
     print(f"Signed in to {service} as {name}.", file=sys.stderr)
     return name
 
