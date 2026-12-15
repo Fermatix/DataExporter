@@ -99,6 +99,18 @@ def _server_url(base: str, content: Any) -> str:
     return content
 
 
+def _download_url(base: str, item: dict, identifier: str) -> str:
+    """Use Jira's content link only on the configured origin. Jira builds that link from its
+    Base URL, which differs behind a reverse proxy, so fall back to the attachment servlet on
+    the address the user typed; credentials never go to a server-supplied host."""
+    try:
+        return _server_url(base, item.get("content"))
+    except ExportError:
+        filename = item.get("filename")
+        segment = quote(filename, safe="") if isinstance(filename, str) and filename not in ("", ".", "..") else "file"
+        return f"{base}/secure/attachment/{identifier}/{segment}"
+
+
 def _download(client: JiraClient, url: str, size: int, output: BinaryIO) -> None:
     for attempt in range(client.retries + 1):
         output.seek(0)
@@ -187,18 +199,28 @@ def save_attachments(client: JiraClient, issue: dict[str, Any], staging: Path, s
                 if type(size) is not int or size < 0:
                     raise ExportError("Некорректный размер вложения Jira.")
                 url = (f"{client.api_url}/rest/api/3/attachment/content/{identifier}?redirect=false"
-                       if cloud else _server_url(client.url, item.get("content")))
+                       if cloud else _download_url(client.url, item, identifier))
                 path = directory / _member_name(identifier, item.get("filename"))
+                gap = None
                 with path.open("xb") as output:
                     cleanup.callback(path.unlink, missing_ok=True)
                     try:
                         _download(client, url, size, output)
                     except JiraHTTPError as exc:
-                        if skipped is None or exc.status not in (403, 404):
+                        # Server / Data Center answers a login redirect (3xx) or 401 on /secure/attachment when
+                        # a Personal Access Token predates Jira 8.17 or SSO sits in front of the servlet.
+                        login_wall = exc.status == 401 or 300 <= exc.status < 400
+                        if skipped is None or not (exc.status in (403, 404) or login_wall):
                             raise
-                        skipped.append({"resource": "attachment", "id": identifier, "status": exc.status})
-                        item.pop("archivePath", None)
-                        continue
+                        gap = {"resource": "attachment", "id": identifier, "status": exc.status}
+                        if login_wall:
+                            gap["note"] = ("Download redirected to a login page or denied. On Jira Server / Data Center "
+                                           "attachments need Jira 8.17+ for Personal Access Tokens; SSO may intercept /secure/attachment.")
+                if gap:
+                    path.unlink(missing_ok=True)  # No empty placeholder for a skipped download.
+                    skipped.append(gap)
+                    item.pop("archivePath", None)
+                    continue
                 saved.append((item, path.relative_to(staging).as_posix()))
             for item, relative in saved:
                 item["archivePath"] = relative

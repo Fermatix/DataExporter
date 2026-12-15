@@ -66,8 +66,36 @@ CLOUD_UI_SEGMENTS = frozenset({"software", "core", "servicedesk", "your-work", "
 
 
 TYPE_HINT = ("Как понять тип: адрес company.atlassian.net это всегда Cloud, нужны email и API token; "
-             "свой домен вроде jira.company.ru это почти всегда Server / Data Center, логин оставьте пустым и введите Personal Access Token. "
+             "свой домен вроде jira.company.ru это почти всегда Server / Data Center, логин оставьте пустым и введите Personal Access Token "
+             "(в Jira старше 8.14 PAT нет, там нужны логин и пароль). "
              "Точно скажет <адрес>/rest/api/2/serverInfo в браузере, поле deploymentType.")
+BASIC_DISABLED = ("Jira отклонила Basic-аутентификацию (HTTP 403): в Jira 11 она отключена по умолчанию, "
+                  "в 8.16+ её может отключить администратор. Оставьте логин пустым и введите Personal Access Token.")
+# Jira Server / Data Center without a search index limit answers offset pages up to this window.
+DEFAULT_RESULT_WINDOW = 10000
+
+
+def strip_order_by(jql: str) -> str:
+    """Remove a trailing ORDER BY clause outside quotes so the exporter can impose its own order."""
+    lowered = jql.lower()
+    quote_char = None
+    cut = None
+    index = 0
+    while index < len(jql):
+        char = jql[index]
+        if quote_char:
+            if char == "\\":
+                index += 2
+                continue
+            if char == quote_char:
+                quote_char = None
+        elif char in "\"'":
+            quote_char = char
+        elif (re.match(r"order\s+by\b", lowered[index:]) and
+              (index == 0 or not (jql[index - 1].isalnum() or jql[index - 1] == "_"))):
+            cut = index
+        index += 1
+    return jql[:cut].rstrip() if cut is not None else jql
 
 
 def site_path(hostname: str, path: str) -> str:
@@ -206,7 +234,13 @@ class JiraClient:
         if 300 <= exc.code < 400:
             return f"Jira вернула перенаправление HTTP {exc.code} на {requested}. Укажите конечный HTTPS-адрес REST API; переход на страницу входа SSO не поддерживается."
         # Do not echo arbitrary server bodies: they may contain credentials or HTML.
-        return f"Jira: HTTP {exc.code} на {requested}. {explanations.get(exc.code, 'Сервер отклонил запрос; проверьте его доступность.')}"
+        message = f"Jira: HTTP {exc.code} на {requested}. {explanations.get(exc.code, 'Сервер отклонил запрос; проверьте его доступность.')}"
+        denied = (exc.headers.get("X-Authentication-Denied-Reason") or "") if exc.headers else ""
+        if "CAPTCHA" in denied.upper():
+            message += " Jira требует капчу после неудачных входов: войдите один раз через браузер и повторите."
+        elif exc.headers and (exc.headers.get("X-Seraph-LoginReason") or "").upper().startswith("AUTHENTICA"):
+            message += " Jira отвергла учётные данные (X-Seraph-LoginReason)."
+        return message
 
     def detect_type(self) -> str:
         if self.cloud_id:
@@ -219,7 +253,12 @@ class JiraClient:
         if host.endswith(".atlassian.net"):
             self.jira_type = "cloud"
         else:
-            info = self.request("/rest/api/2/serverInfo")
+            try:
+                info = self.request("/rest/api/2/serverInfo")
+            except JiraHTTPError as exc:
+                if exc.status == 403 and self.auth_scheme == "basic":
+                    raise ExportError(f"{BASIC_DISABLED} {exc}") from None
+                raise
             deployment = str(info.get("deploymentType", "")).lower().replace(" ", "")
             if deployment == "cloud":
                 self.jira_type = "cloud"
@@ -241,6 +280,8 @@ class JiraClient:
                 return "не проверен"
             if exc.status not in (401, 403):
                 raise
+            if exc.status == 403 and self.jira_type == "server" and self.auth_scheme == "basic":
+                raise ExportError(f"{BASIC_DISABLED} {exc}") from None
             hint = ""
             if self.jira_type == "cloud" and self.auth_scheme == "bearer" and not self.cloud_id:
                 hint = " Email не указан, поэтому токен отправлен как Bearer; для Cloud введите email учётки Atlassian и API token."
@@ -276,6 +317,28 @@ class JiraClient:
             if last:
                 return
             start += len(batch)
+
+    def _issues_by_id(self, jql: str, fields: list[str]) -> Iterator[dict[str, Any]]:
+        base = strip_order_by(jql)
+        last = None
+        while True:
+            condition = f"({base}) AND id > {last}" if last is not None else f"({base})"
+            payload = {"jql": f"{condition} ORDER BY id ASC", "fields": fields, "maxResults": self.page_size, "startAt": 0}
+            page = self.request("/rest/api/2/search", payload)
+            batch = page.get("issues")
+            if not isinstance(batch, list) or any(not isinstance(issue, dict) for issue in batch):
+                raise ExportError("Ответ Jira не содержит корректного списка issues.")
+            if not batch:
+                return
+            for issue in batch:
+                raw = issue.get("id")
+                if not isinstance(raw, str) or not raw.isdigit() or (last is not None and int(raw) <= last):
+                    raise ExportError("Jira вернула задачи без возрастающих числовых id; выборка по id невозможна.")
+                last = int(raw)
+            yield from batch
+            total = page.get("total")
+            if type(total) is int and len(batch) >= total:
+                return
 
     def project_groups(self, fields: list[str]) -> Iterator[tuple[str, Iterator[dict[str, Any]]]]:
         projects = 0
@@ -317,6 +380,16 @@ class JiraClient:
             batch = page.get("issues")
             if not isinstance(batch, list) or any(not isinstance(issue, dict) for issue in batch):
                 raise ExportError("Ответ Jira не содержит корректного списка issues.")
+            if jira_type == "server" and start == 0:
+                total = page.get("total")
+                window = page.get("maxResultWindow")
+                window = window if type(window) is int and window > 0 else DEFAULT_RESULT_WINDOW
+                if type(total) is int and total > window:
+                    # Offset paging fails past the search index window (Jira DC 11+ / OpenSearch), so
+                    # page by issue id instead, as Atlassian's knowledge base recommends.
+                    print(f"Задач {total}, окно выборки {window}: перехожу на постраничную выборку по id.", file=sys.stderr)
+                    yield from self._issues_by_id(jql, fields)
+                    return
             received += len(batch)
             yield from batch
             if jira_type == "cloud":
