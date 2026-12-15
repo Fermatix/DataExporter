@@ -9,7 +9,6 @@ from contextlib import contextmanager
 import csv
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-import getpass
 from http.client import HTTPException
 from itertools import groupby
 import json
@@ -64,6 +63,11 @@ UI_SEGMENTS = frozenset({"browse", "secure", "projects", "issues", "plugins", "r
 # Cloud areas served under /jira/: there the /jira prefix is part of the page, not a context path.
 CLOUD_UI_SEGMENTS = frozenset({"software", "core", "servicedesk", "your-work", "dashboards", "people", "plans",
                                "filters", "settings", "polaris", "discovery", "ops", "apps", "for-you"})
+
+
+TYPE_HINT = ("Как понять тип: адрес company.atlassian.net это всегда Cloud, нужны email и API token; "
+             "свой домен вроде jira.company.ru это почти всегда Server / Data Center, логин оставьте пустым и введите Personal Access Token. "
+             "Точно скажет <адрес>/rest/api/2/serverInfo в браузере, поле deploymentType.")
 
 
 def site_path(hostname: str, path: str) -> str:
@@ -190,9 +194,9 @@ class JiraClient:
     def _http_error(exc: HTTPError, req: Request) -> str:
         explanations = {
             400: "Проверьте JQL, ключ проекта и имена дополнительных полей.",
-            401: "Проверьте токен и способ входа. Для Cloud обычно нужны email и API token; для Data Center — Personal Access Token.",
+            401: f"Проверьте токен и способ входа. {TYPE_HINT}",
             403: "Недостаточно прав либо доступ блокируется SSO/прокси. Проверьте права пользователя и разрешения токена.",
-            404: "Проверьте адрес Jira, путь /jira и тип сервера. Для Cloud с токеном со scopes укажите --cloud-id.",
+            404: f"Проверьте адрес Jira, путь /jira и тип сервера. {TYPE_HINT} Для Cloud с токеном со scopes укажите --cloud-id.",
             410: "Метод API больше недоступен. Проверьте тип Jira и версию экспортёра.",
             429: "Лимит запросов Jira: все повторные попытки исчерпаны. Повторите выгрузку позже.",
         }
@@ -221,7 +225,7 @@ class JiraClient:
             elif deployment in {"server", "datacenter"}:
                 self.jira_type = "server"
             else:
-                raise ExportError("Не удалось определить тип Jira. Укажите --jira-type cloud или --jira-type server (Server / Data Center).")
+                raise ExportError(f"Не удалось определить тип Jira. {TYPE_HINT} Укажите --jira-type cloud или --jira-type server (Server / Data Center).")
         return self.jira_type
 
     def project_keys(self) -> Iterator[str]:
@@ -734,7 +738,7 @@ def main(argv: list[str] | None = None) -> int:
             args.email = input("Email / логин (Enter, если используете Personal Access Token): ").strip()
         token = os.environ.get("JIRA_TOKEN", "")
         if not token and interactive:
-            token = getpass.getpass("Токен Jira (ввод скрыт): ").strip()
+            token = input("Токен Jira: ").strip()
         jql = None
         if args.project is not None:
             jql = project_jql(args.project)
