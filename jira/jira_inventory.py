@@ -69,6 +69,9 @@ def _numeric_id(value):
     return str(value)
 
 
+ROLE_OPTIONAL = (401, 403, 404)
+
+
 class JiraInventory:
     def __init__(self, client: JiraClient, archive: ZipFile):
         self.client = client
@@ -176,8 +179,8 @@ class JiraInventory:
                         entry["count"] += 1
         return entry
 
-    def _object(self, name, path, *, check=None):
-        with self._resource(name) as entry:
+    def _object(self, name, path, *, check=None, optional_status=(403, 404)):
+        with self._resource(name, optional_status) as entry:
             data = self.client.request(path)
             if not isinstance(data, dict):
                 raise _Incomplete("Expected a JSON object")
@@ -338,7 +341,9 @@ class JiraInventory:
             self._rows(f"{root}/{plural}.jsonl", self._pages(f"{path}/{singular}") if self.cloud
                        else self._array(f"{path}/{plural}"))
         self._rows(f"{root}/statuses.jsonl", self._array(path + "/statuses"))
-        roles = self._object(f"{root}/roles.json", path + "/role",
+        # Atlassian documents HTTP 401 for the role endpoints when the caller lacks Administer Projects,
+        # not only for bad credentials, so it is a permission gap here rather than a broken login.
+        roles = self._object(f"{root}/roles.json", path + "/role", optional_status=ROLE_OPTIONAL,
                              check=lambda data, entry: entry.update(count=len(data)))
         if roles is not None:
             def details_for_role(label, link):
@@ -349,12 +354,12 @@ class JiraInventory:
                 if str(role.get("id")) != match[1] or not isinstance(role.get("actors"), list):
                     raise _Incomplete("Missing matching role ID or actors list")
                 return role
-            self._children(f"{root}/role-details.jsonl", roles.items(), details_for_role)
+            self._children(f"{root}/role-details.jsonl", roles.items(), details_for_role, optional_status=ROLE_OPTIONAL)
         self._create_fields(root, key)
         self._properties(root, path)
         self._boards(root, key)
 
-    def _children(self, name, pairs, fetch):
+    def _children(self, name, pairs, fetch, optional_status=(403, 404)):
         """Keep accessible siblings after a denied or malformed individual child."""
         missing = []
         def values():
@@ -365,7 +370,7 @@ class JiraInventory:
                         raise _Incomplete("Expected an object")
                     yield data
                 except JiraHTTPError as exc:
-                    if exc.status not in (403, 404):
+                    if exc.status not in optional_status:
                         raise
                     missing.append({"key": label, "status": "skipped", "reason": f"HTTP {exc.status}"})
                 except _Incomplete as exc:

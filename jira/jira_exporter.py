@@ -122,6 +122,7 @@ class JiraClient:
             raise ExportError("Не задан токен Jira. Используйте JIRA_TOKEN или введите его при запуске.")
         if auth == "auto":
             auth = "basic" if email else "bearer"
+        self.auth_scheme = auth
         if auth == "basic":
             if not email:
                 raise ExportError("Для Basic-аутентификации укажите --email или JIRA_EMAIL.")
@@ -227,6 +228,23 @@ class JiraClient:
             else:
                 raise ExportError(f"Не удалось определить тип Jira. {TYPE_HINT} Укажите --jira-type cloud или --jira-type server (Server / Data Center).")
         return self.jira_type
+
+    def verify_login(self) -> str:
+        """Fail fast on bad credentials: Jira Cloud answers many requests as anonymous instead of HTTP 401."""
+        version = 3 if self.detect_type() == "cloud" else 2
+        try:
+            me = self.request(f"/rest/api/{version}/myself")
+        except JiraHTTPError as exc:
+            if exc.status not in (401, 403):
+                raise
+            hint = ""
+            if self.jira_type == "cloud" and self.auth_scheme == "bearer" and not self.cloud_id:
+                hint = " Email не указан, поэтому токен отправлен как Bearer; для Cloud введите email учётки Atlassian и API token."
+            raise ExportError(f"Вход в Jira не выполнен.{hint} {exc}") from None
+        name = next((me[key] for key in ("displayName", "name", "emailAddress") if isinstance(me.get(key), str) and me[key]), None)
+        if not name:
+            raise ExportError("Jira не вернула данные текущего пользователя; проверьте токен и адрес.")
+        return name
 
     def project_keys(self) -> Iterator[str]:
         cloud = self.detect_type() == "cloud"
@@ -748,6 +766,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise ExportError("JQL не должен быть пустым.")
         client = JiraClient(args.url, token, args.email, args.jira_type, args.auth,
                             args.cloud_id, args.timeout, args.retries, args.page_size)
+        print(f"Вход в Jira выполнен: {client.verify_login()}", file=sys.stderr)
         count = export_issues(client, jql, output, file_format,
                               [field.strip() for field in args.extra_fields.split(",") if field.strip()],
                               args.delimiter, args.overwrite, project=args.project, full=args.full, workers=args.workers)
