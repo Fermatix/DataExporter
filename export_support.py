@@ -93,14 +93,23 @@ class Report:
                 if state in {"partial", "skipped", "unavailable"}),
         }
         d["findings"] = {key: n for key, n in discrepancies.items() if n}
-        d["outcome"] = ("review_gaps" if d["findings"] else
+        d["outcome"] = ("interrupted_partial_archive" if d.get("interrupted") else
+                        "review_gaps" if d["findings"] else
                         "quick_export_not_rechecked" if d["mode"] == "quick" else "no_gaps_detected_in_requested_data")
         with archive.open("report.json", "w", force_zip64=True) as binary:
             with TextIOWrapper(binary, encoding="utf-8", newline="\n") as out:
                 json.dump(d, out, ensure_ascii=False, indent=2)
                 out.write("\n")
         lines = [f'{d["source"]} export ({d["mode"]})', f'Outcome: {d["outcome"]}', f'Scope: {d["scope"]}',
-                 f'{d["started_utc"]} — {d["finished_utc"]}', '', 'Saved:']
+                 f'{d["started_utc"]} — {d["finished_utc"]}']
+        if d.get("interrupted"):
+            stop = d["interrupted"]
+            lines += ['', 'INTERRUPTED: the export was stopped (Ctrl+C). This archive is incomplete; run the export again.',
+                      f'  Groups complete: {", ".join(stop.get("complete", [])) or "none"}',
+                      f'  Group in progress (rows saved up to the stop): {stop.get("in_progress") or "none"}']
+            if stop.get("note"):
+                lines.append(f'  {stop["note"]}')
+        lines += ['', 'Saved:']
         lines.extend(f'  {k}: {v}' for k, v in d["counts"].items())
         if d["findings"]:
             lines += ['', 'Review these gaps (individual reasons in report.json):']

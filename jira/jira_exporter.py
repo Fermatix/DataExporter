@@ -601,89 +601,112 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
                     yield key, client.project_issues(key, fields)
             groups = include_archived(groups)
         project_workers = workers if not full and jql is None else 1
-        with quick_project_reads(groups, staging, project_workers) as groups, open_pair(
-                staging / "issues", columns, delimiter) as (all_csv, all_raw):
-            for key, issues in groups:
-                append = key in stems
-                if not append:
-                    # Keep names portable, unique even on case-insensitive filesystems.
-                    portable = (re.fullmatch(r"[a-zA-Z0-9_-]{1,120}", key)
-                                and not re.fullmatch(r"CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]", key, re.I))
-                    stem = key if portable and key.lower() not in used else f"~project-{len(stems)+1}"
-                    stems[key] = stem
-                    used.add(stem.lower())
-                    if inventory:
-                        inventory.project(key)
-                    r["groups"][key] = dict(issues=0, files=0, file_bytes=0, comments=0, worklogs=0, histories=0)
-                stats = r["groups"][key]
-                if inventory and key in inventory.archived_keys:
-                    stats["archived"] = True
-                if full and jql is None:
-                    # Only project-scoped permission changes are recoverable here.
-                    # Wrap the source, so already fetched issues still drain from the worker queue.
-                    def visible_issues(source, key, stats):
-                        try:
-                            yield from source
-                        except JiraHTTPError as exc:
-                            if exc.status not in (403, 404) and not (key in inventory.archived_keys and exc.status == 400):
-                                raise
-                            stats["access_error"] = f"HTTP {exc.status}"
-                            client.search_checks[project_jql(key)] = {"check": "incomplete", "reason": str(exc)}
-                    issues = visible_issues(issues, key, stats)
-                with open_pair(projects / stems[key], columns, delimiter, append) as (project_csv, project_raw):
-                    prepare = (lambda issue: prepare_issue(client, issue, staging)) if full else (lambda issue: (issue, None, [], {}))
-                    with prefetch(prepare, issues, workers if full else 1) as prepared:
-                        for issue, local, skipped, coverage in prepared:
-                            if skipped:
-                                r["unavailable"][issue.get("key") or issue["id"]] = skipped
-                            identity = issue.get("id") or issue.get("key")
-                            if not identity or identity in seen_issues:
-                                raise ExportError("Jira вернула задачу без ID/ключа или повторила её. Повторите выгрузку.")
-                            seen_issues.add(identity)
-                            if full:
-                                query_ids.setdefault(jql or project_jql(key), set()).add(identity)
-                            if inventory:
-                                inventory.coverage.update(coverage)
-                                with ZipFile(local / "inventory.zip") as spool:
-                                    for info in spool.infolist():
-                                        with spool.open(info) as src, archive.open(info.filename, "w", force_zip64=True) as out:
-                                            shutil.copyfileobj(src, out)
-                            f = issue.get("fields") or {}
-                            if full:
-                                for item in f.get("attachment") or []:
-                                    name = item.get("archivePath")
-                                    if not name:
-                                        continue
-                                    if name in archive.NameToInfo:
-                                        raise ExportError(f"Повтор вложения задачи {issue.get('key')}.")
-                                    archive.write(local / name, name)
-                                    stats["files"] += 1
-                                    stats["file_bytes"] += archive.getinfo(name).file_size
-                                shutil.rmtree(local)
-                            stats["issues"] += 1
-                            for column, collection, member in (
-                                    ("comments", f.get("comment"), "comments"),
-                                    ("worklogs", f.get("worklog"), "worklogs"),
-                                    ("histories", issue.get("changelog"), "histories")):
-                                if isinstance(collection, dict) and isinstance(collection.get(member), list):
-                                    stats[column] += len(collection[member])
-                            row = issue_row(issue, client.url, extra_fields)
-                            line = json_line(issue)
-                            all_csv.writerow(row)
-                            project_csv.writerow(row)
-                            all_raw.write(line)
-                            project_raw.write(line)
-                            count += 1
-                            if full and count % 100 == 0:
-                                print(f"Выгружено задач с подробностями: {count}", file=sys.stderr)
-        for stem in [staging / "issues", *(projects / name for name in stems.values())]:
-            for ext in (".csv", ".jsonl"):
-                member = stem.with_suffix(ext)
-                archive.write(member, member.relative_to(staging))
-                member.unlink()
-        r["counts"] = {k: sum(g[k] for g in r["groups"].values())
-                       for k in ("issues", "files", "file_bytes", "comments", "worklogs", "histories")}
-        r["counts"]["projects"] = len(stems)
+
+        def add_members():
+            for stem in [staging / "issues", *(projects / name for name in stems.values())]:
+                for ext in (".csv", ".jsonl"):
+                    member = stem.with_suffix(ext)
+                    if member.exists():
+                        archive.write(member, member.relative_to(staging))
+                        member.unlink()
+            r["counts"] = {k: sum(g[k] for g in r["groups"].values())
+                           for k in ("issues", "files", "file_bytes", "comments", "worklogs", "histories")}
+            r["counts"]["projects"] = len(stems)
+
+        in_progress = None
+        try:
+            with quick_project_reads(groups, staging, project_workers) as groups, open_pair(
+                    staging / "issues", columns, delimiter) as (all_csv, all_raw):
+                for key, issues in groups:
+                    in_progress = key
+                    append = key in stems
+                    if not append:
+                        # Keep names portable, unique even on case-insensitive filesystems.
+                        portable = (re.fullmatch(r"[a-zA-Z0-9_-]{1,120}", key)
+                                    and not re.fullmatch(r"CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]", key, re.I))
+                        stem = key if portable and key.lower() not in used else f"~project-{len(stems)+1}"
+                        stems[key] = stem
+                        used.add(stem.lower())
+                        if inventory:
+                            inventory.project(key)
+                        r["groups"][key] = dict(issues=0, files=0, file_bytes=0, comments=0, worklogs=0, histories=0)
+                    stats = r["groups"][key]
+                    if inventory and key in inventory.archived_keys:
+                        stats["archived"] = True
+                    if full and jql is None:
+                        # Only project-scoped permission changes are recoverable here.
+                        # Wrap the source, so already fetched issues still drain from the worker queue.
+                        def visible_issues(source, key, stats):
+                            try:
+                                yield from source
+                            except JiraHTTPError as exc:
+                                if exc.status not in (403, 404) and not (key in inventory.archived_keys and exc.status == 400):
+                                    raise
+                                stats["access_error"] = f"HTTP {exc.status}"
+                                client.search_checks[project_jql(key)] = {"check": "incomplete", "reason": str(exc)}
+                        issues = visible_issues(issues, key, stats)
+                    with open_pair(projects / stems[key], columns, delimiter, append) as (project_csv, project_raw):
+                        prepare = (lambda issue: prepare_issue(client, issue, staging)) if full else (lambda issue: (issue, None, [], {}))
+                        with prefetch(prepare, issues, workers if full else 1) as prepared:
+                            for issue, local, skipped, coverage in prepared:
+                                if skipped:
+                                    r["unavailable"][issue.get("key") or issue["id"]] = skipped
+                                identity = issue.get("id") or issue.get("key")
+                                if not identity or identity in seen_issues:
+                                    raise ExportError("Jira вернула задачу без ID/ключа или повторила её. Повторите выгрузку.")
+                                seen_issues.add(identity)
+                                if full:
+                                    query_ids.setdefault(jql or project_jql(key), set()).add(identity)
+                                if inventory:
+                                    inventory.coverage.update(coverage)
+                                    with ZipFile(local / "inventory.zip") as spool:
+                                        for info in spool.infolist():
+                                            with spool.open(info) as src, archive.open(info.filename, "w", force_zip64=True) as out:
+                                                shutil.copyfileobj(src, out)
+                                f = issue.get("fields") or {}
+                                if full:
+                                    for item in f.get("attachment") or []:
+                                        name = item.get("archivePath")
+                                        if not name:
+                                            continue
+                                        if name in archive.NameToInfo:
+                                            raise ExportError(f"Повтор вложения задачи {issue.get('key')}.")
+                                        archive.write(local / name, name)
+                                        stats["files"] += 1
+                                        stats["file_bytes"] += archive.getinfo(name).file_size
+                                    shutil.rmtree(local)
+                                stats["issues"] += 1
+                                for column, collection, member in (
+                                        ("comments", f.get("comment"), "comments"),
+                                        ("worklogs", f.get("worklog"), "worklogs"),
+                                        ("histories", issue.get("changelog"), "histories")):
+                                    if isinstance(collection, dict) and isinstance(collection.get(member), list):
+                                        stats[column] += len(collection[member])
+                                row = issue_row(issue, client.url, extra_fields)
+                                line = json_line(issue)
+                                all_csv.writerow(row)
+                                project_csv.writerow(row)
+                                all_raw.write(line)
+                                project_raw.write(line)
+                                count += 1
+                                if full and count % 100 == 0:
+                                    print(f"Выгружено задач с подробностями: {count}", file=sys.stderr)
+                    in_progress = None
+        except KeyboardInterrupt as stop:
+            # Ctrl+C: keep what was read. No further network requests; the files above are already closed.
+            if count == 0:
+                raise
+            add_members()
+            r["interrupted"] = {"complete": [key for key in stems if key != in_progress], "in_progress": in_progress,
+                                "issues_saved": count}
+            if jql is not None and project is None:
+                r["interrupted"]["note"] = "JQL results are grouped as they arrive, so no project is guaranteed complete."
+            r["search_queries"] = dict(client.search_checks)
+            r["not_verified"].append("Interrupted: issue IDs were not rechecked and attachments of the stopped issue are absent.")
+            report.write(archive)
+            stop.partial_archive = True
+            raise
+        add_members()
         r["search_queries"] = dict(client.search_checks)
         if full:
             archived_queries = {project_jql(key) for key in inventory.archived_keys}
@@ -772,10 +795,18 @@ def export_issues(
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=f".{output.name}.") as tmp:
         dest = Path(tmp) / "result"
         dest.touch(mode=0o600)
-        if file_format == "zip":
-            count = write_archive(client, jql, project, dest, Path(tmp) / "members", fields, extra_fields, delimiter, full, worker_count(workers))
-        else:
-            count = write_single(client, jql, dest, file_format, fields, extra_fields, delimiter, worker_count(workers))
+        try:
+            if file_format == "zip":
+                count = write_archive(client, jql, project, dest, Path(tmp) / "members", fields, extra_fields, delimiter, full, worker_count(workers))
+            else:
+                count = write_single(client, jql, dest, file_format, fields, extra_fields, delimiter, worker_count(workers))
+        except KeyboardInterrupt as stop:
+            if getattr(stop, "partial_archive", False):
+                partial = output.with_name(f"{output.stem}.partial{output.suffix}")
+                os.replace(dest, partial)  # Scratch file by name; a previous partial archive is replaced.
+                print(f"\nЧастичный архив сохранён: {partial.resolve()}. Это неполная выгрузка, список дочитанных проектов в report.txt.",
+                      file=sys.stderr)
+            raise
         if overwrite:
             os.replace(dest, output)
         else:
