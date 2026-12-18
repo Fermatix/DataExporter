@@ -238,7 +238,23 @@ def export(api, out, args):
                     raise ValueError("Figma repeated a version ID.")
                 seen_versions.add(ver)
                 if not args.skip_version_documents:
-                    one("versions/"+segment(ver), lambda:api.get(path, {"version":ver,"geometry":"paths","plugin_data":"shared"}))
+                    member = "versions/"+segment(ver)
+                    def historical():
+                        query = {"version":ver, "geometry":"paths", "plugin_data":"shared"}
+                        try:
+                            data = api.get(path, query)
+                        except ApiError as exc:
+                            if exc.status not in (400, 413):
+                                raise
+                            del query["geometry"]
+                            data = api.get(path, query)
+                            out.note(f"{key}: version {ver} retried without vector paths after HTTP {exc.status}.")
+                        if data.get("version") != ver or not isinstance(data.get("document"), dict):
+                            out.gap(prefix+member+".jsonl", kind="jsonl", scope=key,
+                                    reason=f"Response missing document or does not match requested version {ver}")
+                            return
+                        yield data
+                    rows(member, historical())
                 yield item
         rows("versions", versions())
         return branches

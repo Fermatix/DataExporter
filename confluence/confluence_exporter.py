@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 import sys
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 # The root Makefile executes this file directly.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -114,7 +114,12 @@ class Export:
         self.many("site/groups", self.v1 + "group", offset=True, visit=self.discover("groups"))
         self.many("site/audit", self.v1 + "audit", offset=True)
         for path in ("settings/systemInfo", "settings/lookandfeel", "user/current", "audit/retention"):
-            self.one("site/" + path, self.v1 + path)
+            data = self.one("site/" + path, self.v1 + path)
+            if path == "settings/systemInfo":
+                self.out.groups["knowledge_base_source"] = {
+                    "source_url": self.api.base_url, "api": "Confluence Cloud v2/v1",
+                    **{k: (data or {}).get(k) for k in ("cloudId", "commitHash", "edition")},
+                }
         self.array("site/content-states", self.v1 + "content-states")
         self.templates("site")
         mode = self.one("site/space-role-mode", self.v2 + "space-role-mode")
@@ -174,10 +179,11 @@ class Export:
             return
         parent = next((row[k] for k in ("pageId", "blogPostId", "customContentId") if row.get(k)), None)
         link = row.get("downloadLink") or (row.get("_links") or {}).get("download")
-        if not parent and not (current and link):
-            self.out.note(f"{scope}: no documented download route for version {version}.")
-            return
-
+        filename = segment(row.get("title") or "content")
+        member = f"{name}/files/{segment(version or 'current')}/{filename}"
+        # A current-only link may change between listing the versions and fetching it.
+        matching_link = link and current and (version is None or
+            parse_qs(urlsplit(link).query).get("version") == [str(version)])
         def fetch(target):
             if parent:
                 path = (self.v1 + "content/" + component(parent) + "/child/attachment/" +
@@ -188,7 +194,7 @@ class Export:
                 try:
                     size = self.api.download(path, target, params)
                 except ApiError as exc:
-                    if exc.status not in (403, 404) or not (current and link):
+                    if exc.status not in (403, 404) or not matching_link:
                         raise
                     size = self.file_link(link, target)
             else:
@@ -197,8 +203,13 @@ class Export:
                 raise ValueError(f"{scope}: downloaded size differs from attachment metadata")
             return size
 
-        filename = segment(row.get("title") or "content")
-        self.out.file(f"{name}/files/{segment(version or 'current')}/{filename}", fetch, scope=scope)
+        if not parent and not matching_link:
+            self.out.gap(member, kind="file", scope=scope, reason=f"No version-specific download route for {version}")
+        else:
+            self.out.file(member, fetch, scope=scope)
+        if current and link and not matching_link and self.out.resources[member]["status"] == "unavailable":
+            # Keep bytes still obtainable from the live link without labelling them as revision N.
+            self.out.file(f"{name}/files/current-observed/{filename}", lambda t: self.file_link(link, t), scope=scope)
 
     def content(self, kind, row, name, route, scope):
         custom = kind == "custom-content"
@@ -270,24 +281,61 @@ class Export:
         params = {"body-format": fmt} if fmt else {}
         seen = set()
 
-        def version(item):
-            number = item["number"]
-            if number in seen:
-                return
-            seen.add(number)
-            stem = name + "/versions/" + segment(number)
-            self.one(stem + "/detail", route + "/versions/" + component(number), scope=scope)
-            if attachment:
-                if number != current:
-                    self.attachment_file(row, name, scope, number, False)
-            else:
-                key = {"pages": "page", "blogposts": "blogpost", "custom-content": "custom"}.get(kind, "comment")
-                if "value" not in (((item.get(key) or {}).get("body") or {}).get(fmt) or {}):
-                    content = self.one(stem + "/content", route, {**params, "version": number}, scope=scope)
-                    if content is not None and "value" not in ((content.get("body") or {}).get(fmt) or {}):
-                        self.out.note(f"{scope}: version {number} returned without a {fmt} body.")
+        key = {"pages": "page", "blogposts": "blogpost", "custom-content": "custom"}.get(kind, "comment")
+        bodies = 0
 
-        self.many(name + "/versions", route + "/versions", params, scope=scope, visit=version)
+        def has_body(entity):
+            return isinstance(((entity.get("body") or {}).get(fmt) or {}).get("value"), str)
+
+        def rows():
+            nonlocal bodies
+            def listing():
+                try:
+                    yield from pages(self.api, route + "/versions", params)
+                except ApiError as exc:
+                    if not params or exc.status not in (400, 413):
+                        raise
+                    self.out.note(f"{scope}: version listing rejected bodies; retrying metadata and individual revisions.")
+                    yield from pages(self.api, route + "/versions", {})
+            for item in listing():
+                number = item["number"]
+                if type(number) is not int or number < 1:
+                    raise ValueError(f"{scope}: invalid version number")
+                if number in seen:
+                    continue
+                seen.add(number)
+                stem = name + "/versions/" + segment(number)
+                self.one(stem + "/detail", route + "/versions/" + component(number), scope=scope)
+                if attachment:
+                    if number != current:
+                        self.attachment_file(row, name, scope, number, False)
+                else:
+                    entity = item.get(key) or {}
+                    if has_body(entity) and str(entity.get("id", row["id"])) == str(row["id"]):
+                        bodies += 1
+                    else:
+                        member = stem + "/content.jsonl"
+                        def historical_body():
+                            content = self.api.get(route, {**params, "version": number})
+                            if (str(content.get("id")) != str(row["id"])
+                                    or (content.get("version") or {}).get("number") != number
+                                    or not has_body(content)):
+                                self.out.gap(member, kind="jsonl", scope=scope,
+                                             reason=f"No matching object, revision {number} and {fmt} body in response")
+                                return
+                            yield content
+                        bodies += self.out.rows(member, historical_body(), scope=scope)
+                yield item
+
+        member = name + "/versions.jsonl"
+        self.out.rows(member, rows(), scope=scope)
+        latest = max(seen | ({current} if type(current) is int else set()), default=0)
+        if latest and len(seen) < latest and self.out.resources[member]["status"] == "read":
+            self.out.gap(member, kind="jsonl", scope=scope,
+                         reason=f"Only {len(seen)} distinct revisions visible in range 1..{latest}; revisions may be purged or hidden")
+        self.out.groups[scope] = {"current_version": current, "visible_versions": len(seen)}
+        if not attachment:
+            self.out.groups[scope]["version_bodies_saved"] = bodies
 
     def process(self, job):
         kind, row = job

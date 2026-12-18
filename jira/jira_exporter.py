@@ -744,7 +744,8 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
         else:
             r["not_verified"].append("Quick mode: detail counts cover only search previews; attachment bodies and extended inventory were not requested.")
         r["not_verified"] += ["Live API pagination is not a snapshot. Hidden, deleted and archived issues have no independent total.",
-                              "No guarantee for vendor app data, Jira Service Management Assets, automation, audit logs or server configuration."]
+                              "Jira issue history excludes linked knowledge-base pages. For a Confluence Cloud knowledge base, also run make confluence-full with access to the linked spaces.",
+                              "No guarantee for vendor app data, Jira Service Management Assets, automation, expired audit records or server configuration."]
         report.write(archive)
     return count
 

@@ -2,6 +2,7 @@
 """Read-only, permission-scoped YouTrack REST export."""
 from __future__ import annotations
 
+import hashlib
 import sys
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -52,6 +53,10 @@ ISSUE_CATEGORIES = (
     "SummaryCategory", "TagsCategory", "VcsChangeCategory", "IssueVisibilityCategory",
     "VotersCategory", "TotalVotesCategory", "VcsChangeStateCategory", "PullRequestChangeCategory",
 )
+# Show version history uses this per-article feed even on installations whose
+# published OpenAPI omits it. "Description", not "Content", is the body field.
+ARTICLE_REVISION_CATEGORIES = ("ArticleDescriptionCategory", "ArticleSummaryCategory", "ArticleCreatedCategory")
+ARTICLE_REVISION_FIELDS = "id,timestamp,author(id,login,name),category(id),field(id,name),targetMember,added,removed"
 ARTICLE_CATEGORIES = ("ArticleCommentAttachmentsCategory", "ArticleTagsCategory")
 
 
@@ -187,6 +192,34 @@ class Export:
                           history(self.api, path, self.catalog.fields("ActivityItem"), categories),
                           scope=path)
 
+    def article_revisions(self, path, directory):
+        member = directory + "/revisions.jsonl"
+        def events():
+            seen = set()
+            try:
+                for event in history(self.api, path + "/activitiesPage", ARTICLE_REVISION_FIELDS,
+                                     ARTICLE_REVISION_CATEGORIES):
+                    eid = identifier(event)
+                    if eid in seen:
+                        continue
+                    seen.add(eid)
+                    yield event
+                    category = (event.get("category") or {}).get("id")
+                    if category not in ARTICLE_REVISION_CATEGORIES or (
+                        category != "ArticleCreatedCategory" and
+                        not any(isinstance(event.get(k), str) for k in ("added", "removed"))
+                    ):
+                        self.out.gap(member, kind="jsonl", scope=path,
+                                     reason="An event lacks the requested category or readable revision text")
+            except ApiError as exc:
+                if exc.status not in (401, 500, 502, 503, 504):
+                    raise  # Archive.rows already records 403, 404 and other optional statuses.
+                self.out.gap(member, kind="jsonl", scope=path, status=exc.status,
+                             reason=f"Article history request failed: HTTP {exc.status}")
+            except ValueError as exc:
+                self.out.gap(member, kind="jsonl", scope=path, reason=str(exc))
+        self.out.rows(member, events(), scope=path)
+
     def attachment(self, record, directory, saved, no_url):
         key = identifier(record)
         if key in saved:
@@ -223,6 +256,20 @@ class Export:
         directory = root + "/" + segment(key)
         template = root + "/{id}"
         saved, no_url = set(), set()
+
+        if root == "articles":
+            self.article_revisions(path, directory)
+            content = row.get("content")
+            observation = {k: row[k] for k in ("id", "idReadable", "summary", "content", "created",
+                                                "updated", "updatedBy", "project") if k in row}
+            observation.update(observed_in_run_started_utc=self.out.started,
+                               history_kind="export_observation",
+                               content_sha256=(hashlib.sha256(content.encode("utf-8")).hexdigest()
+                                               if isinstance(content, str) else None))
+            self.out.record(directory + "/observation.jsonl", observation, scope=path)
+            if "content" not in row:
+                self.out.gap(directory + "/observation.jsonl", kind="jsonl", scope=path,
+                             reason="Article returned without the requested content field")
 
         def binary(item):
             self.attachment(item, directory, saved, no_url)
@@ -261,6 +308,13 @@ def export_fn(api, out, args):
     for root, children in CHILDREN.items():
         templates.update(f"{root}/{{id}}/{child}" for child in children)
     missing = sorted(t for t in templates if not export.available(t))
+    out.groups["knowledge_base_source"] = {
+        "source_url": api.base_url, "openapi_version": schema.get("info", {}).get("version"),
+        "article_history": "per-article activitiesPage; server-supplied title/body changes",
+        "revision_categories": ARTICLE_REVISION_CATEGORIES,
+    }
+    out.note("Article revisions.jsonl contains visible creation and title/body change events. "
+             "The UI history route is installation-dependent; check each resource outcome.")
     out.groups["youtrack_api"] = {"version": schema.get("info", {}).get("version"),
                                   "issue_activity_categories": ISSUE_CATEGORIES,
                                   "article_activity_categories": ARTICLE_CATEGORIES,

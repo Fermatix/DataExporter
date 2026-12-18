@@ -191,6 +191,23 @@ class JiraInventory:
             return data
         return None
 
+    def _audit_records(self):
+        offset, expected, seen = 0, None, set()
+        while True:
+            page = self.client.request(f"{self.api}/auditing/record?offset={offset}&limit={self.client.page_size}")
+            total = page.get("total")
+            if (page.get("offset") != offset or type(total) is not int or total < offset
+                    or (expected is not None and total != expected)):
+                raise _Incomplete("Audit offset or total changed during export")
+            expected = total
+            batch = page.get("records")
+            yield from _records(batch, seen)
+            offset += len(batch)
+            if offset == total:
+                return
+            if not batch or offset > total:
+                raise _Incomplete("Audit records do not match the reported total")
+
     def site(self):
         """Site directories and boards; no issue search, including archived projects."""
         root = "inventory/site"
@@ -232,6 +249,7 @@ class JiraInventory:
                              projects_without_archive_flag=unmarked)
         self.coverage[archived]["issue_search"] = "not verified for archived projects"
         self._object(f"{root}/server-info.json", self.api + "/serverInfo")
+        self._rows(f"{root}/audit.jsonl", self._audit_records(), optional_status=(403, 404, 405, 410))
         arrays = {"fields": "field", "statuses": "status", "roles": "role",
                   "issue-types": "issuetype", "project-categories": "projectCategory",
                   "status-categories": "statuscategory"}

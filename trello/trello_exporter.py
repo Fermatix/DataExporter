@@ -173,7 +173,13 @@ def attachment_files(api, out, scope, card_id, attachments):
         optional_file(out, scope, target, lambda dest: api.download(route, dest), att.get("bytes"))
 
 
-def export_board(api, out, board_id, files):
+def export_board(api, out, board_id, files, referenced=frozenset()):
+    found = set()
+
+    def remember_action(row):
+        if row["id"] in referenced:
+            found.add(row["id"])
+
     scope = f"boards/{segment(board_id)}"
     base = f"1/boards/{part(board_id)}"
     save(out, scope, "board", single(api, base, {
@@ -189,7 +195,7 @@ def export_board(api, out, board_id, files):
     labels = save(out, scope, "labels", objects(api, base + "/labels", {**ALL, "limit": 1000}), extra=True)
     if labels == 1000:
         out.note(f"{scope}: labels reached Trello's 1000-label limit; there is no documented cursor.")
-    save(out, scope, "actions", pages(api, base + "/actions", {**ACTIONS, "reactions": "true"}), extra=True)
+    save(out, scope, "actions", pages(api, base + "/actions", {**ACTIONS, "reactions": "true"}), remember_action, extra=True)
 
     card_ids = []
     save(out, scope, "cards", pages(api, base + "/cards/all", {
@@ -217,8 +223,9 @@ def export_board(api, out, board_id, files):
                  attachments.append, extra=True)
         if files:
             attachment_files(api, out, card_scope, cid, attachments)
-        save(out, card_scope, "actions", pages(api, card_base + "/actions", ACTIONS), extra=True)
+        save(out, card_scope, "actions", pages(api, card_base + "/actions", ACTIONS), remember_action, extra=True)
     out.groups[scope] = {"board_id": board_id}
+    return found
 
 
 def export_trello(api, out, args):
@@ -250,11 +257,23 @@ def export_trello(api, out, args):
                 target = f"member/assets/{name}/{segment(row['id'])}"
                 optional_file(out, "member", target, lambda dest: api.external_download(url, dest))
 
+    referenced = set()
+
+    def remember_notification(row):
+        for source in (row, row.get("data")):
+            if isinstance(source, dict):
+                action_id = source.get("idAction")
+                if isinstance(action_id, str) and action_id:
+                    referenced.add(action_id)
+
+    def already_saved(row):
+        referenced.discard(row["id"])
+
     save(out, "member", "notifications", pages(api, ME + "/notifications", {
         **INVENTORY, "read_filter": "all", "entities": "true", "display": "true",
         "memberCreator_fields": "all",
-    }), extra=True)
-    save(out, "member", "actions", pages(api, ME + "/actions", ACTIONS), extra=True)
+    }), remember_notification, extra=True)
+    save(out, "member", "actions", pages(api, ME + "/actions", ACTIONS), already_saved, extra=True)
 
     for oid in sorted(workspaces):
         base = f"1/organizations/{part(oid)}"
@@ -266,7 +285,7 @@ def export_trello(api, out, args):
             ("members", ALL), ("memberships", {"filter": "all", "member": "true"}),
             ("tags", None), ("pluginData", None), ("exports", None),
         ])
-        save(out, scope, "actions", pages(api, base + "/actions", ACTIONS), extra=True)
+        save(out, scope, "actions", pages(api, base + "/actions", ACTIONS), already_saved, extra=True)
         out.groups[scope] = {"workspace_id": oid}
 
     out.note("Trello exports are permission-limited, live reads. Action feeds omit some "
@@ -274,8 +293,14 @@ def export_trello(api, out, args):
     if not files:
         out.note("Binary downloads disabled by --metadata-only.")
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        for _ in pool.map(lambda bid: export_board(api, out, bid, files), sorted(boards)):
-            pass
+        candidates = frozenset(referenced)
+        for found in pool.map(lambda bid: export_board(api, out, bid, files, candidates), sorted(boards)):
+            referenced.difference_update(found)
+
+    # Some types are excluded from nested feeds but are retrievable by known ID.
+    for aid in sorted(referenced):
+        save(out, "member/referenced-actions", segment(aid),
+             single(api, "1/actions/" + part(aid), ALL), extra=True)
 
 
 def configure(parser):

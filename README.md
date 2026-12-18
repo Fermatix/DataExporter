@@ -27,3 +27,6 @@ The default is 8 workers (range 1–8). A fatal error leaves the previous archiv
 | [Figma](figma/) | `make figma-full` | `FIGMA_TOKEN` and file URLs (`FIGMA_FILES`), team IDs (`FIGMA_TEAMS`) or folder IDs (`FIGMA_FOLDERS`) |
 
 Archives are written to `exports/<service>.zip`. Add `-refresh` to a full target to replace its archive, e.g. `make figma-full-refresh`. Credentials can also be entered at prompts. Read `report.txt` for gaps and `report.json` for per-resource counts. Figma includes PNGs and JSONL automatically. Editable .fig files are not included. See [Figma setup](figma/).
+
+For a linked Jira Service Management knowledge base, run the **Confluence Cloud** exporter on the site that hosts the pages.
+Confluence exports visible server revisions. **YouTrack** exports visible article title and body changes in `articles/<id>/revisions.jsonl`.
