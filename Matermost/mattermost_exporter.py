@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import hashlib
 import json
 import os
@@ -11,7 +10,8 @@ import re
 import sys
 import tempfile
 import unicodedata
-from contextlib import closing, contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager, nullcontext
 from threading import BoundedSemaphore
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -19,7 +19,7 @@ from mm_client import Client, ExportError, is_unsupported, site_url
 from mm_inventory import Inventory, is_unavailable
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from export_support import DEFAULT_WORKERS, Report, archive_binary, prefetch, worker_count
+from export_support import DEFAULT_WORKERS, Report, archive_binary, csv_formatter, prefetch, worker_count
 
 
 COLUMNS = ("id", "channel_id", "user_id", "root_id", "type", "create_at",
@@ -68,11 +68,10 @@ def json_line(handle, record: dict) -> None:
 
 
 @contextmanager
-def post_table(directory: Path):
+def post_table(directory: Path, formatter):
     with (directory / "messages.csv").open("w", encoding="utf-8-sig", newline="") as table:
-        writer = csv.DictWriter(table, fieldnames=COLUMNS)
-        writer.writeheader()
-        yield writer
+        table.write(formatter.writeheader())
+        yield table
 
 
 def csv_cell(value):
@@ -176,19 +175,28 @@ def spool_channel(client, directory, channel, full, include_deleted):
                 break
     if full and state == "read":
         try:
-            again = {post["id"] for post in posts()}
+            # Client.posts yields unique IDs even across overlapping pages.
+            saved = len(seen)
+            extra = 0
+            for post in posts():
+                key = post["id"]
+                if key in seen:
+                    seen.remove(key)
+                else:
+                    extra += 1
         except ExportError as exc:
             if not is_unavailable(exc):
                 raise
             check = {"status": "unavailable", "reason": str(exc)}
         else:
-            check = {"status": "matched" if seen == again else "changed",
-                     "saved": len(seen), "on_recheck": len(again),
-                     "only_in_archive": len(seen - again), "only_on_recheck": len(again - seen)}
+            check = {"status": "changed" if seen or extra else "matched",
+                     "saved": saved, "on_recheck": saved - len(seen) + extra,
+                     "only_in_archive": len(seen), "only_on_recheck": extra}
     return channel, Path(spool.name), state, check, deleted_error
 
 
 def build_zip(client: Client, directory: Path, target: Path, full: bool, workers: int) -> None:
+    formatter = csv_formatter(COLUMNS)
     channel_dir = directory / "channel"
     channel_dir.mkdir()
     manifest_path = directory / "files.jsonl"
@@ -215,10 +223,11 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
             inventory.site()
         channels_iter = inventory.channels() if inventory else client.channels()
         fetch = lambda channel: spool_channel(client, directory, channel, full, include_deleted)
-        with channels_path.open("w", encoding="utf-8", newline="\n") as channels, \
+        with (ThreadPoolExecutor(max_workers=workers) if inventory and workers > 1 else nullcontext()) as post_pool, \
+             channels_path.open("w", encoding="utf-8", newline="\n") as channels, \
              (directory / "references").open("w+", encoding="utf-8", newline="\n") as pending, \
              (directory / "posts.jsonl").open("w", encoding="utf-8", newline="") as all_raw, \
-             post_table(directory) as all_csv, prefetch(fetch, channels_iter, workers) as results:
+             post_table(directory, formatter) as all_csv, prefetch(fetch, channels_iter, workers) as results:
             for channel, spool, state, check, deleted_error in results:
                 channel_id = channel["id"]
                 if channel_id in r["groups"]:
@@ -236,9 +245,10 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
 
                 if inventory:
                     save_refs(inventory.channel(channel))
-                with post_table(channel_dir) as table, spool.open(encoding="utf-8") as incoming:
-                    for line in incoming:
-                        post = json.loads(line)
+                with post_table(channel_dir, formatter) as table, spool.open(encoding="utf-8") as incoming:
+                    rows = (inventory.post_rows(incoming, post_pool, workers) if inventory else
+                            ((line, json.loads(line), ()) for line in incoming))
+                    for line, post, revision_refs in rows:
                         metadata = post.get("metadata") or {}
                         file_ids = list(dict.fromkeys([*(post.get("file_ids") or []),
                             *(f["id"] for f in metadata.get("files") or [] if isinstance(f, dict) and f.get("id"))]))
@@ -246,15 +256,16 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
                         row.update(channel_id=channel_id, file_ids=json.dumps(file_ids))
                         row = {key: csv_cell(value) for key, value in row.items()}
                         all_raw.write(line)
-                        table.writerow(row)
-                        all_csv.writerow(row)
+                        csv_line = formatter.writerow(row)
+                        table.write(csv_line)
+                        all_csv.write(csv_line)
                         stats["posts"] += 1
                         stats["deleted_posts"] += bool(post.get("delete_at"))
                         stats["replies"] += bool(post.get("root_id"))
                         if inventory:
                             save_refs([dict(channel_id=channel_id, origin_kind="post", origin_id=post["id"],
                                             file_ids=file_ids, metadata=metadata)], post["id"])
-                            save_refs(inventory.post(post), post["id"])
+                            save_refs(revision_refs, post["id"])
                         else:
                             stats["file_references"] += len(file_ids)
                 spool.replace(channel_dir / "posts.jsonl")
@@ -318,7 +329,7 @@ def main(argv: list[str] | None = None) -> int:
         "Set MATTERMOST_TOKEN for unattended use, or enter the token at the prompt."))
     parser.add_argument("--url", default=os.environ.get("MATTERMOST_URL"),
                         help="Server URL (default: MATTERMOST_URL)")
-    parser.add_argument("--workers", type=worker_count, default=DEFAULT_WORKERS, help="Concurrent channel reads and file downloads (1–8; default: %(default)s)")
+    parser.add_argument("--workers", type=worker_count, default=DEFAULT_WORKERS, help="Concurrent channel, post detail and file reads (1–8; default: %(default)s)")
     parser.add_argument("--full", action="store_true", help="Download files and supplemental data; recheck post IDs")
     parser.add_argument("--output", type=Path, help="ZIP path (default: exports/mattermost.zip, "
                         "or exports/mattermost-full.zip with --full)")

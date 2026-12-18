@@ -330,11 +330,34 @@ class Api:
         return self._read(url, target, None, external=True)
 
 
+class _SmallRows:
+    """Stage small JSONL members in one append-only file, flushing in batches."""
+    def __init__(self, path):
+        self.path = path
+        self.buffer = bytearray()
+        self.offset = 0
+
+    def append(self, data):
+        start = self.offset + len(self.buffer)
+        self.buffer.extend(data)
+        if len(self.buffer) >= 1 << 20:
+            self.flush()
+        return start, len(data)
+
+    def flush(self):
+        if self.buffer:
+            with self.path.open("ab") as f:
+                f.write(self.buffer)
+            self.offset += len(self.buffer)
+            self.buffer.clear()
+
+
 class Archive:
     """Independent disk-backed resources; ZIP publication is serial and atomic."""
     def __init__(self, tmp, service, workers):
         self.tmp = Path(tmp)
         self.service = service
+        self.small = _SmallRows(self.tmp / "small-jsonl")
         self.workers = workers
         self.started = timestamp()
         self.groups, self.resources, self.paths = {}, {}, {}
@@ -371,15 +394,29 @@ class Archive:
         entry, local = self._begin(path, scope, "jsonl")
         with ExitStack() as stack:
             f = None
+            small = bytearray()
             try:
                 for row in iterable:
+                    document = self.service == "figma" and isinstance(row, dict) and "document" in row
+                    if not document:
+                        line = json.dumps(row, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+                        if f is None and len(small) + len(line) < 8192:
+                            encoded = line.encode("utf-8")
+                            if len(small) + len(encoded) < 8192:
+                                small.extend(encoded)
+                                small.append(10)
+                                entry["count"] += 1
+                                continue
                     if f is None:
                         f = stack.enter_context(local.open("w", encoding="utf-8", newline="\n"))
-                    if self.service == "figma" and isinstance(row, dict) and "document" in row:
+                        f.write(small.decode("utf-8"))
+                        small.clear()
+                    if document:
                         # Keep large design trees streaming instead of allocating a second copy.
                         json.dump(row, f, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
                     else:
-                        f.write(json.dumps(row, ensure_ascii=False, separators=(",", ":"), allow_nan=False))
+                        f.write(line)
+                        del line
                     f.write("\n")
                     entry["count"] += 1
             except ApiError as exc:
@@ -390,7 +427,8 @@ class Archive:
                 if entry["status"] == "reading":
                     entry["status"] = "read"
         if entry["count"] or entry["status"] == "read":
-            self.paths[path] = local if entry["count"] else None
+            with self.lock:
+                self.paths[path] = self.small.append(small) if small else (local if entry["count"] else None)
         return entry["count"]
 
     def record(self, path, dictionary, *, scope=None):
@@ -423,11 +461,21 @@ class Archive:
                                   file_bytes=sum(e.get("bytes",0) for e in self.resources.values())),
                       resource_outcomes=counts, groups=self.groups, resources=self.resources, notes=self.notes)
         zpath = self.tmp / "result.zip"
-        with ZipFile(zpath, "x", ZIP_DEFLATED) as z:
+        self.small.flush()
+        with ExitStack() as stack, ZipFile(zpath, "x", ZIP_DEFLATED) as z:
+            packed = stack.enter_context(self.small.path.open("rb")) if self.small.offset else None
             for name in sorted(self.paths):
                 local = self.paths.pop(name)
                 if local is None:
                     z.writestr(name, b"")
+                    continue
+                if isinstance(local, tuple):
+                    offset, length = local
+                    packed.seek(offset)
+                    data = packed.read(length)
+                    if len(data) != length:
+                        raise ValueError(f"Truncated JSONL staging data for {name}")
+                    z.writestr(name, data)
                     continue
                 if self.resources[name]["kind"] == "file":
                     archive_binary(z, local, name)
@@ -444,6 +492,7 @@ class Archive:
                                       if v['status'] in ('partial','unavailable')), *self.notes,
                           "Live reads are not a snapshot. Hidden data has no independent total. See report.json for each resource."])
             z.writestr("report.txt", "\n".join(lines)+"\n")
+        self.small.path.unlink(missing_ok=True)
         zpath.chmod(0o600)
         if overwrite:
             os.replace(zpath, output)

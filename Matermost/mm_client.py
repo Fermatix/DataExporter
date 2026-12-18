@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException, HTTPResponse, HTTPSConnection, IncompleteRead
-from itertools import chain, count
+from itertools import count
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import BinaryIO, TypeVar
@@ -450,7 +450,7 @@ class Client:
         path = f"/channels/{_id(channel_id)}/posts"
         deleted = "&include_deleted=true" if include_deleted else ""
         ordered: set[str] = set()
-        emitted: set[str] = set()
+        context_only: set[str] = set()
         # A 'before' cursor can skip posts sharing its creation millisecond.
         for page in count():
             data = self._json(f"{path}?page={page}&per_page=200&collapsedThreads=false&skipFetchThreads=true{deleted}")
@@ -467,12 +467,19 @@ class Client:
                 raise ExportError("Mattermost post list references a missing post.")
             if order and ordered.issuperset(order):
                 raise ExportError("Mattermost post pagination made no progress.")
-            ordered.update(order)
-            # Uncollapsed lists can also contain thread context outside 'order'.
-            for key in chain(order, posts):
-                if key not in emitted:
-                    emitted.add(key)
-                    yield posts[key]
+            for key in order:
+                if key not in ordered:
+                    ordered.add(key)
+                    if key in context_only:
+                        context_only.remove(key)
+                    else:
+                        yield posts[key]
+            # A context post may appear in order on a later page. Track it
+            # separately until then, keeping only one set entry per post ID.
+            for key, post in posts.items():
+                if key not in ordered and key not in context_only:
+                    context_only.add(key)
+                    yield post
             if not order:
                 if data.get("has_next") or data.get("prev_post_id"):
                     raise ExportError("Mattermost returned an empty page with more history.")

@@ -5,6 +5,8 @@ import hashlib
 import json
 import re
 import shutil
+from collections import deque
+from itertools import chain
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from tempfile import SpooledTemporaryFile
@@ -12,7 +14,7 @@ from typing import TypedDict
 from zipfile import ZipFile
 
 if __package__:
-    from .mm_client import Client, ExportError, is_unavailable, is_unsupported
+    from .mm_client import Client, ExportError, is_unavailable, is_unsupported, is_server_error
 else:
     from mm_client import Client, ExportError, is_unavailable, is_unsupported, is_server_error
 
@@ -270,7 +272,8 @@ class Inventory:
         self._write("pinned", "channel", key, lambda: self.client.pinned(key), POST_REF)
         return refs
 
-    def post(self, post: dict) -> list[FileRef]:
+    def _plan_post(self, post):
+        requests = []
         key = post["id"]
         refs = []
 
@@ -283,12 +286,63 @@ class Inventory:
 
         author = post.get("user_id")
         if author and author not in self._profiles:
-            self._write("profile", "user", author, lambda: [self.client.user(author)], PROFILE)
+            requests.append(("profile", "user", author, lambda: [self.client.user(author)], PROFILE, None))
             self._profiles.add(author)
         if post.get("has_reactions") or (post.get("metadata") or {}).get("reactions"):
-            self._write("reactions", "post", key, lambda: self.client.reactions(key), REACTION)
+            requests.append(("reactions", "post", key, lambda: self.client.reactions(key), REACTION, None))
         else:
             self.coverage["reactions_marked_empty"] += 1
         if (post.get("edit_at") or 0) > 0:
-            self._write("edit_history", "post", key, lambda: self.client.edit_history(key), REVISION, revision)
+            requests.append(("edit_history", "post", key, lambda: self.client.edit_history(key), REVISION, revision))
+        return requests, refs
+
+    def post(self, post: dict) -> list[FileRef]:
+        requests, refs = self._plan_post(post)
+        for args in requests:
+            self._write(*args)
         return refs
+
+    def post_rows(self, lines, pool, workers):
+        """Read ahead by at most one window of posts; ZIP, refs and report stay ordered."""
+        if pool is None:
+            for line in lines:
+                post = json.loads(line)
+                yield line, post, self.post(post)
+            return
+
+        empty = object()
+
+        def prime(fetch):
+            # Each endpoint returns a single JSON response. Advance lazy client
+            # iterators here to start that GET, without copying its rows into a list.
+            rows = iter(fetch())
+            first = next(rows, empty)
+            return () if first is empty else chain((first,), rows)
+
+        pending = deque()
+        outstanding = 0
+
+        def finish():
+            nonlocal outstanding
+            line, post, refs, requests = pending.popleft()
+            outstanding -= len(requests)
+            for args in requests:
+                self._write(*args)
+            return line, post, refs
+
+        for line in lines:
+            post = json.loads(line)
+            requests, refs = self._plan_post(post)
+            if not requests and not pending:
+                yield line, post, refs
+                continue
+            while pending and outstanding + len(requests) > workers:
+                yield finish()
+            ready = [(kind, scope, key, pool.submit(prime, fetch).result, fields, visit)
+                     for kind, scope, key, fetch, fields, visit in requests]
+            outstanding += len(ready)
+            pending.append((line, post, refs, ready))
+            if len(pending) >= workers:
+                yield finish()
+        while pending:
+            yield finish()

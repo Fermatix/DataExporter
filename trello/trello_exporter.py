@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from collections import deque
 import socket
 import ssl
 import sys
 import tempfile
 from http.client import HTTPException
-from itertools import chain, islice
+from itertools import chain, repeat
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
@@ -173,13 +174,7 @@ def attachment_files(api, out, scope, card_id, attachments):
         optional_file(out, scope, target, lambda dest: api.download(route, dest), att.get("bytes"))
 
 
-def export_board(api, out, board_id, files, referenced=frozenset()):
-    found = set()
-
-    def remember_action(row):
-        if row["id"] in referenced:
-            found.add(row["id"])
-
+def export_board(api, out, board_id, remember_action):
     scope = f"boards/{segment(board_id)}"
     base = f"1/boards/{part(board_id)}"
     save(out, scope, "board", single(api, base, {
@@ -201,31 +196,34 @@ def export_board(api, out, board_id, files, referenced=frozenset()):
     save(out, scope, "cards", pages(api, base + "/cards/all", {
         **ALL, "sort": "-id",
     }, limit=100), lambda row: card_ids.append(row["id"]))
-    for cid in card_ids:
-        card_scope = f"{scope}/cards/{segment(cid)}"
-        card_base = f"1/cards/{part(cid)}"
-        detail = {**ALL, "attachments": "true", "attachment_fields": "all",
-                  "members": "true", "member_fields": "all", "membersVoted": "true",
-                  "memberVoted_fields": "all", "pluginData": "true", "stickers": "true",
-                  "sticker_fields": "all", "checkItemStates": "true", "customFieldItems": "true"}
-        records = []
-        save(out, card_scope, "card", single(api, card_base, detail), records.append, extra=True)
-        if not records:
-            resources(api, out, card_scope, card_base, [
-                ("checkItemStates", ALL), ("customFieldItems", None), ("membersVoted", ALL),
-                ("pluginData", None), ("stickers", ALL),
-            ])
-        if records and isinstance(records[0].get("attachments"), list):
-            attachments = records[0]["attachments"]
-        else:
-            attachments = []
-            save(out, card_scope, "attachments", objects(api, card_base + "/attachments", ALL),
-                 attachments.append, extra=True)
-        if files:
-            attachment_files(api, out, card_scope, cid, attachments)
-        save(out, card_scope, "actions", pages(api, card_base + "/actions", ACTIONS), remember_action, extra=True)
     out.groups[scope] = {"board_id": board_id}
-    return found
+    return card_ids
+
+
+def export_card(api, out, board_id, cid, files, remember_action):
+    scope = f"boards/{segment(board_id)}"
+    card_scope = f"{scope}/cards/{segment(cid)}"
+    card_base = f"1/cards/{part(cid)}"
+    detail = {**ALL, "attachments": "true", "attachment_fields": "all",
+              "members": "true", "member_fields": "all", "membersVoted": "true",
+              "memberVoted_fields": "all", "pluginData": "true", "stickers": "true",
+              "sticker_fields": "all", "checkItemStates": "true", "customFieldItems": "true"}
+    records = []
+    save(out, card_scope, "card", single(api, card_base, detail), records.append, extra=True)
+    if not records:
+        resources(api, out, card_scope, card_base, [
+            ("checkItemStates", ALL), ("customFieldItems", None), ("membersVoted", ALL),
+            ("pluginData", None), ("stickers", ALL),
+        ])
+    if records and isinstance(records[0].get("attachments"), list):
+        attachments = records[0]["attachments"]
+    else:
+        attachments = []
+        save(out, card_scope, "attachments", objects(api, card_base + "/attachments", ALL),
+             attachments.append, extra=True)
+    if files:
+        attachment_files(api, out, card_scope, cid, attachments)
+    save(out, card_scope, "actions", pages(api, card_base + "/actions", ACTIONS), remember_action, extra=True)
 
 
 def export_trello(api, out, args):
@@ -293,13 +291,38 @@ def export_trello(api, out, args):
     if not files:
         out.note("Binary downloads disabled by --metadata-only.")
     candidates = frozenset(referenced)
-    remaining = iter(sorted(boards))
+    # Feed discovered cards back to the same pool. Only the coordinator advances
+    # these iterators; a large board never needs a second pool or a Future per card.
+    board_job = object()
+    queues = deque([zip(sorted(boards), repeat(board_job))])
 
-    def board(bid):
-        return export_board(api, out, bid, files, candidates)
+    def take(limit):
+        while limit and queues:
+            job = next(queues[0], None)
+            if job is None:
+                queues.popleft()
+            else:
+                yield job
+                limit -= 1
 
-    for found in independent_reads(board, lambda limit: islice(remaining, limit), args.workers):
+    def read(job):
+        bid, cid = job
+        found = set()
+
+        def remember_action(row):
+            if row["id"] in candidates:
+                found.add(row["id"])
+
+        if cid is board_job:
+            cards = export_board(api, out, bid, remember_action)
+            return found, zip(repeat(bid), cards)
+        export_card(api, out, bid, cid, files, remember_action)
+        return found, None
+
+    for found, cards in independent_reads(read, take, args.workers):
         referenced.difference_update(found)
+        if cards is not None:
+            queues.appendleft(cards)
 
     # Some types are excluded from nested feeds but are retrievable by known ID.
     for aid in sorted(referenced):

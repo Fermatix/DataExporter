@@ -4,25 +4,45 @@ from __future__ import annotations
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
+import csv
 from datetime import datetime, timezone
 import json
 from io import TextIOWrapper
+from shutil import copyfileobj
 import sys
-from zipfile import ZIP_STORED
+from zipfile import ZIP_STORED, ZipInfo
 
 
 DEFAULT_WORKERS = 8
+
+
+class _CsvLine:
+    @staticmethod
+    def write(line):
+        return line
+
+
+def csv_formatter(columns, *, delimiter=","):
+    """Return formatted CSV lines so both tables can share one formatting pass."""
+    return csv.DictWriter(_CsvLine(), fieldnames=columns, delimiter=delimiter)
 
 
 def archive_binary(archive, local, name):
     """Skip redundant DEFLATE work for already compressed media, even without extensions."""
     with local.open("rb") as source:
         header = source.read(12)
-    compressed = (header.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a",
-                                     b"PK\x03\x04", b"\x1f\x8b\x08", b"7z\xbc\xaf\x27\x1c"))
-                  or header[4:8] == b"ftyp"
-                  or (header[:4] == b"RIFF" and header[8:12] == b"WEBP"))
-    archive.write(local, name, compress_type=ZIP_STORED if compressed else None)
+        compressed = (header.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a",
+                                         b"PK\x03\x04", b"\x1f\x8b\x08", b"7z\xbc\xaf\x27\x1c"))
+                      or header[4:8] == b"ftyp"
+                      or (header[:4] == b"RIFF" and header[8:12] == b"WEBP"))
+        if compressed:
+            info = ZipInfo.from_file(local, name)
+            info.compress_type = ZIP_STORED
+            with archive.open(info, "w") as target:
+                target.write(header)
+                copyfileobj(source, target, 256 * 1024)
+            return
+    archive.write(local, name)
 
 
 def timestamp():

@@ -35,7 +35,7 @@ from jira_errors import ExportError, JiraHTTPError
 from jira_inventory import JiraInventory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from export_support import DEFAULT_WORKERS, Report, archive_binary, prefetch, worker_count
+from export_support import DEFAULT_WORKERS, Report, archive_binary, csv_formatter, prefetch, worker_count
 from http_support import ConnectionPool, json_body
 
 
@@ -547,14 +547,13 @@ def json_line(issue: dict[str, Any]) -> str:
 
 
 @contextmanager
-def open_pair(stem: Path, columns: list[str], delimiter: str, append: bool = False):
+def open_pair(stem: Path, formatter, append: bool = False):
     mode = "a" if append else "w"
     with stem.with_suffix(".csv").open(mode, encoding="utf-8-sig", newline="") as table, \
             stem.with_suffix(".jsonl").open(mode, encoding="utf-8", newline="") as raw:
-        writer = csv.DictWriter(table, fieldnames=columns, delimiter=delimiter)
         if not append:
-            writer.writeheader()
-        yield writer, raw
+            table.write(formatter.writeheader())
+        yield table, raw
 
 
 def issue_project(issue: dict[str, Any]) -> str:
@@ -624,7 +623,7 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
     else:
         groups = groupby(client.issues(jql, fields), key=issue_project)
 
-    columns = [*CSV_COLUMNS, *extra_fields]
+    formatter = csv_formatter([*CSV_COLUMNS, *extra_fields], delimiter=delimiter)
     stems: dict[str, str] = {}
     used: set[str] = set()
     count = 0
@@ -656,7 +655,7 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
         in_progress = None
         try:
             with quick_project_reads(groups, staging, project_workers) as groups, open_pair(
-                    staging / "issues", columns, delimiter) as (all_csv, all_raw):
+                    staging / "issues", formatter) as (all_csv, all_raw):
                 for key, issues in groups:
                     in_progress = key
                     append = key in stems
@@ -685,7 +684,7 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
                                 stats["access_error"] = f"HTTP {exc.status}"
                                 client.search_checks[project_jql(key)] = {"check": "incomplete", "reason": str(exc)}
                         issues = visible_issues(issues, key, stats)
-                    with open_pair(projects / stems[key], columns, delimiter, append) as (project_csv, project_raw):
+                    with open_pair(projects / stems[key], formatter, append) as (project_csv, project_raw):
                         prepare = (lambda issue: prepare_issue(client, issue, staging)) if full else (lambda issue: (issue, None, [], {}))
                         with prefetch(prepare, issues, workers if full else 1) as prepared:
                             for issue, local, skipped, coverage in prepared:
@@ -724,8 +723,9 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
                                         stats[column] += len(collection[member])
                                 row = issue_row(issue, client.url, extra_fields)
                                 line = json_line(issue)
-                                all_csv.writerow(row)
-                                project_csv.writerow(row)
+                                csv_line = formatter.writerow(row)
+                                all_csv.write(csv_line)
+                                project_csv.write(csv_line)
                                 all_raw.write(line)
                                 project_raw.write(line)
                                 count += 1

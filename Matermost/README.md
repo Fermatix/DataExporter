@@ -2,7 +2,7 @@
 
 1. From the repository root, run `make mattermost-full`. Enter your Mattermost HTTPS URL and personal access token, or set `MATTERMOST_URL` and `MATTERMOST_TOKEN`.
 2. Unzip `exports/mattermost-full.zip`. Start with `report.txt`. Open `messages.csv` in Excel or read raw posts in `posts.jsonl`. Look under `channels/` for individual conversations; `channels.jsonl` maps IDs to names. `files.jsonl` maps references to downloaded files.
-3. To replace the archive, run `make mattermost-full-refresh`. Channel histories and attached files are downloaded concurrently (default 8 workers, range 1–8); add `WORKERS=1` for serial reads. For joined channels and messages only, use `make mattermost` (`exports/mattermost.zip`). Run `make mattermost-help` for options.
+3. To replace the archive, run `make mattermost-full-refresh`. Channel histories, author profiles, reactions, edit histories and attached files are downloaded concurrently (default 8 workers, range 1–8); add `WORKERS=1` for serial reads. For joined channels and messages only, use `make mattermost` (`exports/mattermost.zip`). Run `make mattermost-help` for options.
 
 Full mode requests joined channels (including archived channels and direct/group messages returned by the API), discovers public channels in visible teams, and attempts to read their posts without joining. Under `inventory/` it saves available team/channel membership, author profiles, pins, flags, bookmarks, reactions, edit history and custom emoji images. It also reads your synced drafts, scheduled posts and selected display, sidebar and notification settings.
 
