@@ -5,11 +5,11 @@ from __future__ import annotations
 
 import argparse
 import base64
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import csv
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from http.client import HTTPException
+from http.client import HTTPException, HTTPSConnection
 from itertools import groupby
 import json
 import math
@@ -26,7 +26,7 @@ from typing import Any, Iterator
 from zipfile import ZIP_DEFLATED, ZipFile
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit, urlunsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener, getproxies
 
 
 from jira_attachments import save_attachments
@@ -35,7 +35,8 @@ from jira_errors import ExportError, JiraHTTPError
 from jira_inventory import JiraInventory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from export_support import DEFAULT_WORKERS, Report, prefetch, worker_count
+from export_support import DEFAULT_WORKERS, Report, archive_binary, prefetch, worker_count
+from http_support import ConnectionPool, json_body
 
 
 CSV_FIELDS = (
@@ -131,6 +132,38 @@ def normalize_url(value: str) -> str:
     return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
 
 
+class JiraTransport:
+    """Reuse direct connections to one site. Let urllib handle configured proxies."""
+    def __init__(self, base_url, timeout):
+        base = urlsplit(base_url)
+        self.origin = (base.hostname, base.port if base.port is not None else 443)
+        context = ssl.create_default_context()
+        self.proxy = (build_opener(NoRedirects(), HTTPSHandler(context=context))
+                      if getproxies().get("https") else None)
+        self.pool = ConnectionPool(lambda: HTTPSConnection(
+            base.hostname, base.port, timeout=timeout, context=context))
+
+    @contextmanager
+    def open(self, request, timeout):
+        url = urlsplit(request.full_url)
+        if (url.scheme != "https" or url.username is not None or
+                (url.hostname, url.port if url.port is not None else 443) != self.origin):
+            raise ExportError("Отказано в передаче токена за пределы настроенного сервера Jira.")
+        if self.proxy:
+            with self.proxy.open(request, timeout=timeout) as response:
+                yield response
+            return
+        path = urlunsplit(("", "", url.path or "/", url.query, ""))
+        with self.pool.request(path, dict(request.header_items()),
+                               method=request.get_method(), body=request.data) as response:
+            if not 200 <= response.status < 300:
+                raise HTTPError(request.full_url, response.status, response.reason, response.headers, None)
+            yield response
+
+    def close(self):
+        self.pool.close()
+
+
 class JiraClient:
     def __init__(
         self, url: str, token: str, email: str = "", jira_type: str = "auto",
@@ -145,7 +178,6 @@ class JiraClient:
         self.page_size = page_size
         self.network_slots = BoundedSemaphore(1)
         self.search_checks = {}
-        self.opener = build_opener(NoRedirects())
         if not token:
             raise ExportError("Не задан токен Jira. Используйте JIRA_TOKEN или введите его при запуске.")
         if auth == "auto":
@@ -160,6 +192,11 @@ class JiraClient:
             self.authorization = f"Bearer {token}"
         if urlsplit(self.url).scheme != "https":
             raise ExportError("Для передачи токена нужен HTTPS. Укажите HTTPS-адрес Jira.")
+
+        self.opener = JiraTransport(self.api_url, timeout)
+
+    def close(self):
+        self.opener.close()
 
     @property
     def api_url(self) -> str:
@@ -186,13 +223,13 @@ class JiraClient:
         for attempt in range(self.retries + 1):
             req = Request(
                 self.api_url + path, data=data,
-                headers={"Authorization": self.authorization, "Accept": "application/json",
+                headers={"Authorization": self.authorization, "Accept": "application/json", "Accept-Encoding": "gzip",
                          "Content-Type": "application/json", "User-Agent": "DataExporter/1.0"},
                 method="POST" if payload is not None else "GET",
             )
             try:
                 with self.network_slots, self.opener.open(req, timeout=self.timeout) as response:
-                    body = response.read()
+                    body = json_body(response)
                 result = json.loads(body)
                 if not isinstance(result, list if expect_list else dict):
                     raise ExportError("Jira вернула неожиданный формат JSON.")
@@ -215,7 +252,7 @@ class JiraClient:
                     time.sleep(min(2 ** attempt, 30))
                     continue
                 raise ExportError("Не удалось подключиться к Jira. Проверьте адрес, VPN, сеть и доступность сервера.") from None
-            except (json.JSONDecodeError, UnicodeDecodeError):
+            except ValueError:
                 raise ExportError("Вместо JSON получен другой ответ. Проверьте адрес Jira: возможна страница SSO или прокси.") from None
         raise ExportError("Не удалось получить ответ Jira.")
 
@@ -529,7 +566,10 @@ def issue_project(issue: dict[str, Any]) -> str:
 
 
 def prepare_issue(client, issue, staging):
-    # A worker owns its issue and files. Only the main thread touches the ZIP.
+    # Search pages retain their issue dicts until the last row is yielded. Keep
+    # large comments, histories and worklogs owned only by the bounded worker queue.
+    if isinstance(issue.get("fields"), dict):
+        issue = {**issue, "fields": issue["fields"].copy()}
     local = Path(tempfile.mkdtemp(dir=staging))
     try:
         skipped = []
@@ -671,7 +711,7 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
                                             continue
                                         if name in archive.NameToInfo:
                                             raise ExportError(f"Повтор вложения задачи {issue.get('key')}.")
-                                        archive.write(local / name, name)
+                                        archive_binary(archive, local / name, name)
                                         stats["files"] += 1
                                         stats["file_bytes"] += archive.getinfo(name).file_size
                                     shutil.rmtree(local)
@@ -875,10 +915,11 @@ def main(argv: list[str] | None = None) -> int:
                 raise ExportError("JQL не должен быть пустым.")
         client = JiraClient(args.url, token, args.email, args.jira_type, args.auth,
                             args.cloud_id, args.timeout, args.retries, args.page_size)
-        print(f"Вход в Jira выполнен: {client.verify_login()}", file=sys.stderr)
-        count = export_issues(client, jql, output, file_format,
-                              [field.strip() for field in args.extra_fields.split(",") if field.strip()],
-                              args.delimiter, args.overwrite, project=args.project, full=args.full, workers=args.workers)
+        with closing(client):
+            print(f"Вход в Jira выполнен: {client.verify_login()}", file=sys.stderr)
+            count = export_issues(client, jql, output, file_format,
+                                  [field.strip() for field in args.extra_fields.split(",") if field.strip()],
+                                  args.delimiter, args.overwrite, project=args.project, full=args.full, workers=args.workers)
         print(f"Готово. Выгружено задач: {count}. Файл: {output.resolve()}")
         if file_format == "zip":
             print("Сверка и ограничения выгрузки: report.txt и report.json внутри архива.")

@@ -2,15 +2,27 @@
 from __future__ import annotations
 
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 from io import TextIOWrapper
 import sys
+from zipfile import ZIP_STORED
 
 
 DEFAULT_WORKERS = 8
+
+
+def archive_binary(archive, local, name):
+    """Skip redundant DEFLATE work for already compressed media, even without extensions."""
+    with local.open("rb") as source:
+        header = source.read(12)
+    compressed = (header.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a",
+                                     b"PK\x03\x04", b"\x1f\x8b\x08", b"7z\xbc\xaf\x27\x1c"))
+                  or header[4:8] == b"ftyp"
+                  or (header[:4] == b"RIFF" and header[8:12] == b"WEBP"))
+    archive.write(local, name, compress_type=ZIP_STORED if compressed else None)
 
 
 def timestamp():
@@ -22,6 +34,20 @@ def worker_count(value):
     if not 1 <= count <= 8:
         raise ValueError("workers must be between 1 and 8")
     return count
+
+
+def independent_reads(function, take, workers):
+    """Keep independent reads bounded. Completed jobs may discover more work."""
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        pending = set()
+        while True:
+            batch = take(2 * workers - len(pending))
+            pending.update(pool.submit(function, item) for item in batch)
+            if not pending:
+                return
+            done, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for future in done:
+                yield future.result()
 
 
 @contextmanager

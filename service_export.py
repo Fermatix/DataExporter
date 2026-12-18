@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import base64
 from collections import Counter
+from contextlib import ExitStack, closing, contextmanager
 from email.utils import parsedate_to_datetime
 import hashlib
 from http.client import HTTPSConnection, HTTPException, IncompleteRead
@@ -23,7 +24,8 @@ import unicodedata
 from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from export_support import DEFAULT_WORKERS, timestamp, worker_count
+from export_support import DEFAULT_WORKERS, archive_binary, timestamp, worker_count
+from http_support import ConnectionPool, error_preview, json_body
 
 
 class ApiError(Exception):
@@ -198,6 +200,8 @@ class Api:
         self.headers = headers
         self.slots = BoundedSemaphore(workers)
         self.tls = ssl.create_default_context()
+        self.connections = ConnectionPool(lambda: HTTPSConnection(
+            self.base.hostname, self.base.port or 443, timeout=60, context=self.tls), workers)
         self.blocked_until = {}
         self.rate_lock = Lock()
 
@@ -222,6 +226,24 @@ class Api:
                           r"\1{id}", u.path)
         return None
 
+    def close(self):
+        self.connections.close()
+
+    @contextmanager
+    def _response(self, u, public, headers, binary):
+        path = urlunsplit(("", "", u.path or "/", u.query, ""))
+        request_headers = {"Accept-Encoding": "identity" if binary else "gzip", "User-Agent": "DataExporter/1.0"}
+        if public:
+            # CDN requests never share connections or credentials with the API.
+            with closing(_PublicHTTPS(u.hostname, u.port or 443, timeout=60, context=self.tls)) as conn:
+                conn.request("GET", path, headers=request_headers)
+                yield conn.getresponse()
+        else:
+            request_headers.update(self.headers)
+            request_headers.update(headers or {})
+            with self.connections.request(path, request_headers) as response:
+                yield response
+
     def _read(self, url, target, headers, external=False):
         for attempt in range(3):
             current, public = url, external
@@ -233,16 +255,8 @@ class Api:
                         with self.rate_lock:
                             if self.blocked_until.get(bucket, 0) > time.monotonic():
                                 raise http_error(429, current)
-                    conn = (_PublicHTTPS if public else HTTPSConnection)(
-                        u.hostname, u.port or 443, timeout=60, context=self.tls)
                     with self.slots:
-                        try:
-                            request_headers = {"Accept-Encoding":"identity", "User-Agent":"DataExporter/1.0"}
-                            if not public:
-                                request_headers.update(self.headers)
-                                request_headers.update(headers or {})
-                            conn.request("GET", urlunsplit(("", "", u.path or "/", u.query, "")), headers=request_headers)
-                            resp = conn.getresponse()
+                        with self._response(u, public, headers, target is not None) as resp:
                             if resp.status in (301,302,303,307,308):
                                 loc = resp.getheader("Location")
                                 if not loc:
@@ -278,10 +292,10 @@ class Api:
                                     raise http_error(resp.status, current, retry_after=pause)
                                 break
                             if resp.status != 200:
-                                raise http_error(resp.status, current, resp.read(300))
+                                raise http_error(resp.status, current, error_preview(resp, 300))
                             if target is None:
                                 try:
-                                    return json.loads(resp.read())
+                                    return json.loads(json_body(resp))
                                 except ValueError:
                                     u2 = urlsplit(current)
                                     raise ValueError("Expected JSON but received another kind of response on GET "
@@ -298,8 +312,6 @@ class Api:
                             if length is not None and size != int(length):
                                 raise IncompleteRead(b"", int(length) - size)
                             return size
-                        finally:
-                            conn.close()
                 else:
                     raise ValueError("Too many HTTP redirects.")
             except (TimeoutError, ConnectionError, IncompleteRead):
@@ -357,10 +369,17 @@ class Archive:
 
     def rows(self, path, iterable, *, scope=None):
         entry, local = self._begin(path, scope, "jsonl")
-        with local.open("w", encoding="utf-8", newline="\n") as f:
+        with ExitStack() as stack:
+            f = None
             try:
                 for row in iterable:
-                    json.dump(row, f, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+                    if f is None:
+                        f = stack.enter_context(local.open("w", encoding="utf-8", newline="\n"))
+                    if self.service == "figma" and isinstance(row, dict) and "document" in row:
+                        # Keep large design trees streaming instead of allocating a second copy.
+                        json.dump(row, f, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+                    else:
+                        f.write(json.dumps(row, ensure_ascii=False, separators=(",", ":"), allow_nan=False))
                     f.write("\n")
                     entry["count"] += 1
             except ApiError as exc:
@@ -371,7 +390,7 @@ class Archive:
                 if entry["status"] == "reading":
                     entry["status"] = "read"
         if entry["count"] or entry["status"] == "read":
-            self.paths[path] = local
+            self.paths[path] = local if entry["count"] else None
         return entry["count"]
 
     def record(self, path, dictionary, *, scope=None):
@@ -406,7 +425,15 @@ class Archive:
         zpath = self.tmp / "result.zip"
         with ZipFile(zpath, "x", ZIP_DEFLATED) as z:
             for name in sorted(self.paths):
-                z.write(self.paths[name], name)
+                local = self.paths.pop(name)
+                if local is None:
+                    z.writestr(name, b"")
+                    continue
+                if self.resources[name]["kind"] == "file":
+                    archive_binary(z, local, name)
+                else:
+                    z.write(local, name)
+                local.unlink()
             with z.open("report.json", "w", force_zip64=True) as binary:
                 with TextIOWrapper(binary, encoding="utf-8", newline="\n") as out:
                     json.dump(report, out, ensure_ascii=False, indent=2, sort_keys=True)
@@ -466,19 +493,19 @@ def run_cli(service, export_fn, argv=None, configure=None):
             headers = {"X-Figma-Token":setting("TOKEN","Figma personal access token",True)}
         else:
             headers = {"Authorization":"Bearer "+setting("TOKEN","YouTrack permanent token",True)}
-        api = Api(base, headers, args.workers)
-        verify_login(service, api)
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=args.output.parent, prefix=".export-") as tmp:
-            out = Archive(tmp, service, args.workers)
-            if service == "trello":
-                # Once the identity check passed, Trello's 401 means "no permission for this board".
-                out.optional.add(401)
-            if service == "figma":
-                out.optional.add(429)  # Render buckets stay blocked; other resources continue.
-                out.optional.add(401)  # After /v1/me passed, 401 is an endpoint-specific scope gap.
-            export_fn(api, out, args)
-            out.finish(args.output, args.overwrite)
+        with closing(Api(base, headers, args.workers)) as api:
+            verify_login(service, api)
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=args.output.parent, prefix=".export-") as tmp:
+                out = Archive(tmp, service, args.workers)
+                if service == "trello":
+                    # Once the identity check passed, Trello's 401 means "no permission for this board".
+                    out.optional.add(401)
+                if service == "figma":
+                    out.optional.add(429)  # Render buckets stay blocked; other resources continue.
+                    out.optional.add(401)  # After /v1/me passed, 401 is an endpoint-specific scope gap.
+                export_fn(api, out, args)
+                out.finish(args.output, args.overwrite)
         print(f"Saved {args.output}. See report.txt for coverage and gaps.")
         return 0
     except (socket.gaierror, ConnectionError, TimeoutError, ssl.SSLError) as exc:

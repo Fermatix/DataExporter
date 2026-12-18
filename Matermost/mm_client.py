@@ -4,9 +4,10 @@ from __future__ import annotations
 import json
 import re
 import ssl
+import sys
 import time
 from collections.abc import Callable, Iterator
-from contextlib import closing, nullcontext
+from contextlib import nullcontext
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException, HTTPResponse, HTTPSConnection, IncompleteRead
 from itertools import chain, count
@@ -14,6 +15,10 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import BinaryIO, TypeVar
 from urllib.parse import unquote, urlsplit, urlunsplit
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from http_support import ConnectionPool, error_preview, json_body
 
 
 class ExportError(Exception):
@@ -202,6 +207,10 @@ class Client:
         self._token = token
         self._own_id: str | None = None
         self.network_slots = nullcontext()
+        self.connections = ConnectionPool(lambda: HTTPSConnection(self._host, self._port, timeout=_TIMEOUT))
+
+    def close(self):
+        self.connections.close()
 
     def _url(self, path: str) -> str:
         port = f":{self._port}" if self._port else ""
@@ -221,33 +230,31 @@ class Client:
             raise ExportError("Invalid Mattermost user profile.")
         return me["username"]
 
-    def _get(self, path: str, consume: Callable[[HTTPResponse], _T]) -> _T:
+    def _get(self, path: str, consume: Callable[[HTTPResponse], _T], *, compressed=False) -> _T:
         # Only send origin-form paths over TLS to the configured host. http.client
         # neither follows redirects nor consults proxy or netrc settings.
-        headers = {"Authorization": "Bearer " + self._token, "Accept-Encoding": "identity"}
+        headers = {"Authorization": "Bearer " + self._token, "Accept-Encoding": "gzip" if compressed else "identity"}
         for attempt in range(_ATTEMPTS):
             retry_after = None
             try:
-                with self.network_slots, closing(HTTPSConnection(self._host, self._port, timeout=_TIMEOUT)) as conn:
-                    conn.request("GET", self._api + path, headers=headers)
-                    with conn.getresponse() as resp:
-                        if resp.status == 200:
-                            return consume(resp)
-                        if resp.status in (301, 302, 303, 307, 308):
-                            raise ExportError(_redirect_message(self._url(path)))
-                        body = resp.read(8192) if 400 <= resp.status < 500 else b""
-                        if resp.status == 400 and path.startswith("/posts/scheduled/team/"):
-                            try:
-                                error = json.loads(body)
-                            except (ValueError, RecursionError):
-                                error = None
-                            if isinstance(error, dict) and error.get("id") in (
-                                "api.scheduled_posts.feature_disabled", "api.scheduled_posts.license_error"
-                            ):
-                                raise _ScheduledPostsDisabled(400)
-                        if resp.status not in _RETRYABLE or attempt == _ATTEMPTS - 1:
-                            raise _StatusError(resp.status, self._url(path), _known_reason(body))
-                        retry_after = resp.getheader("Retry-After")
+                with self.network_slots, self.connections.request(self._api + path, headers) as resp:
+                    if resp.status == 200:
+                        return consume(resp)
+                    if resp.status in (301, 302, 303, 307, 308):
+                        raise ExportError(_redirect_message(self._url(path)))
+                    body = error_preview(resp, 8192) if 400 <= resp.status < 500 else b""
+                    if resp.status == 400 and path.startswith("/posts/scheduled/team/"):
+                        try:
+                            error = json.loads(body)
+                        except (ValueError, RecursionError):
+                            error = None
+                        if isinstance(error, dict) and error.get("id") in (
+                            "api.scheduled_posts.feature_disabled", "api.scheduled_posts.license_error"
+                        ):
+                            raise _ScheduledPostsDisabled(400)
+                    if resp.status not in _RETRYABLE or attempt == _ATTEMPTS - 1:
+                        raise _StatusError(resp.status, self._url(path), _known_reason(body))
+                    retry_after = resp.getheader("Retry-After")
             except ssl.SSLError:
                 raise ExportError("Mattermost TLS connection failed.") from None
             except IncompleteRead:
@@ -262,12 +269,12 @@ class Client:
     def _json(self, path: str):
         def read(resp: HTTPResponse):
             try:
-                return json.loads(resp.read())
+                return json.loads(json_body(resp))
             except (ValueError, RecursionError):
                 raise ExportError(f"Mattermost returned a non-JSON response on GET {self._url(path)}. "
                                   "If that address shows a web page, use the site root "
                                   "(https://host or https://host/subpath).") from None
-        return self._get(path, read)
+        return self._get(path, read, compressed=True)
 
     def channels(self) -> Iterator[dict]:
         """Yield active joined channels, including teamless DMs and group DMs."""

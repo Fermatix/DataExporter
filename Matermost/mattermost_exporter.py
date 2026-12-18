@@ -11,7 +11,7 @@ import re
 import sys
 import tempfile
 import unicodedata
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from threading import BoundedSemaphore
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -19,7 +19,7 @@ from mm_client import Client, ExportError, is_unsupported, site_url
 from mm_inventory import Inventory, is_unavailable
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from export_support import DEFAULT_WORKERS, Report, prefetch, worker_count
+from export_support import DEFAULT_WORKERS, Report, archive_binary, prefetch, worker_count
 
 
 COLUMNS = ("id", "channel_id", "user_id", "root_id", "type", "create_at",
@@ -68,12 +68,11 @@ def json_line(handle, record: dict) -> None:
 
 
 @contextmanager
-def post_outputs(directory: Path):
-    with (directory / "posts.jsonl").open("w", encoding="utf-8", newline="\n") as raw, \
-         (directory / "messages.csv").open("w", encoding="utf-8-sig", newline="") as table:
+def post_table(directory: Path):
+    with (directory / "messages.csv").open("w", encoding="utf-8-sig", newline="") as table:
         writer = csv.DictWriter(table, fieldnames=COLUMNS)
         writer.writeheader()
-        yield raw, writer
+        yield writer
 
 
 def csv_cell(value):
@@ -85,6 +84,7 @@ def csv_cell(value):
 def add_post_outputs(archive: ZipFile, directory: Path, prefix: str = "") -> None:
     for name in ("posts.jsonl", "messages.csv"):
         archive.write(directory / name, prefix + name)
+        (directory / name).unlink()
 
 
 def write_refs(pending, refs, post_id=None):
@@ -130,7 +130,7 @@ def archive_files(client, archive, directory, pending, manifest, groups, workers
             elif local is not None:
                 leaf = filename(row["metadata"].get("name") or "attachment")
                 paths[key] = f"files/{id_component(key)}/{leaf}"
-                archive.write(local, paths[key])
+                archive_binary(archive, local, paths[key])
                 local.unlink()
                 if row["channel_id"] in groups:
                     groups[row["channel_id"]]["files_saved_first_here"] += 1
@@ -154,7 +154,7 @@ def spool_channel(client, directory, channel, full, include_deleted):
             return client.posts(channel["id"], include_deleted=True)
         return client.posts(channel["id"])
 
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as spool:
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=directory, delete=False) as spool:
         while True:
             try:
                 for post in posts():
@@ -217,7 +217,8 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
         fetch = lambda channel: spool_channel(client, directory, channel, full, include_deleted)
         with channels_path.open("w", encoding="utf-8", newline="\n") as channels, \
              (directory / "references").open("w+", encoding="utf-8", newline="\n") as pending, \
-             post_outputs(directory) as (all_raw, all_csv), prefetch(fetch, channels_iter, workers) as results:
+             (directory / "posts.jsonl").open("w", encoding="utf-8", newline="") as all_raw, \
+             post_table(directory) as all_csv, prefetch(fetch, channels_iter, workers) as results:
             for channel, spool, state, check, deleted_error in results:
                 channel_id = channel["id"]
                 if channel_id in r["groups"]:
@@ -235,7 +236,7 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
 
                 if inventory:
                     save_refs(inventory.channel(channel))
-                with post_outputs(channel_dir) as (raw, table), spool.open(encoding="utf-8") as incoming:
+                with post_table(channel_dir) as table, spool.open(encoding="utf-8") as incoming:
                     for line in incoming:
                         post = json.loads(line)
                         metadata = post.get("metadata") or {}
@@ -244,7 +245,6 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
                         row = {key: post.get(key) for key in COLUMNS}
                         row.update(channel_id=channel_id, file_ids=json.dumps(file_ids))
                         row = {key: csv_cell(value) for key, value in row.items()}
-                        raw.write(line)
                         all_raw.write(line)
                         table.writerow(row)
                         all_csv.writerow(row)
@@ -257,7 +257,7 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
                             save_refs(inventory.post(post), post["id"])
                         else:
                             stats["file_references"] += len(file_ids)
-                spool.unlink()
+                spool.replace(channel_dir / "posts.jsonl")
                 add_post_outputs(archive, channel_dir, f"channels/{id_component(channel_id)}/")
             if full:
                 for ref in inventory.remaining_file_refs():
@@ -339,9 +339,9 @@ def main(argv: list[str] | None = None) -> int:
             token = input("Mattermost token: ")  # Shown while typing so pasting mistakes are visible.
         if not token.strip():
             raise ExportError("A Mattermost token is required.")
-        client = Client(url, token.strip())
-        print(f"Signed in to Mattermost as @{client.verify_login()}.", file=sys.stderr)
-        export_archive(client, output, full=args.full, overwrite=args.overwrite, workers=args.workers)
+        with closing(Client(url, token.strip())) as client:
+            print(f"Signed in to Mattermost as @{client.verify_login()}.", file=sys.stderr)
+            export_archive(client, output, full=args.full, overwrite=args.overwrite, workers=args.workers)
     except (ExportError, OSError, EOFError) as exc:
         print(f"Export failed: {exc}", file=sys.stderr)
         return 1

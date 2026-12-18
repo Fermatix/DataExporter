@@ -6,13 +6,13 @@ import socket
 import ssl
 import sys
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPException
-from itertools import chain
+from itertools import chain, islice
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from export_support import independent_reads
 from service_export import ApiError, run_cli, segment
 
 
@@ -292,10 +292,14 @@ def export_trello(api, out, args):
              "event types and cannot recover deleted data. See trello/README.md for scope.")
     if not files:
         out.note("Binary downloads disabled by --metadata-only.")
-    with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        candidates = frozenset(referenced)
-        for found in pool.map(lambda bid: export_board(api, out, bid, files, candidates), sorted(boards)):
-            referenced.difference_update(found)
+    candidates = frozenset(referenced)
+    remaining = iter(sorted(boards))
+
+    def board(bid):
+        return export_board(api, out, bid, files, candidates)
+
+    for found in independent_reads(board, lambda limit: islice(remaining, limit), args.workers):
+        referenced.difference_update(found)
 
     # Some types are excluded from nested feeds but are retrievable by known ID.
     for aid in sorted(referenced):

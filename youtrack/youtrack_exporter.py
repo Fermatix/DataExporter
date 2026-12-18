@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import sys
-from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
@@ -329,22 +328,25 @@ def export_fn(api, out, args):
     # The producer pages inventories. Workers handle independent parents; no
     # worker waits on another worker. Bound outstanding jobs and live records.
     workers = max(1, args.workers)
-    pending = deque()
+    pending = set()
     with ThreadPoolExecutor(max_workers=max(1, workers - 1)) as pool:
         def submit(root, row):
             if workers == 1:
                 export.details(root, row)
             else:
-                pending.append(pool.submit(export.details, root, row))
+                pending.add(pool.submit(export.details, root, row))
                 if len(pending) >= 2 * workers:
-                    pending.popleft().result()
+                    done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                    pending.difference_update(done)
+                    for future in done:
+                        future.result()
 
         for root in ROOTS:
             visit = (lambda row, r=root: submit(r, row)) if root in CHILDREN else None
             export.read(root, root, root, visit)
         export.activities("activitiesPage", "activitiesPage", "articles/activities", ARTICLE_CATEGORIES)
-        while pending:
-            pending.popleft().result()
+        for future in pending:
+            future.result()
 
 
 if __name__ == "__main__":

@@ -2,7 +2,6 @@
 """Read visible Confluence Cloud data using the v2 and supported v1 REST APIs."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 import sys
@@ -10,6 +9,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 # The root Makefile executes this file directly.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from export_support import independent_reads
 from service_export import ApiError, run_cli, segment
 from confluence.confluence_reads import Jobs, pages
 
@@ -358,10 +358,8 @@ def export_fn(api, out, args):
     with closing(Jobs(out.tmp / "confluence-jobs.sqlite")) as jobs:
         export = Export(api, out, args, jobs)
         export.inventory()
-        with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            while batch := jobs.take(4 * args.workers):
-                for _ in pool.map(export.process, batch):
-                    pass
+        for _ in independent_reads(export.process, jobs.take, args.workers):
+            pass
 
 
 def configure(parser):

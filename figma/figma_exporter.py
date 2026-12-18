@@ -85,7 +85,8 @@ def render_targets(doc):
         while stack:
             node, top = stack.pop()
             if top or node.get("exportSettings") or node.get("type") in ("FRAME","COMPONENT","COMPONENT_SET","SECTION","SLIDE"):
-                yield node
+                # Holding the original node also retains every descendant and vector path.
+                yield {"id": node["id"], "name": node.get("name"), "type": node.get("type")}
             stack.extend((child, False) for child in reversed(node.get("children", [])))
 
 
@@ -182,16 +183,18 @@ def export(api, out, args):
             stats["name"] = current.get("name")
             stats["version"] = current.get("version")
             stats["editor_type"] = current.get("editorType")
-            if current.get("thumbnailUrl"):
-                out.file(prefix+"thumbnail", lambda target:api.external_download(current["thumbnailUrl"], target), scope=key)
+            thumbnail = current.get("thumbnailUrl")
             nodes = list(render_targets(current["document"]))
+            current.clear()
+            if thumbnail:
+                out.file(prefix+"thumbnail", lambda target:api.external_download(thumbnail, target), scope=key)
             stats["render_targets"] = len(nodes)
             def renders():
                 for offset in range(0,len(nodes),40):
                     batch = nodes[offset:offset+40]
                     params = {"format":"png","scale":1,"ids":",".join(n["id"] for n in batch)}
-                    if current.get("version"):
-                        params["version"] = current["version"]
+                    if stats["version"]:
+                        params["version"] = stats["version"]
                     try:
                         images = api.get("/v1/images/"+key, params)["images"]
                     except ApiError as exc:
@@ -203,24 +206,33 @@ def export(api, out, args):
                         for n in batch:
                             yield dict(node_id=n["id"], name=n.get("name"), type=n.get("type"), requested_path=None, error="HTTP 500")
                         continue
-                    for n in batch:
+                    def png(n):
                         node_id = n["id"]
                         url = images.get(node_id) if isinstance(images, dict) else None
                         member = prefix+"png/"+segment(node_id)+".png" if url else None
                         if member:
                             out.file(member, lambda t: _png(api, url, t), scope=key)
-                        else:
-                            stats["null_renders"] += 1
-                        yield dict(node_id=node_id, name=n.get("name"), type=n.get("type"), requested_path=member)
+                        return dict(node_id=node_id, name=n["name"], type=n["type"], requested_path=member)
+
+                    with prefetch(png, batch, min(asset_workers, len(batch))) as results:
+                        for result in results:
+                            if result["requested_path"] is None:
+                                stats["null_renders"] += 1
+                            yield result
             rows("renders", renders())
-            current.clear()
+            nodes.clear()
+
+        def fill(item):
+            ref, url = item
+            member = prefix+"fills/"+segment(ref) if url else None
+            if member:
+                out.file(member, lambda t: api.external_download(url, t), scope=key)
+            return dict(image_ref=ref, requested_path=member)
+
         def fills():
             images = api.get(path+"/images")["meta"]["images"]
-            for ref, url in images.items():
-                member = prefix+"fills/"+segment(ref) if url else None
-                if member:
-                    out.file(member, lambda t:api.external_download(url,t), scope=key)
-                yield dict(image_ref=ref, requested_path=member)
+            with prefetch(fill, images.items(), min(asset_workers, len(images)) or 1) as results:
+                yield from results
         rows("fills", fills())
         def comments():
             for comment in records(api.get(path+"/comments"),"comments"):
@@ -263,6 +275,8 @@ def export(api, out, args):
     while batch := sorted(set(keys)-seen_files):
         keys = []
         seen_files.update(batch)
+        # Share the same request budget between files and independent CDN assets.
+        asset_workers = max(1, args.workers // len(batch))
         with prefetch(one_file, batch, args.workers) as result:
             for branches in result:
                 keys.extend(branches)
