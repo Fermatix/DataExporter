@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 import re
 import sys
@@ -65,6 +66,27 @@ def filename(name: str) -> str:
 
 def json_line(handle, record: dict) -> None:
     handle.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+
+def call_timestamp(ms):
+    """Format the server timestamp in the export machine's zone, including its offset."""
+    if type(ms) is not int or ms <= 0:
+        return None
+    seconds, millis = divmod(ms, 1000)
+    try:
+        dt = datetime.fromtimestamp(seconds, timezone.utc).replace(microsecond=millis * 1000)
+        return dt.astimezone().isoformat(timespec="milliseconds")
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def call_row(post, channel_id):
+    props = post.get("props")
+    props = props if isinstance(props, dict) else {}
+    started = call_timestamp(props.get("start_at"))
+    return {"post_id": post["id"], "channel_id": channel_id, "title": props.get("title"),
+            "date": started[:10] if started else None, "started_at": started,
+            "ended_at": call_timestamp(props.get("end_at"))}
 
 
 @contextmanager
@@ -201,6 +223,7 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
     channel_dir.mkdir()
     manifest_path = directory / "files.jsonl"
     channels_path = directory / "channels.jsonl"
+    calls_path = directory / "calls.jsonl"
     paths: dict[str, str] = {}
     denied = {}
     extra_file_refs = 0
@@ -224,6 +247,7 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
         channels_iter = inventory.channels() if inventory else client.channels()
         fetch = lambda channel: spool_channel(client, directory, channel, full, include_deleted)
         with (ThreadPoolExecutor(max_workers=workers) if inventory and workers > 1 else nullcontext()) as post_pool, \
+             calls_path.open("w", encoding="utf-8", newline="\n") as calls, \
              channels_path.open("w", encoding="utf-8", newline="\n") as channels, \
              (directory / "references").open("w+", encoding="utf-8", newline="\n") as pending, \
              (directory / "posts.jsonl").open("w", encoding="utf-8", newline="") as all_raw, \
@@ -249,6 +273,8 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
                     rows = (inventory.post_rows(incoming, post_pool, workers) if inventory else
                             ((line, json.loads(line), ()) for line in incoming))
                     for line, post, revision_refs in rows:
+                        if post.get("type") == "custom_calls":
+                            json_line(calls, call_row(post, channel_id))
                         metadata = post.get("metadata") or {}
                         file_ids = list(dict.fromkeys([*(post.get("file_ids") or []),
                             *(f["id"] for f in metadata.get("files") or [] if isinstance(f, dict) and f.get("id"))]))
@@ -277,6 +303,7 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
                 pending.seek(0)
                 with manifest_path.open("w", encoding="utf-8", newline="\n") as manifest:
                     paths, denied = archive_files(client, archive, directory, pending, manifest, r["groups"], workers)
+        archive.write(calls_path, "calls.jsonl")
         archive.write(channels_path, "channels.jsonl")
         add_post_outputs(archive, directory)
         if full:
