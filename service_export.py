@@ -24,11 +24,16 @@ from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit, urlunspli
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from export_index import Index
+from export_guard import selection, check_selection, lost_history
 from export_report import finalize, write_json
 from export_support import DEFAULT_WORKERS, archive_binary, archive_options, archive_path, timestamp
 from export_stop import pause as wait_retry
-from export_run import download_file, export_run, retry_export, RetryGaps
+from export_run import checked_pages, download_file, export_run, retry_export, RetryGaps, history_reads
 from http_support import AdaptiveLimit, ConnectionPool, error_preview, json_body, request_settings
+
+
+class InvalidDownload(ValueError):
+    """A rejected optional asset; other downloads can continue."""
 
 
 class ApiError(Exception):
@@ -87,7 +92,7 @@ WHOAMI = {
     "trello": ("1/members/me", {"fields": "fullName,username"}, ("fullName", "username")),
     "confluence": ("rest/api/user/current", None, ("displayName", "publicName", "email")),
     "figma": ("v1/me", None, ("handle", "email")),
-    "youtrack": ("api/users/me", {"fields": "login,name"}, ("name", "login")),
+    "youtrack": ("api/users/me", {"fields": "id,login,name"}, ("name", "login")),
 }
 
 
@@ -143,6 +148,7 @@ def verify_login(service, api):
                 raise ValueError("This looks like Confluence Server / Data Center (no /wiki/api/v2). "
                                  f"The exporter supports Confluence Cloud only. {exc}") from None
             raise
+    api.account_id = me.get("accountId") or me.get("id") or me.get("login") or me.get("username")
     print(f"Signed in to {service} as {name}.", file=sys.stderr)
     return name
 
@@ -455,6 +461,7 @@ class Archive:
             if path not in self.active:
                 self.resources[path] = entry
 
+    @checked_pages(ValueError, KeyError, TypeError, AttributeError)
     def rows(self, path, iterable, *, scope=None):
         entry, local = self._begin(path, scope, "jsonl")
         with ExitStack() as stack:
@@ -502,13 +509,37 @@ class Archive:
     def record(self, path, dictionary, *, scope=None):
         return self.rows(path, [dictionary], scope=scope)
 
-    def file(self, path, fetch, *, scope=None, retry=False):
+    @contextmanager
+    def history(self, path):
+        with history_reads() as keys:
+            yield
+        if self.checkpoint and self.resources[path]["status"] != "read":
+            self.checkpoint.forget_reads(keys)
+
+    def _records(self, path):
+        local = self.paths.get(path)
+        if isinstance(local, tuple):
+            offset, length = local
+            with self.small.path.open("rb") as f:
+                f.seek(offset)
+                for line in f.read(length).splitlines():
+                    yield json.loads(line)
+        elif local is not None:
+            with local.open("rb") as f:
+                for line in f:
+                    yield json.loads(line)
+
+    def file(self, path, fetch, *, scope=None, retry=False, recoverable=()):
         entry, local = self._begin(path, scope, "file", retry)
         try:
             n = fetch(local)
+        except InvalidDownload as exc:
+            entry.update(status="unavailable", reason=str(exc))
+            self._end(path)
+            return 0
         except ApiError as exc:
             entry.update(status="unavailable", http_status=exc.status, reason=str(exc))
-            if exc.status not in self.optional:
+            if exc.status not in self.optional and exc.status not in recoverable:
                 raise
             self._end(path)
             return 0
@@ -522,9 +553,12 @@ class Archive:
             self.progress.advance(objects=1)
         return size
 
-    def finish(self, output, overwrite):
+    def finish(self, output, overwrite, *, allow_retry=False):
         if self.active:
             raise ValueError("Unfinished archive resources; existing archive preserved.")
+        if self.checkpoint:
+            # Downloads are done. Release the old ZIP's directory before building the new one.
+            self.checkpoint.close_archive()
         if not any(e["status"] in ("read","saved","partial") for e in self.resources.values()):
             outcomes = dict(Counter(e.get("http_status",e["status"]) for e in self.resources.values()))
             raise ValueError(f"No requested resource could be read ({outcomes}); existing archive preserved.")
@@ -538,10 +572,16 @@ class Archive:
                                   file_bytes=sum(e.get("bytes",0) for e in self.resources.values())),
                       resource_outcomes=counts, groups=self.groups, resources=self.resources, notes=self.notes)
         finalize(report, overwrite and os.path.lexists(output), self.checkpoint)
+        self.small.flush()
+        if overwrite and output.is_file() and self.service in ("confluence", "youtrack"):
+            loss = lost_history(output, report["gaps"], self._records, self.paths)
+            if loss:
+                if allow_retry:
+                    raise RetryGaps
+                raise RuntimeError(f"Missing previously saved history: {loss}. Previous ZIP preserved.")
         zpath = self.tmp / "result.zip"
         if self.progress:
             self.progress.phase("packing", len(self.paths))
-        self.small.flush()
         with ExitStack() as stack, ZipFile(zpath, "x", ZIP_DEFLATED) as z:
             packed = stack.enter_context(self.small.path.open("rb")) if self.small.offset else None
             for name, local in self.paths.items(ordered=True):
@@ -582,8 +622,8 @@ class Archive:
         self.small.path.unlink(missing_ok=True)
         zpath.chmod(0o600)
         if overwrite:
-            if self.checkpoint:
-                self.checkpoint.close_archive()
+            if "selection" in report:
+                check_selection(output, self.service, self.mode, report["selection"])
             os.replace(zpath, output)
         else:
             os.link(zpath, output)
@@ -648,16 +688,20 @@ def run_cli(service, export_fn, argv=None, configure=None, prepare=None):
                     if service == "figma":
                         out.optional.add(429)
                     export_fn(api, out, args)
-                    if (not api.checkpoint.retrying and getattr(api, "retry_after", 0) <= time.monotonic()
-                            and any(e.get("http_status") in (408, 429, 500, 502, 503, 504)
-                                    or e.get("reason") == "binary transfer failed"
-                                    for e in out.resources.values())):
+                    allow_retry = not api.checkpoint.retrying and getattr(api, "retry_after", 0) <= time.monotonic()
+                    if allow_retry and any(
+                        e.get("http_status") in (408, 429, 500, 502, 503, 504)
+                        or e.get("reason") == "binary transfer failed" for e in out.resources.values()
+                    ):
                         raise RetryGaps
                     if api.checkpoint.hits or api.checkpoint.resumed_bytes:
                         out.note(api.checkpoint.summary())
-                    out.finish(args.output, args.overwrite)
+                    out.finish(args.output, args.overwrite, allow_retry=allow_retry)
 
-            with export_run(api, service, args.output, (base, headers, settings)):
+            filters = {name + "s": sorted(set(settings[name]))
+                       for name in ("file", "team", "folder", "custom_content_type") if name in settings}
+            selected = selection(base, getattr(api, "account_id", None), **filters)
+            with export_run(api, service, args.output, (base, headers, settings), selection=selected, quick=args.quick):
                 retry_export(api, attempt)
         print(f"Saved {args.output}. See report.txt for coverage and gaps.")
         return 0

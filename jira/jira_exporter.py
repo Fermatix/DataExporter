@@ -25,7 +25,7 @@ import time
 from typing import Any, Iterator
 from zipfile import ZIP_DEFLATED, ZipFile
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import parse_qs, quote, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener, getproxies
 
 
@@ -33,13 +33,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from jira_attachments import save_attachments
 from jira_details import enrich_issue, with_histories
 from export_index import IdSet, Index
+from export_guard import selection, check_selection
 from jira_errors import ExportError, JiraHTTPError
 from jira_inventory import JiraInventory
 
 from export_support import DEFAULT_WORKERS, Report, archive_binary, archive_options, archive_path, csv_formatter, prefetch, worker_count
 from http_support import AdaptiveLimit, ConnectionPool, json_body, request_settings
 from export_stop import active_connection, pause
-from export_run import export_run
+from export_run import checked_pages, export_run, retry_export
 
 
 CSV_FIELDS = (
@@ -343,39 +344,61 @@ class JiraClient:
         name = next((me[key] for key in ("displayName", "name", "emailAddress") if isinstance(me.get(key), str) and me[key]), None)
         if not name:
             raise ExportError("Jira не вернула данные текущего пользователя; проверьте токен и адрес.")
+        self.account_id = me.get("accountId") or me.get("key") or me.get("name")
         return name
 
-    def _invalid_page(self, message):
-        if self.checkpoint:
-            self.checkpoint.discard_json()
-        return ExportError(message)
-
+    @checked_pages(ExportError)
     def project_keys(self) -> Iterator[str]:
         cloud = self.detect_type() == "cloud"
         start = 0
-        seen: set[str] = set()
+        expected = None
+        seen = {}
+        ids = set()
         while True:
             if cloud:
                 page = self.request(f"/rest/api/3/project/search?orderBy=key&startAt={start}&maxResults={self.page_size}")
                 batch = page.get("values")
-                if page.get("startAt") != start or type(page.get("isLast")) is not bool:
-                    raise self._invalid_page("Jira вернула некорректную страницу списка проектов.")
+                if type(page.get("startAt")) is not int or page["startAt"] != start or type(page.get("isLast")) is not bool:
+                    raise ExportError("Jira вернула некорректную страницу списка проектов.")
                 last = page["isLast"]
             else:
                 batch = self.request("/rest/api/2/project", expect_list=True)
                 last = True
             if not isinstance(batch, list) or (not batch and not last):
-                raise self._invalid_page("Не удалось прочитать полный список проектов Jira.")
+                raise ExportError("Не удалось прочитать полный список проектов Jira.")
+            end = start + len(batch)
+            if cloud:
+                limit = page.get("maxResults", self.page_size)
+                if type(limit) is not int or limit < len(batch):
+                    raise ExportError("Некорректный maxResults в списке проектов Jira.")
+                total = page.get("total", expected)
+                if "total" in page and (type(total) is not int or expected is not None and total != expected):
+                    raise ExportError("Некорректный или изменившийся total проектов Jira.")
+                expected = total
+                if total is not None and (end > total or last != (end == total)):
+                    raise ExportError(f"Список проектов Jira не соответствует total: получено {end}, ожидалось {total}.")
+                link = page.get("nextPage")
+                if link is not None:
+                    try:
+                        offsets = parse_qs(urlsplit(link).query, keep_blank_values=True).get("startAt")
+                    except (AttributeError, TypeError, ValueError):
+                        offsets = None
+                    if last or offsets != [str(end)]:
+                        raise ExportError("Некорректный nextPage в списке проектов Jira.")
             for project in batch:
                 key = project.get("key") if isinstance(project, dict) else None
                 if not isinstance(key, str) or not key.strip():
-                    raise self._invalid_page("В списке проектов Jira отсутствует ключ проекта.")
-                if key not in seen:
-                    seen.add(key)
-                    yield key
+                    raise ExportError("В списке проектов Jira отсутствует ключ проекта.")
+                ident = project.get("id")
+                if key in seen or (ident is not None and str(ident) in ids):
+                    raise ExportError(f"Повтор проекта Jira: {key}.")
+                seen[key] = None
+                if ident is not None:
+                    ids.add(str(ident))
             if last:
+                yield from seen
                 return
-            start += len(batch)
+            start = end
 
     def _issues_by_id(self, jql: str, fields: list[str], expected: int) -> Iterator[dict[str, Any]]:
         base = strip_order_by(jql)
@@ -386,17 +409,17 @@ class JiraClient:
             page = self.request("/rest/api/2/search", payload)
             batch = page.get("issues")
             if not isinstance(batch, list) or any(not isinstance(issue, dict) for issue in batch):
-                raise self._invalid_page("Ответ Jira не содержит корректного списка issues.")
+                raise ExportError("Ответ Jira не содержит корректного списка issues.")
             total = page.get("total")
             if (page.get("startAt", 0) != 0 or len(batch) > expected or
                     total is not None and (type(total) is not int or total != expected)):
-                raise self._invalid_page("Выборка по id не совпадает с total Jira. Повторите выгрузку.")
+                raise ExportError("Выборка по id не совпадает с total Jira. Повторите выгрузку.")
             if not batch:
                 return
             for issue in batch:
                 raw = issue.get("id")
                 if not isinstance(raw, str) or not raw.isdigit() or (last is not None and int(raw) <= last):
-                    raise self._invalid_page("Jira вернула задачи без возрастающих числовых id; выборка по id невозможна.")
+                    raise ExportError("Jira вернула задачи без возрастающих числовых id; выборка по id невозможна.")
                 last = int(raw)
             yield from batch
             expected -= len(batch)
@@ -423,6 +446,7 @@ class JiraClient:
             raise ExportError(f"Проект {key}: {exc}") from None
         print(f"Проект {key}: задач {count}.", file=sys.stderr)
 
+    @checked_pages(ExportError)
     def issues(self, jql: str, fields: list[str]) -> Iterator[dict[str, Any]]:
         jira_type = self.detect_type()
         start = 0
@@ -442,7 +466,7 @@ class JiraClient:
             page = self.request(path, payload)
             batch = page.get("issues")
             if not isinstance(batch, list) or any(not isinstance(issue, dict) for issue in batch):
-                raise self._invalid_page("Ответ Jira не содержит корректного списка issues.")
+                raise ExportError("Ответ Jira не содержит корректного списка issues.")
             if jira_type == "server" and start == 0:
                 total = page.get("total")
                 if self.progress and type(total) is int and fields != ["key"] and not self.parallel_projects:
@@ -459,39 +483,38 @@ class JiraClient:
                         yield issue
                     break
             received += len(batch)
-            yield from batch
             if jira_type == "cloud":
-                if page.get("isLast") is True:
-                    break
-                token = page.get("nextPageToken")
+                token = None if page.get("isLast") is True else page.get("nextPageToken")
+                if not token and page.get("isLast") is False:
+                    raise ExportError("Jira сообщила о следующей странице, но не вернула nextPageToken.")
+                if token is not None and (not isinstance(token, str) or token in seen_tokens):
+                    raise ExportError("Jira повторила или вернула некорректный токен страницы; выгрузка прервана.")
+                yield from batch
                 if not token:
-                    if page.get("isLast") is False:
-                        raise self._invalid_page("Jira сообщила о следующей странице, но не вернула nextPageToken.")
                     break
-                if not isinstance(token, str) or token in seen_tokens:
-                    raise self._invalid_page("Jira повторила или вернула некорректный токен страницы; выгрузка прервана.")
                 seen_tokens.add(token)
             else:
                 total = page.get("total")
                 if total is not None and (not isinstance(total, int) or isinstance(total, bool) or total < 0):
-                    raise self._invalid_page("Ответ поиска Jira не содержит корректного total.")
+                    raise ExportError("Ответ поиска Jira не содержит корректного total.")
                 if total is not None:
                     if (expected_total is not None and total != expected_total) or received > total:
-                        raise self._invalid_page("Количество задач не совпадает с total Jira. Повторите выгрузку.")
+                        raise ExportError("Количество задач не совпадает с total Jira. Повторите выгрузку.")
                     expected_total = total
                 returned_start = page.get("startAt", start)
                 if not isinstance(returned_start, int) or isinstance(returned_start, bool) or returned_start != start:
-                    raise self._invalid_page("Jira вернула неожиданный startAt; выгрузка прервана, чтобы не пропустить задачи.")
+                    raise ExportError("Jira вернула неожиданный startAt; выгрузка прервана, чтобы не пропустить задачи.")
+                yield from batch
                 start = returned_start + len(batch)
                 if total is not None and start >= total:
                     break
                 if not batch:
                     if total is None:
                         break
-                    raise self._invalid_page("Jira вернула пустую страницу до завершения выгрузки. Повторите запрос.")
+                    raise ExportError("Jira вернула пустую страницу до завершения выгрузки. Повторите запрос.")
 
         if expected_total is not None and received != expected_total:
-            raise self._invalid_page("Получены не все задачи, указанные в total Jira.")
+            raise ExportError("Получены не все задачи, указанные в total Jira.")
         self.search_checks[jql] = {"rows": received, "server_total": expected_total,
                                    "check": "matched_total" if expected_total is not None else "pagination_only"}
 
@@ -902,6 +925,8 @@ def export_issues(
         if overwrite:
             if client.checkpoint:
                 client.checkpoint.close_archive()
+                if client.checkpoint.selection is not None:
+                    check_selection(output, "jira", "full" if full else "quick", client.checkpoint.selection)
             os.replace(dest, output)
         else:
             try:
@@ -973,10 +998,13 @@ def main(argv: list[str] | None = None) -> int:
                 raise ExportError(f"Файл уже существует: {output}. Используйте REFRESH=1 или --overwrite.")
             scope = (client.url, client.api_url, client.authorization, client.jira_type, jql, client.page_size,
                      not args.quick, "zip", args.extra_fields, ";")
-            with export_run(client, "Jira", output, scope):
-                count = export_issues(client, jql, output, "zip",
+            selected = selection(client.url, getattr(client, "account_id", None), cloud_id=args.cloud_id or None,
+                                 deployment=client.jira_type,
+                                 project=args.project, jql=jql if not args.project else None)
+            with export_run(client, "Jira", output, scope, selection=selected, quick=args.quick):
+                count = retry_export(client, lambda: export_issues(client, jql, output, "zip",
                                       [field.strip() for field in args.extra_fields.split(",") if field.strip()],
-                                      overwrite=args.overwrite, project=args.project, full=not args.quick, workers=args.workers)
+                                      overwrite=args.overwrite, project=args.project, full=not args.quick, workers=args.workers))
         print(f"Готово. Выгружено задач: {count}. Файл: {output.resolve()}")
         print("Сверка и ограничения выгрузки: report.txt и report.json внутри архива.")
         return 0

@@ -4,8 +4,10 @@ import json
 import sqlite3
 from threading import Lock
 from urllib.parse import parse_qs, urlsplit
+from export_run import checked_pages
 
 
+@checked_pages(ValueError, KeyError, TypeError, AttributeError)
 def pages(api, path, params=None, *, offset=False):
     """Continue on the original authenticated route, never on a server-supplied host."""
     query = {"limit": 25, **(params or {})}
@@ -15,6 +17,11 @@ def pages(api, path, params=None, *, offset=False):
         if not isinstance(page, dict) or not isinstance(page.get("results"), list):
             raise ValueError(f"{path}: expected a paginated results array")
         rows = page["results"]
+        if path.endswith("/versions") and any(
+            not isinstance(item, dict) or type(item.get("number")) is not int or item["number"] < 1
+            for item in rows
+        ):
+            raise ValueError(f"{path}: invalid version number")
         yield from rows
         link = page.get("_links", {}).get("next")
         if link:

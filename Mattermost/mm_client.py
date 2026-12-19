@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from http_support import AdaptiveLimit, ConnectionPool, error_preview, json_body, request_settings
 from export_support import DEFAULT_WORKERS
 from export_stop import pause
-from export_run import download_file
+from export_run import checked_pages, download_file
 from export_index import IdSet, Index
 
 
@@ -234,6 +234,7 @@ class Client:
             raise
         if not isinstance(me, dict) or not isinstance(me.get("username"), str) or not me["username"]:
             raise ExportError("Invalid Mattermost user profile.")
+        self.account_id = me.get("id") or me["username"]
         return me["username"]
 
     def _get(self, path: str, consume: Callable[[HTTPResponse], _T], *, compressed=False, transfer=None) -> _T:
@@ -310,6 +311,7 @@ class Client:
             return self.checkpoint.json(path, fetch)
         return fetch()[0]
 
+    @checked_pages(ExportError)
     def channels(self) -> Iterator[dict]:
         """Yield active joined channels, including teamless DMs and group DMs."""
         seen = IdSet()
@@ -326,6 +328,7 @@ class Client:
         for team in _records(self._json("/users/me/teams"), set()):
             yield from _records(self._json(f"/users/me/teams/{team['id']}/channels"), seen)
 
+    @checked_pages(ExportError)
     def _pages(self, path: str, key_field: str = "id") -> Iterator[dict]:
         seen = IdSet()
         for page in count():
@@ -337,12 +340,14 @@ class Client:
             if len(seen) == previous:
                 raise ExportError("Mattermost list pagination made no progress.")
 
+    @checked_pages(ExportError)
     def joined_teams(self) -> Iterator[dict]:
         yield from _records(self._json("/users/me/teams"), set())
 
     def visible_teams(self) -> Iterator[dict]:
         yield from self._pages("/teams")
 
+    @checked_pages(ExportError)
     def joined_including_archived(self, team_id: str | None = None) -> Iterator[dict]:
         prefix = "/users/me" if team_id is None else f"/users/me/teams/{_id(team_id)}"
         yield from _records(self._json(prefix + "/channels?include_deleted=true"), set())
@@ -411,6 +416,7 @@ class Client:
                 raise ExportError("Pinned post belongs to another channel.")
             yield post
 
+    @checked_pages(ExportError)
     def flagged(self) -> Iterator[dict]:
         seen = IdSet()
         for page in count():
@@ -481,6 +487,7 @@ class Client:
             self._own_id = _id(me["id"])
         return "system_admin" in me["roles"].split()
 
+    @checked_pages(ExportError)
     def posts(self, channel_id: str, *, include_deleted: bool = False) -> Iterator[dict]:
         """Yield each API post once. Concurrent changes can shift page offsets."""
         path = f"/channels/{_id(channel_id)}/posts"

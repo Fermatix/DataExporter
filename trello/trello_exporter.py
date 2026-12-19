@@ -15,7 +15,7 @@ from urllib.parse import quote, unquote, urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from export_support import independent_reads
 from export_index import IdSet
-from export_run import validate_download
+from export_run import checked_pages, validate_download
 from service_export import ApiError, run_cli, segment
 
 
@@ -46,6 +46,7 @@ def single(api, path, params=None):
     yield data
 
 
+@checked_pages(ValueError, KeyError, TypeError)
 def pages(api, path, params, limit=500):
     """Newest first. Continue through short/clamped pages until the server returns []."""
     seen = IdSet()

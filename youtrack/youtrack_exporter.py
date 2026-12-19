@@ -10,7 +10,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from export_index import IdSet
-from export_run import validate_download
+from export_run import checked_pages, validate_download
 from service_export import ApiError, run_cli, segment
 if __package__:
     from .yt_schema import Catalog
@@ -74,6 +74,7 @@ def objects(value, path):
     return value
 
 
+@checked_pages(ValueError, KeyError, TypeError)
 def pages(api, path, fields, note):
     skip = 0
     seen = IdSet()
@@ -112,6 +113,7 @@ def pages(api, path, fields, note):
         skip += len(batch)
 
 
+@checked_pages(ValueError, KeyError, TypeError)
 def history(api, path, fields, categories):
     params = {"fields": f"activities({fields}),afterCursor,hasAfter",
               "categories": ",".join(categories), "reverse": "false", "$top": 100}
@@ -209,7 +211,7 @@ class Export:
                     category = (event.get("category") or {}).get("id")
                     if category not in ARTICLE_REVISION_CATEGORIES or (
                         category != "ArticleCreatedCategory" and
-                        not any(isinstance(event.get(k), str) for k in ("added", "removed"))
+                        not all(isinstance(event.get(k), str) for k in ("added", "removed"))
                     ):
                         self.out.gap(member, kind="jsonl", scope=path,
                                      reason="An event lacks the requested category or readable revision text")
@@ -220,7 +222,8 @@ class Export:
                              reason=f"Article history request failed: HTTP {exc.status}")
             except ValueError as exc:
                 self.out.gap(member, kind="jsonl", scope=path, reason=str(exc))
-        self.out.rows(member, events(), scope=path)
+        with self.out.history(member):
+            self.out.rows(member, events(), scope=path)
 
     def attachment(self, record, directory, saved, no_url, attempted=None):
         key = identifier(record)
@@ -254,7 +257,8 @@ class Export:
             if url in urls:
                 return
             urls.add(url)
-        self.out.file(member, fetch, scope=directory, retry=True)
+        # A later comment can supply a different signed URL for this attachment.
+        self.out.file(member, fetch, scope=directory, retry=True, recoverable=(500, 502, 503, 504))
         if self.out.resources[member]["status"] == "saved":
             saved.add(key)
 

@@ -290,7 +290,10 @@ class Export:
         if kind in ("pages", "blogposts", "attachments", "custom-content"):
             for c in COMMENTS if kind in ("pages", "blogposts") else COMMENTS[:1]:
                 self.many(name + "/" + c, route + "/" + c, STORAGE, scope=scope, visit=self.discover(c))
-        if kind in TEXT or custom or attachment:
+        if kind in ("pages", "blogposts"):
+            with self.out.history(name + "/versions.jsonl"):
+                self.history(kind, record, name, route, scope, params.get("body-format"))
+        elif kind in TEXT or custom or attachment:
             self.history(kind, record, name, route, scope, params.get("body-format"))
 
     def history(self, kind, row, name, route, scope, fmt):
@@ -326,8 +329,6 @@ class Export:
                     yield from pages(self.api, route + "/versions", {})
             for item in listing():
                 number = item["number"]
-                if type(number) is not int or number < 1:
-                    raise ValueError(f"{scope}: invalid version number")
                 if number in seen:
                     continue
                 seen.add(number)
@@ -365,6 +366,8 @@ class Export:
         self.out.groups[scope] = {"current_version": current, "visible_versions": len(seen)}
         if not attachment:
             self.out.groups[scope]["version_bodies_saved"] = bodies
+            if bodies < len(seen) and self.out.resources[member]["status"] == "read":
+                self.out.gap(member, kind="jsonl", scope=scope, reason="Missing one or more revision bodies")
 
     def process(self, job):
         kind, row = job

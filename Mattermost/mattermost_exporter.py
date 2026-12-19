@@ -24,6 +24,7 @@ from export_support import DEFAULT_WORKERS, Report, archive_binary, archive_opti
 from http_support import AdaptiveLimit
 from export_run import export_run, retry_export, RetryGaps
 from export_index import IdSet, Index
+from export_guard import selection, check_selection
 
 
 COLUMNS = ("id", "channel_id", "user_id", "root_id", "type", "create_at",
@@ -148,7 +149,7 @@ def archive_files(client, archive, directory, pending, manifest, groups, workers
     return paths, denied
 
 
-def spool_channel(client, directory, channel, full, include_deleted):
+def spool_channel(client, directory, channel, full, include_deleted, *, fresh=False):
     """Fetch concurrently into private files; never write a shared ZIP from a worker."""
     check = {"status": "not_requested"}
     state = "read"
@@ -162,7 +163,8 @@ def spool_channel(client, directory, channel, full, include_deleted):
             return client.posts(channel["id"], include_deleted=True)
         return client.posts(channel["id"])
 
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=directory, delete=False) as spool:
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=directory, delete=False) as spool, \
+            (checkpoint.live() if fresh and checkpoint else nullcontext()):
         while True:
             try:
                 for post in posts():
@@ -207,6 +209,26 @@ def spool_channel(client, directory, channel, full, include_deleted):
     return channel, Path(spool.name), state, check, deleted_error
 
 
+def refresh_channel(client, directory, channel, include_deleted):
+    """Retry a moving channel before any of its rows or file references enter the ZIP."""
+    result = spool_channel(client, directory, channel, True, include_deleted)
+    _, spool, _, check, deleted_error = result
+    if check["status"] != "changed":
+        return result
+    spool.unlink()
+    if progress := getattr(client, "progress", None):
+        progress.advance(objects=-check["saved"])
+    # Use the same visibility for both attempts, even if the admin fallback was needed.
+    _, spool, state, check, denied = spool_channel(
+        client, directory, channel, True, include_deleted and not deleted_error, fresh=True)
+    if check["status"] != "matched" or denied:
+        # Stop before downloading attachments. Other channels' cached reads are still valid.
+        raise RuntimeError(f"Could not verify posts in channel {channel['id']} after a second read. "
+                           "Previous ZIP preserved. Repeat the export.")
+    check["retried"] = True
+    return channel, spool, state, check, deleted_error
+
+
 def build_zip(client: Client, directory: Path, target: Path, full: bool, workers: int, replacing=False) -> None:
     formatter = csv_formatter(COLUMNS)
     channel_dir = directory / "channel"
@@ -235,7 +257,11 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
                 r["checks"]["deleted_posts"] = f"Not requested: could not read account role ({exc})."
             inventory.site()
         channels_iter = inventory.channels() if inventory else client.channels()
-        fetch = lambda channel: spool_channel(client, directory, channel, full, include_deleted)
+        def fetch(channel):
+            if full and replacing:
+                return refresh_channel(client, directory, channel, include_deleted)
+            return spool_channel(client, directory, channel, full, include_deleted)
+
         with (ThreadPoolExecutor(max_workers=workers) if inventory and workers > 1 else nullcontext()) as post_pool, \
              calls_path.open("w", encoding="utf-8", newline="\n") as calls, \
              channels_path.open("w", encoding="utf-8", newline="\n") as channels, \
@@ -352,6 +378,8 @@ def export_archive(client: Client, output: Path, *, full: bool = False,
         if overwrite:
             if checkpoint:
                 checkpoint.close_archive()
+                if checkpoint.selection is not None:
+                    check_selection(output, "mattermost", "full" if full else "quick", checkpoint.selection)
             os.replace(target, output)
         else:
             # Atomically publish without clobbering a concurrent export.
@@ -387,7 +415,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Signed in to Mattermost as @{client.verify_login()}.", file=sys.stderr)
             if not args.overwrite and os.path.lexists(output):
                 raise ExportError(f"Output exists: {output}. Use REFRESH=1 or --overwrite.")
-            with export_run(client, "Mattermost", output, (url, token.strip(), not args.quick)):
+            selected = selection(url, getattr(client, "account_id", None))
+            with export_run(client, "Mattermost", output, (url, token.strip(), not args.quick),
+                            selection=selected, quick=args.quick):
                 retry_export(client, lambda: export_archive(
                     client, output, full=not args.quick, overwrite=args.overwrite, workers=args.workers))
     except KeyboardInterrupt:

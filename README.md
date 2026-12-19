@@ -32,7 +32,9 @@ make test                            # Local tests, if installed
 
 **Output.** Set `EXPORT_DIR` for the directory or pass `--output PATH.zip` to Python. Jira project and JQL exports have separate names. Before upgrading, rename any old quick `mattermost.zip` to `mattermost-quick.zip` if you want to keep it. The new `mattermost.zip` is full.
 
-**Refresh.** `REFRESH=1` (Python: `--overwrite`) rebuilds the ZIP. A failed core read or ID check keeps the previous ZIP intact. Missing optional data, such as a private attachment, can still result in a partial replacement. A successful empty list is accepted; hidden objects cannot be detected.
+**Refresh.** `REFRESH=1` (Python: `--overwrite`) replaces a ZIP only for the same service, server, account (when available), mode and selection. Check `report.json` → `selection` for the saved filters. For a different selection or an older ZIP without this marker, move the ZIP first or use a new directory, e.g. `make figma EXPORT_DIR=exports/new`.
+
+A failed core read or ID check keeps the previous ZIP intact. When Confluence or YouTrack reports a gap in article history, refresh also checks that previously saved revisions for that article are still present. Other optional gaps, such as a private attachment, can still result in a partial replacement. A successful empty list is accepted; hidden objects cannot be detected.
 
 A new refresh reads the inventory again. With the same credentials and filters, files can come from the previous ZIP if the server confirms the same strong ETag at the same URL. Changed links, missing validators and older ZIPs require a fresh download.
 
@@ -44,6 +46,6 @@ All sources include JSONL. Jira and Mattermost also include CSV, combined and sp
 
 **Progress.** The terminal shows objects, average speed, downloaded GB and ETA for the current phase when its size is known. Estimates can change as new work is discovered. All exporters start with up to 8 simultaneous requests (`WORKERS=1..8`), reduce concurrency on HTTP 429 and gradually recover.
 
-**Gaps.** When a temporary failure is recorded and the rate limit allows it, the exporter makes one extra pass using completed reads. For denied resources, restore access and run again with `REFRESH=1`.
+**Gaps.** Invalid pages are evicted from the resume cache. The exporter makes one recovery pass for malformed collections, reusing unrelated completed reads. Temporary failures get a separate retry when rate limits allow it. For denied resources, restore access and run again with `REFRESH=1`.
 
 **Interrupted?** Press Ctrl+C once and wait for the command to exit. Repeat the same command with the same credentials, filters and output path. You can change `WORKERS`. For example, if `make mattermost REFRESH=1` stops, repeat `make mattermost REFRESH=1`. Saved API responses expire after 24 hours; older files require server confirmation. Successful runs remove their temporary data.

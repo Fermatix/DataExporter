@@ -4,6 +4,7 @@ import json
 import re
 
 from export_index import Index, Records
+from export_guard import stamp
 
 
 _CORE = {
@@ -34,7 +35,7 @@ class Gaps(Records):
                      status=entry["status"], http_status=entry.get("http_status"))
         if source == "figma":
             for key, group in report["groups"].items():
-                for kind in ("null_renders", "failed_renders"):
+                for kind in ("null_renders", "failed_renders", "unverified_renders"):
                     if group.get(kind):
                         self.add(f"files/{key}/renders.jsonl", kind, count=group[kind])
         for query, entry in report.get("search_queries", {}).items():
@@ -70,10 +71,12 @@ class Gaps(Records):
         elif source == "jira":
             for path, e in inventory.items():
                 if e["status"] != "complete" or e.get("unavailable"):
-                    self.add(path, e.get("reason") or e["status"])
+                    self.add(path, e.get("reason") or e["status"], critical=e.get("critical", False))
 
 
 def finalize(report, replacing, checkpoint):
+    if checkpoint and checkpoint.selection is not None:
+        report["selection"] = checkpoint.selection
     gaps = Gaps()
     gaps.collect(report)
     if replacing and gaps.blocker and not report.get("interrupted"):
@@ -97,6 +100,8 @@ def finalize(report, replacing, checkpoint):
 
 
 def write_json(archive, report):
+    if "selection" in report:
+        archive.comment = stamp(report["source"], report["mode"], report["selection"])
     # Avoid materializing large indexes or a second copy of the complete report.
     def emit(value):
         if isinstance(value, (Index, dict)):

@@ -5,13 +5,16 @@ from collections import deque
 import os
 from pathlib import Path
 import re
+import struct
 import sys
 from urllib.parse import urlsplit
+import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from export_support import prefetch
-from export_run import validate_download
-from service_export import ApiError, run_cli, segment
+from export_run import checked_pages, validate_download
+from export_stop import check_stop
+from service_export import ApiError, InvalidDownload, run_cli, segment
 
 
 def valid_key(raw):
@@ -62,12 +65,14 @@ def records(obj, field):
     return rows
 
 
+@checked_pages(ValueError, KeyError, TypeError, AttributeError)
 def pages(api, path, prop, params=None):
     seen = set()
+    versions = set()
     link = path
     while link:
         page = api.get(link, params)
-        yield from records(page, prop)
+        rows = records(page, prop)
         pagination = page["pagination"]
         link = pagination.get("next_page")
         if link:
@@ -75,6 +80,13 @@ def pages(api, path, prop, params=None):
             if parsed.path != path or not parsed.query or link in seen:
                 raise ValueError("Invalid or repeated Figma pagination link.")
             seen.add(link)
+        for row in rows:
+            if prop == "versions":
+                ver = valid_key(row["id"])
+                if ver in versions:
+                    raise ValueError("Figma repeated a version ID.")
+                versions.add(ver)
+            yield row
         params = None
 
 
@@ -89,35 +101,102 @@ def render_targets(doc):
             stack.extend((child, False) for child in reversed(node.get("children", [])))
 
 
+def _validate_png(path, size):
+    """Verify chunk boundaries, ordering and CRCs without decoding the bitmap."""
+    depths = {0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8), 4: (8, 16), 6: (8, 16)}
+    color = None
+    palette = data_ended = False
+    data_size = 0
+    with path.open("rb") as f:
+        if f.read(8) != b"\x89PNG\r\n\x1a\n":
+            raise InvalidDownload("Figma render was not a PNG.")
+        while True:
+            header = f.read(8)
+            if len(header) != 8:
+                raise InvalidDownload("PNG truncated before IEND.")
+            length, kind = struct.unpack(">I4s", header)
+            if length > min(0x7fffffff, size - f.tell() - 4) or not kind.isalpha():
+                raise InvalidDownload("Invalid PNG chunk.")
+            crc = zlib.crc32(kind)
+            if color is None:
+                if kind != b"IHDR" or length != 13:
+                    raise InvalidDownload("Missing PNG header.")
+                fields = f.read(13)
+                if len(fields) != 13:
+                    raise InvalidDownload("Truncated PNG header.")
+                crc = zlib.crc32(fields, crc)
+                length = 0
+                width, height, depth, color, compression, filtering, interlace = struct.unpack(">IIBBBBB", fields)
+                if (not 0 < width <= 0x7fffffff or not 0 < height <= 0x7fffffff
+                        or depth not in depths.get(color, ()) or compression or filtering or interlace > 1):
+                    raise InvalidDownload("Invalid PNG header.")
+            elif kind == b"PLTE":
+                if (palette or data_size or color in (0, 4) or not 0 < length <= 768
+                        or length % 3 or (color == 3 and length // 3 > 2**depth)):
+                    raise InvalidDownload("Invalid PNG palette.")
+                palette = True
+            elif kind == b"IDAT":
+                if data_ended or (color == 3 and not palette):
+                    raise InvalidDownload("Invalid PNG data order.")
+                data_size += length
+            elif kind == b"IEND":
+                if length or not data_size or f.tell() + 4 != size:
+                    raise InvalidDownload("Invalid PNG end or missing data.")
+            elif kind[:1].isupper():
+                raise InvalidDownload("Unexpected critical PNG chunk.")
+            elif data_size:
+                data_ended = True
+            while length:
+                check_stop()
+                part = f.read(min(length, 65536))
+                if not part:
+                    raise InvalidDownload("Truncated PNG chunk.")
+                crc = zlib.crc32(part, crc)
+                length -= len(part)
+            if f.read(4) != crc.to_bytes(4, "big"):
+                raise InvalidDownload("PNG checksum mismatch.")
+            if kind == b"IEND":
+                return
+
+
 def _png(api, url, target):
+    checked = False
     def validate(path, size):
-        with path.open("rb") as f:
-            if f.read(8) != b"\x89PNG\r\n\x1a\n":
-                raise ValueError("Figma render was not a PNG.")
+        nonlocal checked
+        _validate_png(path, size)
+        checked = True
     with validate_download(validate):
         size = api.external_download(url, target)
-    validate(target, size)
+    if not checked:
+        validate(target, size)
     return size
 
 
-def render_urls(api, key, nodes, version, budget):
-    """Split only render errors; reserve requests for the unaffected sibling."""
-    params = {"format": "png", "scale": 1, "ids": ",".join(n["id"] for n in nodes)}
-    if version:
-        params["version"] = version
-    try:
-        images = api.get("/v1/images/" + key, params)["images"]
-    except ApiError as exc:
-        if exc.status != 500:
-            raise
-        if len(nodes) == 1 or budget[0] < 2:
-            return {}, {n["id"] for n in nodes}
-        budget[0] -= 2
-        mid = len(nodes) // 2
-        left, failed = render_urls(api, key, nodes[:mid], version, budget)
-        right, other = render_urls(api, key, nodes[mid:], version, budget)
-        return {**left, **right}, failed | other
-    return images if isinstance(images, dict) else {}, set()
+def render_urls(api, key, nodes, version):
+    """Split the batch breadth first. Stop probing a likely outage after 13 failures."""
+    pending = deque([[n["id"] for n in nodes]])
+    images, failed = {}, set()
+    failures = 0
+    while pending and (images or failures < 13):
+        ids = pending.popleft()
+        params = {"format": "png", "scale": 1, "ids": ",".join(ids)}
+        if version:
+            params["version"] = version
+        try:
+            result = api.get("/v1/images/" + key, params)["images"]
+        except ApiError as exc:
+            if exc.status != 500:
+                raise
+            failures += 1
+            if len(ids) == 1:
+                failed.add(ids[0])
+            else:
+                mid = len(ids) // 2
+                pending.extend((ids[:mid], ids[mid:]))
+        else:
+            if isinstance(result, dict):
+                images.update(result)
+    return images, failed, {node for group in pending for node in group}
 
 
 def resolve_selection(args):
@@ -129,6 +208,8 @@ def resolve_selection(args):
         if not args.file:
             raise ValueError("At least one Figma file or team is needed.")
     args.file = list(map(file_key, args.file))
+    args.folder = [container_id(value, "folder") for value in args.folder]
+    args.team = [container_id(value, "team") for value in args.team]
 
 
 def export(api, out, args):
@@ -220,19 +301,25 @@ def export(api, out, args):
             def renders():
                 for offset in range(0,len(nodes),40):
                     batch = nodes[offset:offset+40]
-                    images, failed = render_urls(api, key, batch, stats["version"], [12])
+                    images, failed, unverified = render_urls(api, key, batch, stats["version"])
+                    if unverified:
+                        out.note(f"{key}: stopped splitting after repeated HTTP 500; {len(unverified)} nodes unverified.")
+                        stats["unverified_renders"] = stats.get("unverified_renders", 0) + len(unverified)
                     if failed:
                         out.note(f"{key}: {len(failed)} nodes still failed to render after HTTP 500.")
                         stats["failed_renders"] = stats.get("failed_renders", 0) + len(failed)
                     def png(n):
                         node_id = n["id"]
-                        if node_id in failed:
+                        if node_id in failed or node_id in unverified:
                             return dict(node_id=node_id, name=n["name"], type=n["type"],
-                                        requested_path=None, error="HTTP 500")
+                                        requested_path=None, error="HTTP 500" if node_id in failed else "unverified")
                         url = images.get(node_id)
                         member = prefix+"png/"+segment(node_id)+".png" if url else None
                         if member:
                             out.file(member, lambda t: _png(api, url, t), scope=key)
+                            if out.resources[member]["status"] != "saved":
+                                return dict(node_id=node_id, name=n["name"], type=n["type"],
+                                            requested_path=None, error=out.resources[member]["reason"])
                         return dict(node_id=node_id, name=n["name"], type=n["type"], requested_path=member)
 
                     with prefetch(png, batch, min(asset_workers, len(batch))) as results:
@@ -265,12 +352,8 @@ def export(api, out, args):
         for name in ("meta","components","component_sets","styles","variables/local","variables/published","dev_resources"):
             one(name, lambda:api.get(path+"/"+name))
         def versions():
-            seen_versions = set()
             for item in pages(api,path+"/versions","versions",{"page_size":50}):
-                ver = valid_key(item["id"])
-                if ver in seen_versions:
-                    raise ValueError("Figma repeated a version ID.")
-                seen_versions.add(ver)
+                ver = item["id"]
                 if not args.quick:
                     member = "versions/"+segment(ver)
                     def historical():

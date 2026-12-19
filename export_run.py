@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
+from functools import wraps
 import hashlib
+from inspect import isgeneratorfunction
 from http.client import IncompleteRead
 import json
 import os
@@ -20,6 +22,7 @@ from contextvars import ContextVar
 from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED, ZIP_STORED
 
 from export_stop import check_stop, interruptible
+from export_guard import check_selection
 
 
 def _digest(value):
@@ -46,8 +49,9 @@ def validate_download(check):
         _validation.reset(token)
 
 
-def _validators(archive):
-    """Private ZIP extra field: version, opaque request/source identity, strong ETag."""
+def _index_prior(archive):
+    """Yield strong validators from private ZIP extra fields; retain only reusable entries."""
+    reusable = {}
     for info in archive.infolist():
         if info.compress_type not in (ZIP_STORED, ZIP_DEFLATED) or info.flag_bits & 1:
             continue
@@ -58,8 +62,15 @@ def _validators(archive):
             if tag != 0xDAE1 or len(data) != length or not data.startswith(b"DEX1") or length > 1060:
                 continue
             etag = data[36:].decode("latin1")
-            if _STRONG_ETAG.fullmatch(etag):
+            if _STRONG_ETAG.fullmatch(etag) and archive.getinfo(info.filename) is info:
+                reusable[info.filename] = info
                 yield data[4:36].hex(), info.filename, etag, info.file_size
+                break
+    # This read-only handle is private to the checkpoint. Keep the original ZipInfo
+    # (including CRC and overlap bounds), but release unrelated JSONL entries.
+    if hasattr(archive, "NameToInfo") and hasattr(archive, "filelist"):
+        archive.NameToInfo = reusable
+        archive.filelist = list(reusable.values())
 
 
 def check_space(directory, needed=0):
@@ -73,14 +84,84 @@ class RetryGaps(Exception):
     """Discard only staging; the next pass replays successful requests."""
 
 
-def retry_export(client, operation):
+class RetryPages(RuntimeError):
+    """Rebuild staging because some rows of an invalid collection may already be written."""
+
+
+_collection = ContextVar("collection_reads", default=None)
+_history = ContextVar("history_reads", default=None)
+
+
+@contextmanager
+def history_reads():
+    keys = set()
+    token = _history.set(keys)
     try:
-        return operation()
-    except RetryGaps:
-        print("Retrying temporary gaps using completed reads.", file=sys.stderr)
-        client.checkpoint.retry_gaps()
-        client.progress.phase("retrying gaps")
-    return operation()
+        yield keys
+    finally:
+        _history.reset(token)
+
+
+def checked_pages(*errors):
+    """Track only reads made by this iterator, excluding work done by its consumer."""
+    def decorate(fn):
+        streaming = isgeneratorfunction(fn)
+
+        @wraps(fn)
+        def iterate(owner, *args, **kwargs):
+            stream = fn(owner, *args, **kwargs) if streaming else None
+            checkpoint = getattr(getattr(owner, "client", owner), "checkpoint", None)
+            if not isinstance(checkpoint, Checkpoint):
+                if streaming:
+                    yield from stream
+                else:
+                    yield fn(owner, *args, **kwargs)
+                return
+            reads = set()
+            while True:
+                token = _collection.set(reads)
+                try:
+                    row = next(stream) if streaming else fn(owner, *args, **kwargs)
+                except StopIteration:
+                    return
+                except errors as exc:
+                    if reads and not hasattr(exc, "status"):
+                        checkpoint.forget_reads(reads)
+                        if checkpoint.retry_pages:
+                            raise RetryPages(str(exc)) from exc
+                    raise
+                finally:
+                    _collection.reset(token)
+                yield row
+                if not streaming:
+                    return
+
+        @wraps(fn)
+        def read(*args, **kwargs):
+            return next(iterate(*args, **kwargs))
+        return iterate if streaming else read
+    return decorate
+
+
+def retry_export(client, operation):
+    checkpoint = client.checkpoint
+    checkpoint.retry_pages = True
+    while True:
+        try:
+            return operation()
+        except RetryPages:
+            if not checkpoint.retry_pages:
+                raise
+            checkpoint.retry_pages = False
+            print("Invalid pagination. Reading affected pages again.", file=sys.stderr)
+            checkpoint.replay()
+        except RetryGaps:
+            if checkpoint.retrying:
+                raise
+            print("Retrying temporary gaps using completed reads.", file=sys.stderr)
+            checkpoint.retrying = True
+            checkpoint.replay()
+        client.progress.phase("retrying reads")
 
 
 class _RestartDownload(Exception):
@@ -140,7 +221,7 @@ class Download:
     def headers(self, url):
         # Recompute per redirect: a validator only applies to the URL that issued it.
         source = _digest(url)
-        if self.allow_prior and not self.etag and self.checkpoint and self.checkpoint.prior is not None:
+        if self.allow_prior and not self.etag and self.checkpoint:
             row = self.checkpoint.previous_file(self.key, source)
             if row and (self.expected is None or self.expected == row[2]):
                 self.allow_prior = False
@@ -306,7 +387,7 @@ def download_file(client, key, target, fetch, expected=None, *, replace=False):
 
 class Checkpoint:
     """Replay JSON from earlier attempts and verify downloads before reusing them."""
-    def __init__(self, path):
+    def __init__(self, path, prior_path=None):
         self.path = path
         self.lock = Lock()
         self.thread = local()
@@ -315,8 +396,11 @@ class Checkpoint:
         self.saved = 0
         self.invalid = False
         self.prior = None
+        self.prior_path = prior_path
+        self.selection = None
         self.identity = path.name.rpartition("-")[2]
         self.retrying = False
+        self.retry_pages = False
         self.db = sqlite3.connect(path / "reads.sqlite", timeout=0, check_same_thread=False)
         try:
             self.db.execute("PRAGMA locking_mode=EXCLUSIVE")
@@ -392,9 +476,14 @@ class Checkpoint:
             self.db.execute("UPDATE files SET revalidate=1 WHERE complete=1")
             self.db.commit()
 
-    def retry_gaps(self):
-        """One final pass over the dependency graph using successful reads from this run."""
-        self.retrying = True
+    def forget_reads(self, reads):
+        with self.lock:
+            for table in ("reads", "volatile"):
+                self.db.executemany(f"DELETE FROM {table} WHERE key=?", ((key,) for key in reads))
+            self.db.commit()
+
+    def replay(self):
+        """Rebuild staging from good reads; invalid pages have already been evicted."""
         self.db.commit()
         self._recover_packed()
         self.previous = self.db.execute("SELECT IFNULL(MAX(rowid),0) FROM reads").fetchone()[0]
@@ -404,6 +493,10 @@ class Checkpoint:
         if getattr(self.thread, "verifying", False):
             return read()[0]
         key = _digest(["json", key])
+        if (reads := _collection.get()) is not None:
+            reads.add(key)
+        if (history := _history.get()) is not None:
+            history.add(key)
         row = None if temporary else self._lookup(key)
         if not row and self.retrying:
             with self.lock:
@@ -461,23 +554,33 @@ class Checkpoint:
             self.db.execute("DELETE FROM staged WHERE key=?", (key,))
             self.db.commit()
 
-    def use_archive(self, output):
+    def _open_prior(self):
+        """Called under the checkpoint lock, at most once and only for binary requests."""
+        output, self.prior_path = self.prior_path, None
         if not output.is_file() or output.is_symlink():
             return
         try:
             self.prior = ZipFile(output)
             self.db.execute("CREATE TEMP TABLE prior (identity TEXT PRIMARY KEY, member TEXT, etag TEXT, size INTEGER)")
-            self.db.executemany("INSERT OR REPLACE INTO prior VALUES (?,?,?,?)", _validators(self.prior))
-        except (BadZipFile, EOFError, UnicodeError, NotImplementedError):
+            self.db.executemany("INSERT OR REPLACE INTO prior VALUES (?,?,?,?)", _index_prior(self.prior))
+            if not self.db.execute("SELECT 1 FROM prior LIMIT 1").fetchone():
+                self.close_archive()
+        except (BadZipFile, EOFError, UnicodeError, NotImplementedError, FileNotFoundError):
             self.close_archive()
 
     def close_archive(self):
+        self.prior_path = None
         if self.prior is not None:
             self.prior.close()
             self.prior = None
+            self.db.execute("DROP TABLE IF EXISTS temp.prior")
 
     def previous_file(self, key, source):
         with self.lock:
+            if self.prior_path is not None:
+                self._open_prior()
+            if self.prior is None:
+                return None
             return self.db.execute("SELECT member,etag,size FROM prior WHERE identity=?",
                                    (_digest([self.identity, key, source]),)).fetchone()
 
@@ -568,8 +671,11 @@ class Checkpoint:
 
 
 @contextmanager
-def export_run(client, service, output, scope):
+def export_run(client, service, output, scope, *, selection=None, quick=False):
+    if selection is not None:
+        check_selection(output, service, "quick" if quick else "full", selection)
     with interruptible(), _run_state(client, service, output, scope):
+        client.checkpoint.selection = selection
         yield
 
 
@@ -584,14 +690,13 @@ def _run_state(client, service, output, scope):
     if path.is_symlink() or (os.name == "posix" and path.stat().st_mode & 0o077):
         raise ValueError(f"Expected a private checkpoint directory: {path}")
     try:
-        checkpoint = Checkpoint(path)
+        checkpoint = Checkpoint(path, prior_path=output)
         client.checkpoint = checkpoint
         client.progress = Progress(service)
         if checkpoint.has_data():
             print(f"Resuming {service} from {path}.", file=sys.stderr)
         complete = False
         try:
-            checkpoint.use_archive(output)
             yield
             complete = True
         finally:

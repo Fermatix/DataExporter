@@ -27,6 +27,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from zipfile import ZipFile
 
 from jira_errors import ExportError, JiraHTTPError
+from export_run import checked_pages
 
 if TYPE_CHECKING:
     from jira_exporter import JiraClient
@@ -105,9 +106,11 @@ class JiraInventory:
             entry.update(status="error", reason=str(exc))
             raise
 
+    @checked_pages(_Incomplete)
     def _array(self, path, *, field="id"):
         yield from _records(self.client.request(path, expect_list=True), set(), field)
 
+    @checked_pages(_Incomplete)
     def _pages(self, path, *, member="values", field="id", dc_meta=False, dc_dashboard=False, **params):
         start, expected = 0, None
         size = self.client.page_size
@@ -191,6 +194,7 @@ class JiraInventory:
             return data
         return None
 
+    @checked_pages(_Incomplete)
     def _audit_records(self):
         offset, expected, seen = 0, None, set()
         while True:
@@ -224,8 +228,10 @@ class JiraInventory:
             path = self.api + "/project/search"
             expand = "description,lead,issueTypes,projectKeys,url"
             for name, state in ((projects, "live"), (archived, "archived")):
-                self._rows(name, self._pages(path, status=state, orderBy="key", expand=expand),
-                           visit=remember_archived if state == "archived" else None)
+                entry = self._rows(name, self._pages(path, status=state, orderBy="key", expand=expand),
+                                   visit=remember_archived if state == "archived" else None)
+                if entry["status"] == "partial":
+                    entry["critical"] = True  # A truncated index can omit whole projects.
         else:
             path = self.api + "/project"
             self._rows(projects, self._array(path + "?expand=description,lead"))

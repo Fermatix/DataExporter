@@ -36,6 +36,8 @@ Each JSONL line is the API object as returned, including nulls, unknown response
 
 For example, join an issue in `issues.jsonl` to `issues/<id>/comments.jsonl` using its database `id`, not the display key `idReadable`. Attachments are stored in the issue or article's `files/<attachment-id>/<safe-name>` directory. Metadata retains the original name and URL. Files referenced only by comments are also downloaded; repeated references within one parent reuse the same binary. A byte count differing from the attachment metadata fails the export. Same-site downloads use the shared authenticated client; an explicit external HTTPS URL or a redirect to a public HTTPS CDN is fetched without the YouTrack token. Treat the archive as sensitive: records can include private text, email addresses, and signed URLs.
 
+If a download returns HTTP 500, 502, 503 or 504, another link for the same attachment in the issue, article or comments can still succeed. The archive reports a gap if all available links fail.
+
 ## Reading the coverage report
 
 - Collections use `$skip` and `$top` until an empty response, including when a server returns short pages. Activity feeds instead follow `afterCursor` while `hasAfter` is true. Independent parent reads can run concurrently. This is a live export: changing records can move between pages, and the API does not expose a count of hidden items. A repeated collection ID or a stuck history cursor fails the run.

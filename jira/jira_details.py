@@ -7,12 +7,14 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 from export_index import Index
+from export_run import checked_pages
 from jira_errors import ExportError, JiraHTTPError
 
 if TYPE_CHECKING:
     from jira_exporter import JiraClient
 
 
+@checked_pages(ExportError)
 def _read_collection(client: JiraClient, path: str, member: str, *, server: bool = False,
                      expanded: bool = False, partial=None) -> dict[str, Any]:
     records: list[dict[str, Any]] = []
