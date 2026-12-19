@@ -9,6 +9,8 @@ from threading import Condition, local
 import time
 import zlib
 
+from export_stop import active_connection, check_stop, pause
+
 
 def request_settings(timeout=60, retries=2):
     try:
@@ -31,7 +33,10 @@ class AdaptiveLimit:
 
     def __enter__(self):
         with self.condition:
-            self.condition.wait_for(lambda: not self.paused and self.active < self.limit)
+            while self.paused or self.active >= self.limit:
+                check_stop()
+                self.condition.wait(0.25)
+            check_stop()
             self.active += 1
             self.request.generation = self.generation
             self.request.retrying = False
@@ -66,7 +71,7 @@ class AdaptiveLimit:
         with self.condition:
             self.paused += 1
         try:
-            time.sleep(delay)
+            pause(delay)
         finally:
             with self.condition:
                 self.paused -= 1
@@ -121,6 +126,7 @@ class ConnectionPool:
     def __init__(self, factory, capacity=8):
         self.factory = factory
         self.idle = LifoQueue(capacity)
+        self.closed = False
 
     @contextmanager
     def request(self, path, headers, *, method="GET", body=None):
@@ -137,18 +143,20 @@ class ConnectionPool:
         try:
             for attempt in range(2):
                 try:
-                    if body is None:
-                        conn.request(method, path, headers=headers)
-                    else:
-                        conn.request(method, path, body=body, headers=headers)
-                    response = conn.getresponse()
+                    with active_connection(conn):
+                        if body is None:
+                            conn.request(method, path, headers=headers)
+                        else:
+                            conn.request(method, path, body=body, headers=headers)
+                        response = conn.getresponse()
                     break
                 except (ConnectionError, TimeoutError):
                     if not reused or attempt:
                         raise
                     conn.close()
                     conn = self.factory()
-            yield response
+            with active_connection(conn, response):
+                yield response
             # Finish a bodyless conditional GET so the next file can use the same TLS connection.
             if response.status == 304 and getattr(response, "will_close", True) is False:
                 response.read(1)
@@ -161,6 +169,8 @@ class ConnectionPool:
                     pass
                 else:
                     conn = None
+                    if self.closed:  # Evicted CDN pool with requests still in flight.
+                        self.close()
         finally:
             if conn is not None:
                 conn.close()
@@ -168,6 +178,7 @@ class ConnectionPool:
                     response.close()
 
     def close(self):
+        self.closed = True
         while True:
             try:
                 conn = self.idle.get_nowait()

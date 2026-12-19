@@ -19,6 +19,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlsplit
 from urllib.request import Request
 
+from export_stop import pause
 from export_run import download_file
 from jira_errors import ExportError, JiraHTTPError
 
@@ -140,7 +141,7 @@ def _download(client: JiraClient, url: str, transfer) -> None:
                 raise ExportError("Не удалось проверить TLS-сертификат Jira.") from None
             if attempt == client.retries:
                 raise ExportError("Не удалось получить вложение Jira полностью: проверьте сеть и размер файла.") from None
-        time.sleep(client._retry_delay(headers, attempt))
+        pause(client._retry_delay(headers, attempt))
 
 
 def save_attachments(client: JiraClient, issue: dict[str, Any], staging: Path, skipped=None) -> None:

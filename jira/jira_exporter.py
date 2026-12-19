@@ -31,12 +31,14 @@ from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_ope
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from jira_attachments import save_attachments
-from jira_details import enrich_issue
+from jira_details import enrich_issue, with_histories
+from export_index import IdSet, Index
 from jira_errors import ExportError, JiraHTTPError
 from jira_inventory import JiraInventory
 
 from export_support import DEFAULT_WORKERS, Report, archive_binary, archive_options, archive_path, csv_formatter, prefetch, worker_count
 from http_support import AdaptiveLimit, ConnectionPool, json_body, request_settings
+from export_stop import active_connection, pause
 from export_run import export_run
 
 
@@ -151,7 +153,7 @@ class JiraTransport:
                 (url.hostname, url.port if url.port is not None else 443) != self.origin):
             raise ExportError("Отказано в передаче токена за пределы настроенного сервера Jira.")
         if self.proxy:
-            with self.proxy.open(request, timeout=timeout) as response:
+            with self.proxy.open(request, timeout=timeout) as response, active_connection(response, response):
                 yield response
             return
         path = urlunsplit(("", "", url.path or "/", url.query, ""))
@@ -254,7 +256,7 @@ class JiraClient:
                     if exc.code == 429:
                         self.network_slots.cooldown(delay)
                     else:
-                        time.sleep(delay)
+                        pause(delay)
                     continue
                 message = self._http_error(exc, req)
                 exc.close()
@@ -264,7 +266,7 @@ class JiraClient:
                 if isinstance(reason, ssl.SSLCertVerificationError):
                     raise ExportError("Не удалось проверить TLS-сертификат Jira. Установите доверенный сертификат корпоративного центра сертификации.") from None
                 if attempt < self.retries:
-                    time.sleep(min(2 ** attempt, 30))
+                    pause(min(2 ** attempt, 30))
                     continue
                 raise ExportError("Не удалось подключиться к Jira. Проверьте адрес, VPN, сеть и доступность сервера.") from None
             except ValueError:
@@ -593,7 +595,7 @@ def issue_project(issue: dict[str, Any]) -> str:
     return key
 
 
-def prepare_issue(client, issue, staging):
+def prepare_issue(client, issue, staging, histories=None):
     # Search pages retain their issue dicts until the last row is yielded. Keep
     # large comments, histories and worklogs owned only by the bounded worker queue.
     if isinstance(issue.get("fields"), dict):
@@ -601,7 +603,7 @@ def prepare_issue(client, issue, staging):
     local = Path(tempfile.mkdtemp(dir=staging))
     try:
         skipped = []
-        enrich_issue(client, issue, skipped)
+        enrich_issue(client, issue, skipped, histories)
         save_attachments(client, issue, local, skipped)
         with ZipFile(local / "inventory.zip", "x") as spool:
             inventory = JiraInventory(client, spool)
@@ -635,14 +637,15 @@ def quick_project_reads(groups, staging, workers):
         yield read_groups()
 
 
-def write_archive(client, jql, project, dest, staging, fields, extra_fields, delimiter, full, workers):
+def write_archive(client, jql, project, dest, staging, fields, extra_fields, delimiter, full, workers, replacing=False):
     client.network_slots = AdaptiveLimit(workers)
     client.search_checks.clear()
     report = Report("Jira", full, workers if full or jql is None else 1, jql or "All projects returned by the project API")
     r = report.data
-    seen_issues = set()
-    query_ids = {}
-    r["unavailable"] = {}
+    seen_issues = Index()
+    details = Index()
+    query_counts = {}
+    r["unavailable"] = Index()
     projects = staging / "projects"
     projects.mkdir(parents=True)
     if jql is None:
@@ -715,7 +718,11 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
                                 client.search_checks[project_jql(key)] = {"check": "incomplete", "reason": str(exc)}
                         issues = visible_issues(issues, key, stats)
                     with open_pair(projects / stems[key], formatter, append) as (project_csv, project_raw):
-                        prepare = (lambda issue: prepare_issue(client, issue, staging)) if full else (lambda issue: (issue, None, [], {}))
+                        if full:
+                            issues = with_histories(client, issues)
+                            prepare = lambda pair: prepare_issue(client, pair[0], staging, pair[1])
+                        else:
+                            prepare = lambda issue: (issue, None, [], {})
                         with prefetch(prepare, issues, workers if full else 1) as prepared:
                             for issue, local, skipped, coverage in prepared:
                                 if skipped:
@@ -723,11 +730,12 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
                                 identity = issue.get("id") or issue.get("key")
                                 if not identity or identity in seen_issues:
                                     raise ExportError("Jira вернула задачу без ID/ключа или повторила её. Повторите выгрузку.")
-                                seen_issues.add(identity)
+                                query = jql or project_jql(key)
+                                seen_issues[identity] = query
                                 if full:
-                                    query_ids.setdefault(jql or project_jql(key), set()).add(identity)
+                                    query_counts[query] = query_counts.get(query, 0) + 1
                                 if inventory:
-                                    inventory.coverage.update(coverage)
+                                    details.update(coverage)
                                     with ZipFile(local / "inventory.zip") as spool:
                                         for info in spool.infolist():
                                             with spool.open(info) as src, archive.open(info.filename, "w", force_zip64=True) as out:
@@ -781,12 +789,13 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
         if full:
             archived_queries = {project_jql(key) for key in inventory.archived_keys}
             if client.progress:
-                client.progress.phase("recheck", sum(map(len, query_ids.values())))
+                client.progress.phase("recheck", sum(query_counts.values()))
             for query, check in r["search_queries"].items():
-                saved = query_ids.get(query, set())
-                again = set()
+                saved = query_counts.get(query, 0)
+                again = IdSet()
+                matched = 0
                 if check["check"] == "incomplete":
-                    check["id_recheck"] = {"status": "incomplete", "saved": len(saved)}
+                    check["id_recheck"] = {"status": "incomplete", "saved": saved}
                     continue
                 try:
                     for issue in client.issues(query, ["key"]):
@@ -794,24 +803,26 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
                         if not identity or identity in again:
                             raise ExportError("Некорректный ID при повторной сверке задач Jira.")
                         again.add(identity)
+                        matched += seen_issues.get(identity) == query
                         if client.progress:
                             client.progress.advance(steps=1)
                 except JiraHTTPError as exc:
                     if exc.status not in (403, 404) and not (query in archived_queries and exc.status == 400):
                         raise
-                    check["id_recheck"] = {"status": "unavailable", "reason": f"HTTP {exc.status}", "saved": len(saved)}
+                    check["id_recheck"] = {"status": "unavailable", "reason": f"HTTP {exc.status}", "saved": saved}
                 else:
                     check["id_recheck"] = {
-                        "status": "matched" if saved == again else "changed",
-                        "saved": len(saved), "on_recheck": len(again),
-                        "only_in_archive": len(saved - again), "only_on_recheck": len(again - saved)}
+                        "status": "matched" if saved == matched == len(again) else "changed",
+                        "saved": saved, "on_recheck": len(again),
+                        "only_in_archive": saved - matched, "only_on_recheck": len(again) - matched}
             r["checks"]["id_recheck"] = ("No search queries to verify." if not r["search_queries"] else
                 "Second search found the same issue IDs in every query."
                 if all(q["id_recheck"]["status"] == "matched" for q in r["search_queries"].values())
                 else "WARNING: some queries changed or could not be verified. See search_queries.")
         r["checks"]["issues"] = "One unique ID/key per row. See search_queries: matched_total compares with the API; pagination_only has no independent count."
         if inventory:
-            r["inventory"] = inventory.coverage
+            details.update(inventory.coverage)
+            r["inventory"] = details
             r["checks"]["details"] = "Read comment, worklog and history pages through total or final-page marker. Unavailable or truncated collections retain retrieved pages or previews and are listed in unavailable."
             r["checks"]["files"] = f'{r["counts"]["files"]} attachment sizes matched server metadata.'
             if jql is not None:
@@ -823,7 +834,7 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
                               "No guarantee for vendor app data, Jira Service Management Assets, automation, expired audit records or server configuration."]
         if client.checkpoint and (client.checkpoint.hits or client.checkpoint.resumed_bytes):
             r["checks"]["resume"] = client.checkpoint.summary()
-        report.write(archive)
+        report.write(archive, replacing=replacing, checkpoint=client.checkpoint)
     return count
 
 
@@ -877,7 +888,8 @@ def export_issues(
         dest.touch(mode=0o600)
         try:
             if file_format == "zip":
-                count = write_archive(client, jql, project, dest, Path(tmp) / "members", fields, extra_fields, delimiter, full, worker_count(workers))
+                count = write_archive(client, jql, project, dest, Path(tmp) / "members", fields, extra_fields, delimiter, full, worker_count(workers),
+                                      replacing=overwrite and os.path.lexists(output))
             else:
                 count = write_single(client, jql, dest, file_format, fields, extra_fields, delimiter, worker_count(workers))
         except KeyboardInterrupt as stop:
@@ -888,6 +900,8 @@ def export_issues(
                       file=sys.stderr)
             raise
         if overwrite:
+            if client.checkpoint:
+                client.checkpoint.close_archive()
             os.replace(dest, output)
         else:
             try:

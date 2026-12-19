@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from export_support import prefetch
+from export_run import validate_download
 from service_export import ApiError, run_cli, segment
 
 
@@ -89,22 +90,50 @@ def render_targets(doc):
 
 
 def _png(api, url, target):
-    size = api.external_download(url, target)
-    with target.open("rb") as f:
-        if f.read(8) != b"\x89PNG\r\n\x1a\n":
-            raise ValueError("Figma render was not a PNG.")
+    def validate(path, size):
+        with path.open("rb") as f:
+            if f.read(8) != b"\x89PNG\r\n\x1a\n":
+                raise ValueError("Figma render was not a PNG.")
+    with validate_download(validate):
+        size = api.external_download(url, target)
+    validate(target, size)
     return size
+
+
+def render_urls(api, key, nodes, version, budget):
+    """Split only render errors; reserve requests for the unaffected sibling."""
+    params = {"format": "png", "scale": 1, "ids": ",".join(n["id"] for n in nodes)}
+    if version:
+        params["version"] = version
+    try:
+        images = api.get("/v1/images/" + key, params)["images"]
+    except ApiError as exc:
+        if exc.status != 500:
+            raise
+        if len(nodes) == 1 or budget[0] < 2:
+            return {}, {n["id"] for n in nodes}
+        budget[0] -= 2
+        mid = len(nodes) // 2
+        left, failed = render_urls(api, key, nodes[:mid], version, budget)
+        right, other = render_urls(api, key, nodes[mid:], version, budget)
+        return {**left, **right}, failed | other
+    return images if isinstance(images, dict) else {}, set()
+
+
+def resolve_selection(args):
+    """Include prompted file IDs in the checkpoint identity before starting the run."""
+    if not (args.file or args.folder or args.team):
+        if not sys.stdin.isatty():
+            raise ValueError("Supply --file, --team, --folder, or FIGMA_FILES/FIGMA_TEAMS/FIGMA_FOLDERS.")
+        args.file = input("Figma file URLs or keys (space-separated): ").split()
+        if not args.file:
+            raise ValueError("At least one Figma file or team is needed.")
+    args.file = list(map(file_key, args.file))
 
 
 def export(api, out, args):
     keys = list(map(file_key, args.file))
     folders = deque(container_id(folder, "folder") for folder in args.folder)
-    if not (keys or folders or args.team):
-        if not sys.stdin.isatty():
-            raise ValueError("Supply --file, --team, --folder, or FIGMA_FILES/FIGMA_TEAMS/FIGMA_FOLDERS.")
-        keys.extend(map(file_key, input("Figma file URLs or keys (space-separated): ").split()))
-        if not keys:
-            raise ValueError("At least one Figma file or team is needed.")
 
     for team in dict.fromkeys(container_id(team, "team") for team in args.team):
         def roots():
@@ -191,23 +220,16 @@ def export(api, out, args):
             def renders():
                 for offset in range(0,len(nodes),40):
                     batch = nodes[offset:offset+40]
-                    params = {"format":"png","scale":1,"ids":",".join(n["id"] for n in batch)}
-                    if stats["version"]:
-                        params["version"] = stats["version"]
-                    try:
-                        images = api.get("/v1/images/"+key, params)["images"]
-                    except ApiError as exc:
-                        if exc.status != 500:
-                            raise
-                        # Figma documents HTTP 500 as "unexpected rendering error"; keep the other batches.
-                        out.note(f"{key}: Figma could not render {len(batch)} nodes (HTTP 500 from /v1/images); recorded as failed renders.")
-                        stats["failed_renders"] = stats.get("failed_renders", 0) + len(batch)
-                        for n in batch:
-                            yield dict(node_id=n["id"], name=n.get("name"), type=n.get("type"), requested_path=None, error="HTTP 500")
-                        continue
+                    images, failed = render_urls(api, key, batch, stats["version"], [12])
+                    if failed:
+                        out.note(f"{key}: {len(failed)} nodes still failed to render after HTTP 500.")
+                        stats["failed_renders"] = stats.get("failed_renders", 0) + len(failed)
                     def png(n):
                         node_id = n["id"]
-                        url = images.get(node_id) if isinstance(images, dict) else None
+                        if node_id in failed:
+                            return dict(node_id=node_id, name=n["name"], type=n["type"],
+                                        requested_path=None, error="HTTP 500")
+                        url = images.get(node_id)
                         member = prefix+"png/"+segment(node_id)+".png" if url else None
                         if member:
                             out.file(member, lambda t: _png(api, url, t), scope=key)
@@ -215,7 +237,7 @@ def export(api, out, args):
 
                     with prefetch(png, batch, min(asset_workers, len(batch))) as results:
                         for result in results:
-                            if result["requested_path"] is None:
+                            if result["requested_path"] is None and not result.get("error"):
                                 stats["null_renders"] += 1
                             yield result
             rows("renders", renders())
@@ -292,4 +314,4 @@ def export(api, out, args):
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_cli("figma", export, configure=configure))
+    raise SystemExit(run_cli("figma", export, configure=configure, prepare=resolve_selection))

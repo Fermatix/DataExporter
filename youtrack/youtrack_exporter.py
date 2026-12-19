@@ -9,6 +9,8 @@ from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from export_index import IdSet
+from export_run import validate_download
 from service_export import ApiError, run_cli, segment
 if __package__:
     from .yt_schema import Catalog
@@ -74,7 +76,7 @@ def objects(value, path):
 
 def pages(api, path, fields, note):
     skip = 0
-    seen = set()
+    seen = IdSet()
     while True:
         params = {"fields": fields, "$top": 100, "$skip": skip}
         if path == "issues":
@@ -113,7 +115,7 @@ def pages(api, path, fields, note):
 def history(api, path, fields, categories):
     params = {"fields": f"activities({fields}),afterCursor,hasAfter",
               "categories": ",".join(categories), "reverse": "false", "$top": 100}
-    seen = set()
+    seen = IdSet()
     while True:
         page = api.get("api/" + path, params)
         if not isinstance(page, dict) or not isinstance(page.get("activities"), list):
@@ -195,7 +197,7 @@ class Export:
     def article_revisions(self, path, directory):
         member = directory + "/revisions.jsonl"
         def events():
-            seen = set()
+            seen = IdSet()
             try:
                 for event in history(self.api, path + "/activitiesPage", ARTICLE_REVISION_FIELDS,
                                      ARTICLE_REVISION_CATEGORIES):
@@ -220,7 +222,7 @@ class Export:
                 self.out.gap(member, kind="jsonl", scope=path, reason=str(exc))
         self.out.rows(member, events(), scope=path)
 
-    def attachment(self, record, directory, saved, no_url):
+    def attachment(self, record, directory, saved, no_url, attempted=None):
         key = identifier(record)
         if key in saved:
             return
@@ -235,27 +237,33 @@ class Export:
             self.out.note(f"{prefix}: {exc}")
             return
 
+        def validate(target, count):
+            if type(record.get("size")) is int and count != record["size"]:
+                raise ValueError(f"Attachment size mismatch at {prefix}: expected {record['size']}, got {count}")
+
         def fetch(target):
             download = self.api.external_download if external else self.api.download
-            count = download(source, target)
-            if isinstance(record.get("size"), int) and count != record["size"]:
-                raise ValueError(f"Attachment size mismatch at {prefix}: expected {record['size']}, got {count}")
+            with validate_download(validate):
+                count = download(source, target)
+            validate(target, count)
             return count
 
-        try:
-            self.out.file(prefix + "/" + segment(record.get("name") or "attachment"), fetch, scope=directory)
-        except ApiError as exc:
-            if exc.status not in (403, 404):
-                raise
-            self.out.note(f"{prefix}: download unavailable (HTTP {exc.status})")
-        saved.add(key)
+        member = prefix + "/" + segment(record.get("name") or "attachment")
+        if attempted is not None:
+            member, urls = attempted.setdefault(key, (member, set()))
+            if url in urls:
+                return
+            urls.add(url)
+        self.out.file(member, fetch, scope=directory, retry=True)
+        if self.out.resources[member]["status"] == "saved":
+            saved.add(key)
 
     def details(self, root, row):
         key = identifier(row)
         path = root + "/" + quote(key, safe="")
         directory = root + "/" + segment(key)
         template = root + "/{id}"
-        saved, no_url = set(), set()
+        saved, no_url, attempted = set(), set(), {}
 
         if root == "articles":
             self.article_revisions(path, directory)
@@ -273,7 +281,7 @@ class Export:
 
         def binary(item):
             if not self.quick:
-                self.attachment(item, directory, saved, no_url)
+                self.attachment(item, directory, saved, no_url, attempted)
 
         def comment(item):
             cid = identifier(item)
@@ -292,7 +300,10 @@ class Export:
             handler = {"attachments": binary, "comments": comment, "links": link}.get(child)
             self.read(template + "/" + child, path + "/" + child, directory + "/" + child, handler)
         for missing in sorted(no_url - saved):
-            self.out.note(f"{directory}/files/{segment(missing)}: no download URL in attachment metadata")
+            member = f"{directory}/files/{segment(missing)}"
+            if missing not in attempted:
+                self.out.gap(member, kind="file", scope=directory, reason="No download URL in attachment metadata")
+                self.out.note(f"{member}: no download URL in attachment metadata")
         if root == "issues":
             self.activities(template + "/activitiesPage", path + "/activitiesPage",
                             directory + "/activities", ISSUE_CATEGORIES)
@@ -324,6 +335,10 @@ def export_fn(api, out, args):
                                   "not_advertised": missing}
     if missing:
         out.note("Endpoints absent from this installation's OpenAPI: " + ", ".join(missing))
+    for root in ("articles", PROJECTS):
+        if root in missing:
+            out.gap(root + ".jsonl", kind="jsonl", scope=root,
+                    reason="Collection not advertised by this installation")
     if not export.available("issues"):
         raise ValueError("The configured site does not advertise the YouTrack issues REST endpoint")
     out.note("Visibility is limited to the token; pagination is not a point-in-time snapshot. "

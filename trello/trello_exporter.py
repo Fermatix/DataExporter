@@ -14,6 +14,8 @@ from urllib.parse import quote, unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from export_support import independent_reads
+from export_index import IdSet
+from export_run import validate_download
 from service_export import ApiError, run_cli, segment
 
 
@@ -46,7 +48,7 @@ def single(api, path, params=None):
 
 def pages(api, path, params, limit=500):
     """Newest first. Continue through short/clamped pages until the server returns []."""
-    seen = set()
+    seen = IdSet()
     before = None
     while True:
         query = {**params, "limit": limit}
@@ -124,7 +126,11 @@ def optional_file(out, scope, path, writer, expected=None):
     with tempfile.TemporaryDirectory(dir=out.tmp) as tmp:
         staged = Path(tmp) / "asset"
         try:
-            size = writer(staged)
+            def validate(target, size):
+                if type(expected) is int and expected >= 0 and size != expected:
+                    raise ValueError("Trello attachment size mismatch")
+            with validate_download(validate):
+                size = writer(staged)
         except ApiError as exc:
             if not (optional_status(exc.status) or exc.status in (403, 404)):
                 raise

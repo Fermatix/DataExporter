@@ -11,7 +11,7 @@ SERVICES := jira mattermost trello confluence youtrack figma
 
 help:
 	@echo "Full exports: make jira | mattermost | trello | confluence | youtrack | figma"
-	@echo "  REFRESH=1    Replace the ZIP only after a successful export"
+	@echo "  REFRESH=1    Reuse confirmed files; keep the old ZIP if core reads fail"
 	@echo "  QUICK=1      Skip file downloads; see README for each service"
 	@echo "  PROJECT=KEY  Jira: export one project"
 	@echo "  WORKERS=1..8 Maximum concurrent requests (default 8)"

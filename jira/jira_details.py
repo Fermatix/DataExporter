@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from itertools import islice
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
+from export_index import Index
 from jira_errors import ExportError, JiraHTTPError
 
 if TYPE_CHECKING:
@@ -89,7 +91,76 @@ def _read_collection(client: JiraClient, path: str, member: str, *, server: bool
             raise invalid("получена пустая промежуточная страница")
 
 
-def enrich_issue(client: JiraClient, issue: dict[str, Any], skipped=None) -> None:
+def _bulk(client, ids):
+    """Read all pages before trusting any issue. Missing issues use the individual endpoint."""
+    payload = {"issueIdsOrKeys": ids, "maxResults": 1000}
+    allowed, tokens, histories = set(ids), set(), {}
+    # One page of issues may span many pages of changes. Spill the bodies, and
+    # materialize only the next issue after validating the entire token chain.
+    bodies = Index()
+    while True:
+        page = client.request("/rest/api/3/changelog/bulkfetch", payload.copy())
+        entries = page.get("issueChangeLogs")
+        if not isinstance(entries, list):
+            return {}
+        for entry in entries:
+            if not isinstance(entry, dict):
+                return {}
+            key = str(entry.get("issueId"))
+            changes = entry.get("changeHistories")
+            if key not in allowed or not isinstance(changes, list):
+                return {}
+            refs = histories.setdefault(key, [])
+            for change in changes:
+                ident = change.get("id") if isinstance(change, dict) else None
+                if not isinstance(ident, str) or not ident.strip():
+                    return {}
+                ref = f"{key}:{ident}"
+                if ref in bodies:
+                    return {}
+                bodies[ref] = change
+                refs.append(ref)
+        token = page.get("nextPageToken")
+        if token is None:
+            return {key: map(bodies.__getitem__, refs) for key, refs in histories.items()}
+        if not entries or not isinstance(token, str) or not token or token in tokens:
+            return {}
+        tokens.add(token)
+        payload["nextPageToken"] = token
+
+
+def with_histories(client, issues):
+    enabled = client.detect_type() == "cloud" and not getattr(client, "bulk_unavailable", False)
+    source = iter(issues)
+    # Bound the working set to a search page (and Jira's 1,000-ID limit).
+    while enabled and (batch := list(islice(source, min(1000, client.page_size)))):
+        ids = [str(issue["id"]) for issue in batch if issue.get("id")]
+        results = {}
+        if len(ids) > 1:
+            try:
+                results = _bulk(client, ids)
+            except JiraHTTPError as exc:
+                if exc.status not in (400, 401, 403, 404, 405, 413, 422, 500, 501, 502, 503, 504):
+                    raise
+                if exc.status in (401, 403, 404, 405, 501):
+                    client.bulk_unavailable = True
+                    enabled = False
+        for issue in batch:
+            history = results.pop(str(issue.get("id")), None)
+            if history is not None:
+                history = list(history)
+            preview = issue.get("changelog") or {}
+            if history is not None and isinstance(preview, dict):
+                total = preview.get("total")
+                if type(total) is int and total != len(history):
+                    history = None
+            yield issue, history
+    if not enabled:
+        for issue in source:
+            yield issue, None
+
+
+def enrich_issue(client: JiraClient, issue: dict[str, Any], skipped=None, histories=None) -> None:
     """Replace previews only for fully read collections; report optional permission gaps."""
     identifier = issue.get("key") or issue.get("id")
     if not isinstance(identifier, str) or not identifier.strip():
@@ -106,6 +177,9 @@ def enrich_issue(client: JiraClient, issue: dict[str, Any], skipped=None) -> Non
     for key, path, member in (("comment", f"{base}/comment", "comments"),
                               ("worklog", f"{base}/worklog", "worklogs"),
                               ("changelog", *history)):
+        if key == "changelog" and histories is not None:
+            results[key] = {"startAt": 0, "maxResults": len(histories), "total": len(histories), "histories": histories}
+            continue
         try:
             results[key] = _read_collection(client, path, member, server=server,
                                             expanded=server and key == "changelog", partial=skipped)

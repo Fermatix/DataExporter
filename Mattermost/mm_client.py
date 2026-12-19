@@ -18,7 +18,9 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from http_support import AdaptiveLimit, ConnectionPool, error_preview, json_body, request_settings
 from export_support import DEFAULT_WORKERS
+from export_stop import pause
 from export_run import download_file
+from export_index import IdSet, Index
 
 
 class ExportError(Exception):
@@ -206,6 +208,8 @@ class Client:
         self._api = prefix if prefix.endswith("/api/v4") else prefix + "/api/v4"
         self._token = token
         self._own_id: str | None = None
+        self.denied = Index()
+        self.retry_after = 0
         self.network_slots = AdaptiveLimit(DEFAULT_WORKERS)
         self.progress = self.checkpoint = None
         timeout, self.retries = request_settings(timeout=30)
@@ -235,12 +239,15 @@ class Client:
     def _get(self, path: str, consume: Callable[[HTTPResponse], _T], *, compressed=False, transfer=None) -> _T:
         # Only send origin-form paths over TLS to the configured host. http.client
         # neither follows redirects nor consults proxy or netrc settings.
+        if self.checkpoint and self.checkpoint.retrying and path in self.denied:
+            raise _StatusError(self.denied[path], self._url(path))
         headers = {"Authorization": "Bearer " + self._token, "Accept-Encoding": "gzip" if compressed else "identity"}
-        for attempt in range(self.retries + 1):
+        retries = 0 if self.checkpoint and self.checkpoint.retrying else self.retries
+        for attempt in range(retries + 1):
             retry_after = None
             limited = False
             try:
-                request_headers = headers | transfer.headers(path) if transfer else headers
+                request_headers = headers | transfer.headers(self._url(path)) if transfer else headers
                 with self.network_slots, self.connections.request(self._api + path, request_headers) as resp:
                     if transfer:
                         transfer.check_status(resp.status)
@@ -261,22 +268,31 @@ class Client:
                             "api.scheduled_posts.feature_disabled", "api.scheduled_posts.license_error"
                         ):
                             raise _ScheduledPostsDisabled(400)
-                    if resp.status not in _RETRYABLE or attempt == self.retries:
-                        raise _StatusError(resp.status, self._url(path), _known_reason(body))
+                    if self.checkpoint and resp.status in (403, 404, 501):
+                        self.denied[path] = resp.status
                     retry_after = resp.getheader("Retry-After")
+                    if resp.status not in _RETRYABLE or attempt == retries:
+                        if resp.status in _RETRYABLE and retry_after:
+                            try:
+                                until = time.monotonic() + _retry_delay(retry_after, attempt)
+                            except ExportError:
+                                until = float("inf")  # Do not retry early in the final pass.
+                            with self.network_slots.condition:
+                                self.retry_after = max(self.retry_after, until)
+                        raise _StatusError(resp.status, self._url(path), _known_reason(body))
             except ssl.SSLError:
                 raise ExportError("Mattermost TLS connection failed.") from None
             except IncompleteRead:
-                if attempt == self.retries:
+                if attempt == retries:
                     raise ExportError("Mattermost response was truncated after retries.") from None
             except (OSError, HTTPException):
-                if attempt == self.retries:
+                if attempt == retries:
                     raise ExportError("Mattermost connection failed after retries.") from None
             delay = _retry_delay(retry_after, attempt)
             if limited:
                 self.network_slots.cooldown(delay)
             else:
-                time.sleep(delay)
+                pause(delay)
         raise AssertionError("unreachable")
 
     def _json(self, path: str):
@@ -296,7 +312,7 @@ class Client:
 
     def channels(self) -> Iterator[dict]:
         """Yield active joined channels, including teamless DMs and group DMs."""
-        seen: set[str] = set()
+        seen = IdSet()
         try:
             channels = self._json("/users/me/channels")
         except _StatusError as err:
@@ -311,7 +327,7 @@ class Client:
             yield from _records(self._json(f"/users/me/teams/{team['id']}/channels"), seen)
 
     def _pages(self, path: str, key_field: str = "id") -> Iterator[dict]:
-        seen: set[str] = set()
+        seen = IdSet()
         for page in count():
             data = self._json(f"{path}?page={page}&per_page=200")
             previous = len(seen)
@@ -396,7 +412,7 @@ class Client:
             yield post
 
     def flagged(self) -> Iterator[dict]:
-        seen: set[str] = set()
+        seen = IdSet()
         for page in count():
             data = self._json(f"/users/me/posts/flagged?page={page}&per_page=200")
             rows = list(_listed_posts(data))
@@ -469,8 +485,8 @@ class Client:
         """Yield each API post once. Concurrent changes can shift page offsets."""
         path = f"/channels/{_id(channel_id)}/posts"
         deleted = "&include_deleted=true" if include_deleted else ""
-        ordered: set[str] = set()
-        context_only: set[str] = set()
+        ordered = IdSet()
+        context_only = IdSet()
         # A 'before' cursor can skip posts sharing its creation millisecond.
         for page in count():
             data = self._json(f"{path}?page={page}&per_page=200&collapsedThreads=false&skipFetchThreads=true{deleted}")
@@ -515,7 +531,7 @@ class Client:
         size = info["size"]
 
         def fetch(transfer):
-            return self._get(path, lambda resp: transfer.receive(resp, path), transfer=transfer)
+            return self._get(path, lambda resp: transfer.receive(resp, self._url(path)), transfer=transfer)
 
         try:
             download_file(self, (file_id, size), dest, fetch, size, replace=True)

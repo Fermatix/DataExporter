@@ -1,7 +1,6 @@
 """Reporting and bounded I/O concurrency shared by both command-line exporters."""
 from __future__ import annotations
 
-from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 import csv
@@ -9,12 +8,13 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
-from io import TextIOWrapper
 from shutil import copyfileobj
 import sys
 from zipfile import ZIP_STORED, ZipInfo
 
 from export_run import check_space
+from export_stop import check_stop
+from export_report import finalize, write_json
 
 
 DEFAULT_WORKERS = 8
@@ -39,18 +39,18 @@ def archive_binary(archive, local, name, checkpoint=None):
                                          b"PK\x03\x04", b"\x1f\x8b\x08", b"7z\xbc\xaf\x27\x1c"))
                       or header[4:8] == b"ftyp"
                       or (header[:4] == b"RIFF" and header[8:12] == b"WEBP"))
+        info = ZipInfo.from_file(local, name)
+        info.compress_type = ZIP_STORED if compressed else archive.compression
+        if checkpoint:
+            info.extra = checkpoint.validator(local)
         if compressed:
-            info = ZipInfo.from_file(local, name)
-            info.compress_type = ZIP_STORED
             check_space(local.parent, info.file_size)
-            with archive.open(info, "w") as target:
-                offset = archive.fp.tell()
-                target.write(header)
-                copyfileobj(source, target, 256 * 1024)
-            if checkpoint:
-                checkpoint.packed_file(archive, local, offset)
-            return
-    archive.write(local, name)
+        with archive.open(info, "w") as target:
+            offset = archive.fp.tell()
+            target.write(header)
+            copyfileobj(source, target, 256 * 1024)
+        if checkpoint and compressed:
+            checkpoint.packed_file(archive, local, offset)
 
 
 def timestamp():
@@ -86,6 +86,7 @@ def independent_reads(function, take, workers):
     with ThreadPoolExecutor(max_workers=workers) as pool:
         pending = set()
         while True:
+            check_stop()
             batch = take(2 * workers - len(pending))
             pending.update(pool.submit(function, item) for item in batch)
             if not pending:
@@ -103,20 +104,34 @@ def prefetch(function, items, workers):
         yield map(function, items)
         return
     pool = ThreadPoolExecutor(max_workers=workers)
-    pending = deque()
     source = iter(items)
 
     def results():
+        # Refill a freed slot even while an earlier job is still running.
+        # Keep serial ZIP/manifest order and cap completed lookahead.
+        pending, ready = {}, {}
+        submitted = emitted = 0
+        exhausted = False
         while True:
-            while len(pending) < workers:
+            check_stop()
+            while not exhausted and len(pending) < workers and submitted - emitted < workers * 8:
                 try:
                     item = next(source)
                 except StopIteration:
+                    exhausted = True
                     break
-                pending.append(pool.submit(function, item))
-            if not pending:
+                pending[pool.submit(function, item)] = submitted
+                submitted += 1
+            if emitted in ready:
+                result = ready.pop(emitted).result()
+                emitted += 1
+                yield result
+            elif pending:
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    ready[pending.pop(future)] = future
+            else:
                 return
-            yield pending.popleft().result()
     try:
         yield results()
     finally:
@@ -125,11 +140,11 @@ def prefetch(function, items, workers):
 
 class Report:
     def __init__(self, source, full, workers, scope):
-        self.data = {"schema_version": 1, "source": source, "mode": "full" if full else "quick",
+        self.data = {"source": source, "mode": "full" if full else "quick",
                      "workers": workers, "scope": scope, "started_utc": timestamp(),
                      "counts": {}, "groups": {}, "checks": {}, "not_verified": []}
 
-    def write(self, archive):
+    def write(self, archive, *, replacing=False, checkpoint=None):
         d = self.data
         d["finished_utc"] = timestamp()
         if "inventory" in d:
@@ -165,13 +180,8 @@ class Report:
                 if state in {"partial", "skipped", "unavailable"}),
         }
         d["findings"] = {key: n for key, n in discrepancies.items() if n}
-        d["outcome"] = ("interrupted_partial_archive" if d.get("interrupted") else
-                        "review_gaps" if d["findings"] else
-                        "quick_export_not_rechecked" if d["mode"] == "quick" else "no_gaps_detected_in_requested_data")
-        with archive.open("report.json", "w", force_zip64=True) as binary:
-            with TextIOWrapper(binary, encoding="utf-8", newline="\n") as out:
-                json.dump(d, out, ensure_ascii=False, indent=2)
-                out.write("\n")
+        finalize(d, replacing, checkpoint)
+        write_json(archive, d)
         lines = [f'{d["source"]} export ({d["mode"]})', f'Outcome: {d["outcome"]}', f'Scope: {d["scope"]}',
                  f'{d["started_utc"]} — {d["finished_utc"]}']
         if d.get("interrupted"):
@@ -186,6 +196,8 @@ class Report:
         if d["findings"]:
             lines += ['', 'Review these gaps (individual reasons in report.json):']
             lines.extend(f'  {k}: {v}' for k, v in d["findings"].items())
+        if d["gaps"].rows:
+            lines += ["", f"Missing or incomplete resources: {len(d['gaps'].rows)}. See report.json → gaps."]
         lines += ['', 'Processed groups:']
         for key, group in d["groups"].items():
             lines.append(f'  {key}: ' + json.dumps(group, ensure_ascii=False))

@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 # The root Makefile executes this file directly.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from export_support import independent_reads
+from export_run import validate_download
 from service_export import ApiError, run_cli, segment
 from confluence.confluence_reads import Jobs, pages
 
@@ -44,7 +45,7 @@ class Export:
                 yield item
         return self.out.rows(name + ".jsonl", read(), scope=scope)
 
-    def one(self, name, path, params=None, *, scope=None):
+    def one(self, name, path, params=None, *, scope=None, expected_id=None, expected_version=None):
         value = None
 
         def read():
@@ -52,6 +53,16 @@ class Export:
             value = self.api.get(path, params)
             if not isinstance(value, dict):
                 raise ValueError(f"{path}: expected an object")
+            if expected_id is not None and str(value.get("id")) != str(expected_id):
+                self.out.gap(name + ".jsonl", kind="jsonl", scope=scope, reason="Unexpected content ID")
+                value = None
+                return
+            if expected_version is not None and (type(value.get("number")) is not int or
+                                                 value["number"] != expected_version):
+                self.out.gap(name + ".jsonl", kind="jsonl", scope=scope,
+                             reason=f"Missing or mismatched version metadata for revision {expected_version}")
+                value = None
+                return
             yield value
 
         self.out.rows(name + ".jsonl", read(), scope=scope)
@@ -184,6 +195,10 @@ class Export:
         # A current-only link may change between listing the versions and fetching it.
         matching_link = link and current and (version is None or
             parse_qs(urlsplit(link).query).get("version") == [str(version)])
+        def validate(target, size):
+            if current and row.get("fileSize") is not None and size != row["fileSize"]:
+                raise ValueError(f"{scope}: downloaded size differs from attachment metadata")
+
         def fetch(target):
             if parent:
                 path = (self.v1 + "content/" + component(parent) + "/child/attachment/" +
@@ -199,14 +214,14 @@ class Export:
                     size = self.file_link(link, target)
             else:
                 size = self.file_link(link, target)
-            if current and row.get("fileSize") is not None and size != row["fileSize"]:
-                raise ValueError(f"{scope}: downloaded size differs from attachment metadata")
+            validate(target, size)
             return size
 
         if not parent and not matching_link:
             self.out.gap(member, kind="file", scope=scope, reason=f"No version-specific download route for {version}")
         else:
-            self.out.file(member, fetch, scope=scope)
+            with validate_download(validate):
+                self.out.file(member, fetch, scope=scope)
         if current and link and not matching_link and self.out.resources[member]["status"] == "unavailable":
             # Keep bytes still obtainable from the live link without labelling them as revision N.
             self.out.file(f"{name}/files/current-observed/{filename}", lambda t: self.file_link(link, t), scope=scope)
@@ -236,7 +251,12 @@ class Export:
             detail = None
             self.out.rows(name + "/detail.jsonl", get_custom(), scope=scope)
         else:
-            detail = self.one(name + "/detail", route, params, scope=scope)
+            detail = self.one(name + "/detail", route, params, scope=scope,
+                              expected_id=row["id"] if kind in ("pages", "blogposts") else None)
+        if kind in ("pages", "blogposts") and detail is not None:
+            if not isinstance(((detail.get("body") or {}).get("storage") or {}).get("value"), str):
+                self.out.gap(name + "/detail.jsonl", kind="jsonl", scope=scope,
+                             reason="Missing storage body")
         record = {**row, **(detail or {})}
         prop = self.v2 + "comments/" + component(row["id"]) if kind in COMMENTS else route
         self.many(name + "/properties", prop + "/properties", scope=scope)
@@ -284,8 +304,15 @@ class Export:
         key = {"pages": "page", "blogposts": "blogpost", "custom-content": "custom"}.get(kind, "comment")
         bodies = 0
 
-        def has_body(entity):
-            return isinstance(((entity.get("body") or {}).get(fmt) or {}).get("value"), str)
+        def matches(entity, number):
+            if not isinstance(entity, dict) or str(entity.get("id")) != str(row["id"]):
+                return False
+            version = entity.get("version")
+            if not isinstance(version, dict) or type(version.get("number")) is not int or version["number"] != number:
+                return False
+            body = entity.get("body")
+            data = body.get(fmt) if isinstance(body, dict) else None
+            return isinstance(data, dict) and isinstance(data.get("value"), str)
 
         def rows():
             nonlocal bodies
@@ -305,21 +332,23 @@ class Export:
                     continue
                 seen.add(number)
                 stem = name + "/versions/" + segment(number)
-                self.one(stem + "/detail", route + "/versions/" + component(number), scope=scope)
+                self.one(stem + "/detail", route + "/versions/" + component(number), scope=scope,
+                         expected_version=number)
                 if attachment:
                     if number != current:
                         self.attachment_file(row, name, scope, number, False)
                 else:
                     entity = item.get(key) or {}
-                    if has_body(entity) and str(entity.get("id", row["id"])) == str(row["id"]):
+                    if matches(entity, number):
                         bodies += 1
                     else:
+                        # Never label a mismatched inline body as the requested revision.
+                        if isinstance(entity, dict) and "body" in entity:
+                            item = {**item, key: {k: v for k, v in entity.items() if k != "body"}}
                         member = stem + "/content.jsonl"
                         def historical_body():
-                            content = self.api.get(route, {**params, "version": number})
-                            if (str(content.get("id")) != str(row["id"])
-                                    or (content.get("version") or {}).get("number") != number
-                                    or not has_body(content)):
+                            content = self.api.get(route, {**params, "version": number, "include-version": "true"})
+                            if not matches(content, number):
                                 self.out.gap(member, kind="jsonl", scope=scope,
                                              reason=f"No matching object, revision {number} and {fmt} body in response")
                                 return

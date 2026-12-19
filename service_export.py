@@ -3,13 +3,12 @@ from __future__ import annotations
 
 import argparse
 import base64
-from collections import Counter
+from collections import Counter, OrderedDict
 from contextlib import ExitStack, closing, contextmanager
 from email.utils import parsedate_to_datetime
 import hashlib
 from http.client import HTTPSConnection, HTTPException, IncompleteRead
 import ipaddress
-from io import TextIOWrapper
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -24,8 +23,11 @@ import unicodedata
 from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
 from zipfile import ZIP_DEFLATED, ZipFile
 
+from export_index import Index
+from export_report import finalize, write_json
 from export_support import DEFAULT_WORKERS, archive_binary, archive_options, archive_path, timestamp
-from export_run import download_file, export_run
+from export_stop import pause as wait_retry
+from export_run import download_file, export_run, retry_export, RetryGaps
 from http_support import AdaptiveLimit, ConnectionPool, error_preview, json_body, request_settings
 
 
@@ -205,6 +207,9 @@ class Api:
         self.tls = ssl.create_default_context()
         self.connections = ConnectionPool(lambda: HTTPSConnection(
             self.base.hostname, self.base.port or 443, timeout=self.timeout, context=self.tls), workers)
+        self.public_pools = OrderedDict()
+        self.denied = Index()
+        self.retry_after = 0
         self.blocked_until = {}
         self.rate_lock = Lock()
 
@@ -231,6 +236,19 @@ class Api:
 
     def close(self):
         self.connections.close()
+        for pool in self.public_pools.values():
+            pool.close()
+
+    def _public_pool(self, u):
+        origin = _origin(u)
+        with self.rate_lock:
+            if origin not in self.public_pools:
+                if len(self.public_pools) >= 8:
+                    self.public_pools.popitem(last=False)[1].close()
+                self.public_pools[origin] = ConnectionPool(
+                    lambda: _PublicHTTPS(*origin, timeout=self.timeout, context=self.tls), self.slots.maximum)
+            self.public_pools.move_to_end(origin)
+            return self.public_pools[origin]
 
     @contextmanager
     def _response(self, u, public, headers, transfer):
@@ -240,9 +258,8 @@ class Api:
             request_headers.update(transfer.headers(u.geturl()))
         if public:
             # CDN requests never share connections or credentials with the API.
-            with closing(_PublicHTTPS(u.hostname, u.port or 443, timeout=self.timeout, context=self.tls)) as conn:
-                conn.request("GET", path, headers=request_headers)
-                yield conn.getresponse()
+            with self._public_pool(u).request(path, request_headers) as response:
+                yield response
         else:
             request_headers.update(self.headers)
             request_headers.update(headers or {})
@@ -250,7 +267,21 @@ class Api:
                 yield response
 
     def _read(self, url, transfer, headers, external=False):
-        for attempt in range(self.retries + 1):
+        if not self.checkpoint:
+            return self._request(url, transfer, headers, external)
+        key = hashlib.sha256(repr((url, headers, external, bool(transfer))).encode()).hexdigest()
+        if self.checkpoint.retrying and (denied := self.denied.get(key)):
+            raise ApiError(*denied)
+        try:
+            return self._request(url, transfer, headers, external)
+        except ApiError as exc:
+            if exc.status in (400, 401, 402, 403, 404, 405, 410, 413, 414, 422, 449, 501):
+                self.denied[key] = (exc.status, str(exc))
+            raise
+
+    def _request(self, url, transfer, headers, external=False):
+        retries = 0 if self.checkpoint and self.checkpoint.retrying else self.retries
+        for attempt in range(retries + 1):
             current, public = url, external
             limited = False
             try:
@@ -295,10 +326,13 @@ class Api:
                                     pause = min(2 ** attempt, 30)
                                 # Honour a long Retry-After (Atlassian: up to the hourly reset; Figma: per-minute
                                 # tiers) rather than silently turning the rest of the run into gaps.
-                                if resp.status == 429 and bucket and (pause > 900 or attempt == self.retries):
+                                if resp.status == 429 and bucket and (pause > 900 or attempt == retries):
                                     with self.rate_lock:
                                         self.blocked_until[bucket] = time.monotonic() + min(pause, 86400)
-                                if pause > 900 or attempt == self.retries:
+                                if pause > 900 or attempt == retries:
+                                    if delay or limited:
+                                        with self.rate_lock:
+                                            self.retry_after = max(self.retry_after, time.monotonic() + pause)
                                     raise http_error(resp.status, current, retry_after=pause)
                                 break
                             if transfer and resp.status in (200, 206, 304):
@@ -316,13 +350,13 @@ class Api:
                 else:
                     raise ValueError("Too many HTTP redirects.")
             except (TimeoutError, ConnectionError, IncompleteRead):
-                if attempt == self.retries:
+                if attempt == retries:
                     raise
                 pause = min(2 ** attempt, 30)
             if limited:
                 self.slots.cooldown(pause)
             else:
-                time.sleep(pause)
+                wait_retry(pause)
 
     def get(self, path, params=None, *, headers=None):
         url = self._local(path, params)
@@ -332,8 +366,8 @@ class Api:
         parts = urlsplit(url)
         temporary = parts.hostname == "api.figma.com" and (
             parts.path.startswith("/v1/images/") or parts.path.endswith("/images"))
-        if self.checkpoint and not temporary:
-            return self.checkpoint.json((url, headers), read)
+        if self.checkpoint:
+            return self.checkpoint.json((url, headers), read, temporary=temporary)
         return read()[0]
 
     def download(self, path, target, params=None, *, headers=None):
@@ -379,7 +413,10 @@ class Archive:
         self.small = _SmallRows(self.tmp / "small-jsonl")
         self.workers = workers
         self.started = timestamp()
-        self.groups, self.resources, self.paths = {}, {}, {}
+        self.groups, self.resources, self.paths = {}, Index(), Index()
+        self.active = {}
+        self.sequence = 0
+        self.mode = "full"
         self.notes = []
         self.lock = Lock()
         self.optional = set(OPTIONAL_STATUSES)
@@ -388,26 +425,35 @@ class Archive:
         with self.lock:
             self.notes.append(str(message))
 
-    def _begin(self, name, scope, kind):
+    def _begin(self, name, scope, kind, retry=False):
         name = str(name)
         parts = name.split("/")
         if (PurePosixPath(name).is_absolute() or any(p in ("",".","..") for p in parts)
                 or re.search(r"[\\:\x00-\x1f]", name) or name in ("report.json","report.txt")):
             raise ValueError("Unsafe ZIP member name.")
         with self.lock:
-            if name in self.resources:
+            existing = self.resources.get(name)
+            if name in self.active or existing and not (
+                    retry and kind == existing["kind"] == "file" and existing["status"] == "unavailable"):
                 raise ValueError(f"Duplicate archive resource: {name}")
-            entry = self.resources[name] = dict(scope=scope, kind=kind, status="reading", count=0)
-            local = self.tmp / ("part-" + str(len(self.resources)))
+            entry = self.active[name] = dict(scope=scope, kind=kind, status="reading", count=0)
+            self.sequence += 1
+            local = self.tmp / ("part-" + str(self.sequence))
         return entry, local
+
+    def _end(self, path):
+        with self.lock:
+            self.resources[path] = self.active.pop(path)
 
     def gap(self, path, *, kind, scope, reason, status=None):
         """Record a service-specific optional failure, including midway through a stream."""
         with self.lock:
-            entry = self.resources.setdefault(path, dict(scope=scope, kind=kind, count=0))
+            entry = self.active.get(path) or self.resources.get(path) or dict(scope=scope, kind=kind, count=0)
             entry.update(status="partial" if entry["count"] else "unavailable", reason=reason)
             if status is not None:
                 entry["http_status"] = status
+            if path not in self.active:
+                self.resources[path] = entry
 
     def rows(self, path, iterable, *, scope=None):
         entry, local = self._begin(path, scope, "jsonl")
@@ -450,49 +496,57 @@ class Archive:
         if entry["count"] or entry["status"] == "read":
             with self.lock:
                 self.paths[path] = self.small.append(small) if small else (local if entry["count"] else None)
+        self._end(path)
         return entry["count"]
 
     def record(self, path, dictionary, *, scope=None):
         return self.rows(path, [dictionary], scope=scope)
 
-    def file(self, path, fetch, *, scope=None):
-        entry, local = self._begin(path, scope, "file")
+    def file(self, path, fetch, *, scope=None, retry=False):
+        entry, local = self._begin(path, scope, "file", retry)
         try:
             n = fetch(local)
         except ApiError as exc:
             entry.update(status="unavailable", http_status=exc.status, reason=str(exc))
             if exc.status not in self.optional:
                 raise
+            self._end(path)
             return 0
         size = local.stat().st_size
         if n is not None and n != size:
             raise ValueError("Downloaded file size mismatch.")
         self.paths[path] = local
         entry.update(status="saved", count=1, bytes=size)
+        self._end(path)
         if self.progress:
             self.progress.advance(objects=1)
         return size
 
     def finish(self, output, overwrite):
-        if self.resources and not any(e["status"] in ("read","saved","partial") for e in self.resources.values()):
+        if self.active:
+            raise ValueError("Unfinished archive resources; existing archive preserved.")
+        if not any(e["status"] in ("read","saved","partial") for e in self.resources.values()):
             outcomes = dict(Counter(e.get("http_status",e["status"]) for e in self.resources.values()))
             raise ValueError(f"No requested resource could be read ({outcomes}); existing archive preserved.")
         counts = Counter(e["status"] for e in self.resources.values())
-        report = dict(source=self.service, workers=self.workers, started_utc=self.started, finished_utc=timestamp(),
+        report = dict(source=self.service, mode=self.mode, scope="Visible resources for this account and selection",
+                      checks={"independent_recheck": "not_available"},
+                      not_verified=["Live API pagination is not a snapshot. Hidden data has no independent total."],
+                      workers=self.workers, started_utc=self.started, finished_utc=timestamp(),
                       counts=dict(records=sum(e["count"] for e in self.resources.values() if e["kind"]=="jsonl"),
                                   files=sum(e["count"] for e in self.resources.values() if e["kind"]=="file"),
                                   file_bytes=sum(e.get("bytes",0) for e in self.resources.values())),
                       resource_outcomes=counts, groups=self.groups, resources=self.resources, notes=self.notes)
+        finalize(report, overwrite and os.path.lexists(output), self.checkpoint)
         zpath = self.tmp / "result.zip"
         if self.progress:
             self.progress.phase("packing", len(self.paths))
         self.small.flush()
         with ExitStack() as stack, ZipFile(zpath, "x", ZIP_DEFLATED) as z:
             packed = stack.enter_context(self.small.path.open("rb")) if self.small.offset else None
-            for name in sorted(self.paths):
+            for name, local in self.paths.items(ordered=True):
                 if self.progress:
                     self.progress.advance(steps=1)
-                local = self.paths.pop(name)
                 if local is None:
                     z.writestr(name, b"")
                     continue
@@ -509,25 +563,33 @@ class Archive:
                 else:
                     z.write(local, name)
                 local.unlink()
-            with z.open("report.json", "w", force_zip64=True) as binary:
-                with TextIOWrapper(binary, encoding="utf-8", newline="\n") as out:
-                    json.dump(report, out, ensure_ascii=False, indent=2, sort_keys=True)
-                    out.write("\n")
-            lines = [self.service, f"Saved: {report['counts']}", f"Resources: {dict(counts)}", "Groups:"]
-            lines.extend(f"  {k}: {v}" for k,v in self.groups.items())
-            lines.extend(["Gaps:", *(f"  {k}: {v['status']} {v.get('reason') or ('HTTP ' + str(v.get('http_status')))}" for k,v in self.resources.items()
-                                      if v['status'] in ('partial','unavailable')), *self.notes,
-                          "Live reads are not a snapshot. Hidden data has no independent total. See report.json for each resource."])
-            z.writestr("report.txt", "\n".join(lines)+"\n")
+            write_json(z, report)
+            with z.open("report.txt", "w", force_zip64=True) as summary:
+                def line(text):
+                    summary.write((text + "\n").encode())
+                line(f"{self.service} ({self.mode})")
+                line(f"Outcome: {report['outcome']}")
+                line(f"Saved: {report['counts']}")
+                line(f"Resources: {dict(counts)}")
+                line("Groups:")
+                for key, group in self.groups.items():
+                    line(f"  {key}: {group}")
+                line("Gaps:")
+                for gap in report["gaps"].rows.values():
+                    line(f"  {gap['path']}: {gap['reason']}")
+                for note in self.notes + report["not_verified"]:
+                    line(note)
         self.small.path.unlink(missing_ok=True)
         zpath.chmod(0o600)
         if overwrite:
+            if self.checkpoint:
+                self.checkpoint.close_archive()
             os.replace(zpath, output)
         else:
             os.link(zpath, output)
 
 
-def run_cli(service, export_fn, argv=None, configure=None):
+def run_cli(service, export_fn, argv=None, configure=None, prepare=None):
     prefix = service.upper()
     parser = argparse.ArgumentParser(allow_abbrev=False, description=f"Export visible {service} data into a ZIP containing JSONL.")
     fixed = {"figma": "https://api.figma.com", "trello": "https://api.trello.com"}
@@ -573,21 +635,30 @@ def run_cli(service, export_fn, argv=None, configure=None):
             headers = {"Authorization":"Bearer "+setting("TOKEN","YouTrack permanent token",True)}
         with closing(Api(base, headers, args.workers)) as api:
             verify_login(service, api)
+            if prepare:
+                prepare(args)
             args.output.parent.mkdir(parents=True, exist_ok=True)
             settings = {k: v for k, v in vars(args).items() if k not in ("workers", "output", "overwrite")}
-            with export_run(api, service, args.output, (base, headers, settings)), \
-                    tempfile.TemporaryDirectory(dir=api.checkpoint.work, prefix=".export-") as tmp:
-                out = Archive(tmp, service, args.workers, api.progress, api.checkpoint)
-                if service == "trello":
-                    # Once the identity check passed, Trello's 401 means "no permission for this board".
-                    out.optional.add(401)
-                if service == "figma":
-                    out.optional.add(429)  # Render buckets stay blocked; other resources continue.
-                    out.optional.add(401)  # After /v1/me passed, 401 is an endpoint-specific scope gap.
-                export_fn(api, out, args)
-                if api.checkpoint.hits or api.checkpoint.resumed_bytes:
-                    out.note(api.checkpoint.summary())
-                out.finish(args.output, args.overwrite)
+            def attempt():
+                with tempfile.TemporaryDirectory(dir=api.checkpoint.work, prefix=".export-") as tmp:
+                    out = Archive(tmp, service, args.workers, api.progress, api.checkpoint)
+                    out.mode = "quick" if args.quick else "full"
+                    if service in ("trello", "figma"):
+                        out.optional.add(401)  # Scope gap after a successful login.
+                    if service == "figma":
+                        out.optional.add(429)
+                    export_fn(api, out, args)
+                    if (not api.checkpoint.retrying and getattr(api, "retry_after", 0) <= time.monotonic()
+                            and any(e.get("http_status") in (408, 429, 500, 502, 503, 504)
+                                    or e.get("reason") == "binary transfer failed"
+                                    for e in out.resources.values())):
+                        raise RetryGaps
+                    if api.checkpoint.hits or api.checkpoint.resumed_bytes:
+                        out.note(api.checkpoint.summary())
+                    out.finish(args.output, args.overwrite)
+
+            with export_run(api, service, args.output, (base, headers, settings)):
+                retry_export(api, attempt)
         print(f"Saved {args.output}. See report.txt for coverage and gaps.")
         return 0
     except KeyboardInterrupt:

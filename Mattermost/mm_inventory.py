@@ -13,6 +13,8 @@ from tempfile import SpooledTemporaryFile
 from typing import TypedDict
 from zipfile import ZipFile
 
+from export_index import IdSet, Records
+
 if __package__:
     from .mm_client import Client, ExportError, is_unavailable, is_unsupported, is_server_error
 else:
@@ -98,11 +100,11 @@ class Inventory:
     The caller owns post iteration and its per-channel coverage report.
     """
 
-    def __init__(self, client: Client, archive: ZipFile):
+    def __init__(self, client: Client, archive: ZipFile, *, indexed=False):
         self.client = client
         self.archive = archive
         self.coverage = {
-            "objects": [],
+            "objects": Records() if indexed else [],
             "limits": [
                 "Discovery reflects this account's visible teams and channels; no joins or admin enumeration.",
                 "Joined channels request include_deleted; older servers may ignore it. Public discovery lists active channels.",
@@ -121,20 +123,23 @@ class Inventory:
             "personal_file_refs_without_channel_visit": 0,
             "preferences_omitted": 0,
         }
+        self.positions = {}
         self._teams: dict[str, dict] = {}
         self._joined_team_ids: set[str] = set()
         self._teams_loaded = False
-        self._profiles: set[str] = set()
+        self._profiles = IdSet()
         self._personal_files: dict[str, list[FileRef]] = {}
 
     def _entry(self, kind, scope, key):
         entry = {"object": kind, "scope": scope, "id": key, "status": "in_progress", "count": 0, "reason": None}
-        self.coverage["objects"].append(entry)
+        records = self.coverage["objects"]
+        if isinstance(records, Records):
+            self.positions[id(entry)] = str(len(records.rows))
+        records.append(entry)
         return entry
 
-    @staticmethod
     @contextmanager
-    def _optional(entry: dict):
+    def _optional(self, entry: dict):
         try:
             yield
         except ExportError as exc:
@@ -144,6 +149,10 @@ class Inventory:
             entry.update(status="partial" if entry["count"] else "unavailable", reason=f"HTTP {exc.status}")
         else:
             entry["status"] = "ok"
+        finally:
+            records = self.coverage["objects"]
+            if isinstance(records, Records):
+                records.rows[self.positions.pop(id(entry))] = entry
 
     def _observe(self, entry: dict, fetch: Callable[[], Iterable[dict]]) -> Iterator[dict]:
         with self._optional(entry):
@@ -303,7 +312,7 @@ class Inventory:
         return refs
 
     def post_rows(self, lines, pool, workers):
-        """Read ahead by at most one window of posts; ZIP, refs and report stay ordered."""
+        """Queue bounded work ahead of the serial ZIP writer, including behind a slow post."""
         if pool is None:
             for line in lines:
                 post = json.loads(line)
@@ -336,13 +345,13 @@ class Inventory:
             if not requests and not pending:
                 yield line, post, refs
                 continue
-            while pending and outstanding + len(requests) > workers:
+            while pending and outstanding + len(requests) > workers * 8:
                 yield finish()
             ready = [(kind, scope, key, pool.submit(prime, fetch).result, fields, visit)
                      for kind, scope, key, fetch, fields, visit in requests]
             outstanding += len(ready)
             pending.append((line, post, refs, ready))
-            if len(pending) >= workers:
+            if len(pending) >= workers * 8:
                 yield finish()
         while pending:
             yield finish()

@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import sys
 import tempfile
+import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
@@ -21,7 +22,8 @@ from mm_inventory import Inventory, is_unavailable
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from export_support import DEFAULT_WORKERS, Report, archive_binary, archive_options, archive_path, csv_formatter, prefetch, worker_count
 from http_support import AdaptiveLimit
-from export_run import export_run
+from export_run import export_run, retry_export, RetryGaps
+from export_index import IdSet, Index
 
 
 COLUMNS = ("id", "channel_id", "user_id", "root_id", "type", "create_at",
@@ -98,9 +100,9 @@ def write_refs(pending, refs, post_id=None):
 
 
 def archive_files(client, archive, directory, pending, manifest, groups, workers):
-    paths, denied = {}, {}
+    paths, denied = Index(), Index()
     progress = getattr(client, "progress", None)
-    scheduled = set()
+    scheduled = IdSet()
 
     def jobs():
         for number, line in enumerate(pending):
@@ -150,7 +152,7 @@ def spool_channel(client, directory, channel, full, include_deleted):
     """Fetch concurrently into private files; never write a shared ZIP from a worker."""
     check = {"status": "not_requested"}
     state = "read"
-    seen = set()
+    seen = IdSet()
     deleted_error = None
     progress = getattr(client, "progress", None)
     checkpoint = getattr(client, "checkpoint", None)
@@ -205,7 +207,7 @@ def spool_channel(client, directory, channel, full, include_deleted):
     return channel, Path(spool.name), state, check, deleted_error
 
 
-def build_zip(client: Client, directory: Path, target: Path, full: bool, workers: int) -> None:
+def build_zip(client: Client, directory: Path, target: Path, full: bool, workers: int, replacing=False) -> None:
     formatter = csv_formatter(COLUMNS)
     channel_dir = directory / "channel"
     channel_dir.mkdir()
@@ -220,7 +222,7 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
     client.network_slots = AdaptiveLimit(workers)
 
     with ZipFile(target, "x", ZIP_DEFLATED) as archive:
-        inventory = Inventory(client, archive) if full else None
+        inventory = Inventory(client, archive, indexed=True) if full else None
         include_deleted = False
         if inventory:
             try:
@@ -290,6 +292,11 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
                 spool.replace(channel_dir / "posts.jsonl")
                 add_post_outputs(archive, channel_dir, f"channels/{id_component(channel_id)}/")
             if full:
+                checkpoint = getattr(client, "checkpoint", None)
+                if (checkpoint and not checkpoint.retrying and getattr(client, "retry_after", 0) <= time.monotonic() and
+                        any(e.get("reason") in ("HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504")
+                            for e in inventory.coverage["objects"])):
+                    raise RetryGaps
                 for ref in inventory.remaining_file_refs():
                     extra_file_refs += len(ref["file_ids"])
                     write_refs(pending, [ref])
@@ -327,7 +334,7 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
         checkpoint = getattr(client, "checkpoint", None)
         if checkpoint and (checkpoint.hits or checkpoint.resumed_bytes):
             r["checks"]["resume"] = checkpoint.summary()
-        report.write(archive)
+        report.write(archive, replacing=replacing, checkpoint=checkpoint)
 
 
 def export_archive(client: Client, output: Path, *, full: bool = False,
@@ -340,9 +347,11 @@ def export_archive(client: Client, output: Path, *, full: bool = False,
     with tempfile.TemporaryDirectory(dir=checkpoint.work if checkpoint else output.parent, prefix=".mattermost-") as tmp:
         directory = Path(tmp)
         target = directory / "archive.zip"
-        build_zip(client, directory, target, full, worker_count(workers))
+        build_zip(client, directory, target, full, worker_count(workers), replacing=overwrite and os.path.lexists(output))
         target.chmod(0o600)
         if overwrite:
+            if checkpoint:
+                checkpoint.close_archive()
             os.replace(target, output)
         else:
             # Atomically publish without clobbering a concurrent export.
@@ -379,7 +388,8 @@ def main(argv: list[str] | None = None) -> int:
             if not args.overwrite and os.path.lexists(output):
                 raise ExportError(f"Output exists: {output}. Use REFRESH=1 or --overwrite.")
             with export_run(client, "Mattermost", output, (url, token.strip(), not args.quick)):
-                export_archive(client, output, full=not args.quick, overwrite=args.overwrite, workers=args.workers)
+                retry_export(client, lambda: export_archive(
+                    client, output, full=not args.quick, overwrite=args.overwrite, workers=args.workers))
     except KeyboardInterrupt:
         print("Export interrupted.", file=sys.stderr)
         return 130

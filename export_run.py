@@ -15,6 +15,11 @@ import tempfile
 from threading import Lock, local
 import time
 import zlib
+import struct
+from contextvars import ContextVar
+from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED, ZIP_STORED
+
+from export_stop import check_stop, interruptible
 
 
 def _digest(value):
@@ -28,11 +33,54 @@ _CHUNK = 64 * 1024
 _SYNC_BYTES = 16 * 1024 * 1024
 
 
+_validation = ContextVar("download_validation", default=None)
+
+
+@contextmanager
+def validate_download(check):
+    """Check service-specific content before committing a shared download."""
+    token = _validation.set(check)
+    try:
+        yield
+    finally:
+        _validation.reset(token)
+
+
+def _validators(archive):
+    """Private ZIP extra field: version, opaque request/source identity, strong ETag."""
+    for info in archive.infolist():
+        if info.compress_type not in (ZIP_STORED, ZIP_DEFLATED) or info.flag_bits & 1:
+            continue
+        extra = info.extra
+        while len(extra) >= 4:
+            tag, length = struct.unpack_from("<HH", extra)
+            data, extra = extra[4:4+length], extra[4+length:]
+            if tag != 0xDAE1 or len(data) != length or not data.startswith(b"DEX1") or length > 1060:
+                continue
+            etag = data[36:].decode("latin1")
+            if _STRONG_ETAG.fullmatch(etag):
+                yield data[4:36].hex(), info.filename, etag, info.file_size
+
+
 def check_space(directory, needed=0):
     free = shutil.disk_usage(directory).free
     if free < needed + _SYNC_BYTES:
         raise RuntimeError(f"Not enough space in {directory}: {free / 1e6:.1f} MB free, "
                            f"need at least {(needed + _SYNC_BYTES) / 1e6:.1f} MB for the next operation.")
+
+
+class RetryGaps(Exception):
+    """Discard only staging; the next pass replays successful requests."""
+
+
+def retry_export(client, operation):
+    try:
+        return operation()
+    except RetryGaps:
+        print("Retrying temporary gaps using completed reads.", file=sys.stderr)
+        client.checkpoint.retry_gaps()
+        client.progress.phase("retrying gaps")
+    return operation()
 
 
 class _RestartDownload(Exception):
@@ -45,6 +93,7 @@ class Download:
     def __init__(self, path, expected, progress, checkpoint, key):
         self.path, self.expected, self.progress = path, expected, progress
         self.checkpoint, self.key = checkpoint, key
+        self.allow_prior = True
         self.reset()
 
     def reset(self):
@@ -55,6 +104,7 @@ class Download:
         self.ranged = False
         self.revalidate = False
         self.conditional = False
+        self.member = None
 
     def restore(self, row):
         size, total, etag, source, checksum, complete, revalidate = row
@@ -89,7 +139,14 @@ class Download:
 
     def headers(self, url):
         # Recompute per redirect: a validator only applies to the URL that issued it.
-        same_source = bool(self.etag and self.source == _digest(url))
+        source = _digest(url)
+        if self.allow_prior and not self.etag and self.checkpoint and self.checkpoint.prior is not None:
+            row = self.checkpoint.previous_file(self.key, source)
+            if row and (self.expected is None or self.expected == row[2]):
+                self.allow_prior = False
+                self.member, self.etag, self.total = row
+                self.source, self.revalidate = source, True
+        same_source = bool(self.etag and self.source == source)
         self.conditional = same_source and self.revalidate
         self.ranged = same_source and self.total is not None and 0 < self.offset < self.total
         if self.conditional:
@@ -110,6 +167,8 @@ class Download:
             # If-None-Match permits weak comparisons. Require the exact strong tag.
             if get("ETag") != self.etag:
                 raise _RestartDownload
+            if self.member:
+                self._copy_previous()
             with self.checkpoint.lock:
                 self.checkpoint.hits += 1
             return self.total
@@ -146,6 +205,7 @@ class Download:
             target.truncate()
             try:
                 while chunk := response.read(_CHUNK):
+                    check_stop()
                     if self.total is not None and self.offset + len(chunk) > self.total:
                         self.reset()
                         raise ValueError("File exceeds its expected size.")
@@ -173,6 +233,22 @@ class Download:
                 self.checkpoint.resumed_bytes += start
         return self.offset
 
+    def _copy_previous(self):
+        check_space(self.path.parent, self.total)
+        self.path.unlink(missing_ok=True)
+        try:
+            with self.checkpoint.prior.open(self.member) as source, self.path.open("xb") as target:
+                # Read through EOF for ZIP CRC verification.
+                while chunk := source.read(256 * 1024):
+                    check_stop()
+                    target.write(chunk)
+                    self.sha.update(chunk)
+                    self.offset += len(chunk)
+        except (BadZipFile, EOFError, zlib.error, KeyError):
+            raise _RestartDownload from None
+        if self.offset != self.total:
+            raise _RestartDownload
+
 
 def download_file(client, key, target, fetch, expected=None, *, replace=False):
     """Only publish a complete file. Repeated references may share one cached path."""
@@ -189,23 +265,39 @@ def download_file(client, key, target, fetch, expected=None, *, replace=False):
             path = Path(tmp) / "download"
         transfer = Download(path, expected, client.progress, checkpoint, key)
         row = checkpoint.file_row(key) if checkpoint else None
-        if row and transfer.restore(row):
-            with checkpoint.lock:
-                checkpoint.hits += 1
-        else:
+        cached = row and transfer.restore(row)
+        for attempt in range(2):
+            if not cached:
+                try:
+                    fetch(transfer)
+                except _RestartDownload:
+                    transfer.reset()
+                    fetch(transfer)
             try:
-                fetch(transfer)
-            except _RestartDownload:
+                if path.stat().st_size != transfer.total:
+                    raise ValueError("Downloaded file size mismatch.")
+                if check := _validation.get():
+                    check(path, transfer.total)
+            except ValueError:
+                path.unlink(missing_ok=True)
+                if checkpoint:
+                    checkpoint.forget_file(key)
+                if attempt:
+                    raise
+                cached = False
                 transfer.reset()
-                fetch(transfer)
-            if path.stat().st_size != transfer.total:
-                raise ValueError("Downloaded file size mismatch.")
-            transfer.save(complete=True)
+                continue
+            if cached:
+                with checkpoint.lock:
+                    checkpoint.hits += 1
+            else:
+                transfer.save(complete=True)
+            break
         if replace and not checkpoint:
             path.replace(target)
         else:
             os.link(path, target)
-            if checkpoint and transfer.total >= _SYNC_BYTES:
+            if checkpoint and (transfer.etag or transfer.total >= _SYNC_BYTES):
                 with checkpoint.lock:
                     checkpoint.db.execute("INSERT OR REPLACE INTO staged VALUES (?,?)",
                                           (str(path.stat().st_ino), key))
@@ -222,6 +314,9 @@ class Checkpoint:
         self.hits = self.resumed_bytes = 0
         self.saved = 0
         self.invalid = False
+        self.prior = None
+        self.identity = path.name.rpartition("-")[2]
+        self.retrying = False
         self.db = sqlite3.connect(path / "reads.sqlite", timeout=0, check_same_thread=False)
         try:
             self.db.execute("PRAGMA locking_mode=EXCLUSIVE")
@@ -252,6 +347,7 @@ class Checkpoint:
             self.work.mkdir(mode=0o700)
             self.packed = path / "packing.zip"
             self.db.execute("CREATE TABLE IF NOT EXISTS packed (key TEXT PRIMARY KEY, offset INTEGER)")
+            self.db.execute("CREATE TEMP TABLE volatile (key TEXT PRIMARY KEY, body BLOB)")
             self.db.execute("CREATE TEMP TABLE staged (inode TEXT PRIMARY KEY, key TEXT)")
             self._recover_packed()
             # A crash can leave bodies without any committed, verifiable prefix.
@@ -293,14 +389,25 @@ class Checkpoint:
         with self.lock:
             self.invalid = True
             self.db.execute("DELETE FROM reads")
+            self.db.execute("UPDATE files SET revalidate=1 WHERE complete=1")
             self.db.commit()
 
-    def json(self, key, read):
+    def retry_gaps(self):
+        """One final pass over the dependency graph using successful reads from this run."""
+        self.retrying = True
+        self.db.commit()
+        self._recover_packed()
+        self.previous = self.db.execute("SELECT IFNULL(MAX(rowid),0) FROM reads").fetchone()[0]
+
+    def json(self, key, read, *, temporary=False):
         """read returns (parsed value, original JSON bytes) to avoid re-serializing design trees."""
         if getattr(self.thread, "verifying", False):
             return read()[0]
         key = _digest(["json", key])
-        row = self._lookup(key)
+        row = None if temporary else self._lookup(key)
+        if not row and self.retrying:
+            with self.lock:
+                row = self.db.execute("SELECT body FROM volatile WHERE key=?", (key,)).fetchone()
         if row:
             try:
                 result = json.loads(zlib.decompress(row[0]))
@@ -312,8 +419,13 @@ class Checkpoint:
                 return result
         result, raw = read()
         # Short-lived download links can expire well before the checkpoint does.
-        if b"?" not in raw or not _SIGNED_LINK.search(raw):
+        if not temporary and (b"?" not in raw or not _SIGNED_LINK.search(raw)):
             self._record(key, zlib.compress(raw, 1))
+        elif not self.retrying:
+            # Generated links must never be reused after a process restart.
+            data = zlib.compress(raw, 1)
+            with self.lock:
+                self.db.execute("INSERT OR REPLACE INTO volatile VALUES (?,?)", (key, data))
         return result
 
     @contextmanager
@@ -342,6 +454,48 @@ class Checkpoint:
             self.db.execute("INSERT OR REPLACE INTO files "
                             "(key,size,total,etag,source,checksum,complete) VALUES (?,?,?,?,?,?,?)", record)
             self.db.commit()
+
+    def forget_file(self, key):
+        with self.lock:
+            self.db.execute("DELETE FROM files WHERE key=?", (key,))
+            self.db.execute("DELETE FROM staged WHERE key=?", (key,))
+            self.db.commit()
+
+    def use_archive(self, output):
+        if not output.is_file() or output.is_symlink():
+            return
+        try:
+            self.prior = ZipFile(output)
+            self.db.execute("CREATE TEMP TABLE prior (identity TEXT PRIMARY KEY, member TEXT, etag TEXT, size INTEGER)")
+            self.db.executemany("INSERT OR REPLACE INTO prior VALUES (?,?,?,?)", _validators(self.prior))
+        except (BadZipFile, EOFError, UnicodeError, NotImplementedError):
+            self.close_archive()
+
+    def close_archive(self):
+        if self.prior is not None:
+            self.prior.close()
+            self.prior = None
+
+    def previous_file(self, key, source):
+        with self.lock:
+            return self.db.execute("SELECT member,etag,size FROM prior WHERE identity=?",
+                                   (_digest([self.identity, key, source]),)).fetchone()
+
+    def validator(self, local):
+        with self.lock:
+            row = self.db.execute("SELECT key,source,etag FROM staged JOIN files USING(key) WHERE inode=?",
+                                  (str(local.stat().st_ino),)).fetchone()
+            if not row:
+                return b""
+            key, source, tag = row
+            # A previously packed file may have freed this inode for an unrelated download.
+            cached = self.path / key
+            if not cached.exists() or not cached.samefile(local):
+                return b""
+        if not source or not tag or len(tag) > 1024 or not _STRONG_ETAG.fullmatch(tag):
+            return b""
+        data = b"DEX1" + bytes.fromhex(_digest([self.identity, key, source])) + tag.encode("ascii")
+        return struct.pack("<HH", 0xDAE1, len(data)) + data
 
     def packed_file(self, archive, local, offset):
         """For large uncompressed ZIP members, keep a link to the ZIP, not a second file."""
@@ -415,6 +569,12 @@ class Checkpoint:
 
 @contextmanager
 def export_run(client, service, output, scope):
+    with interruptible(), _run_state(client, service, output, scope):
+        yield
+
+
+@contextmanager
+def _run_state(client, service, output, scope):
     """Use one private directory per destination, account, source and export selection."""
     output.parent.mkdir(parents=True, exist_ok=True)
     identity = _digest([1, service, scope])
@@ -431,6 +591,7 @@ def export_run(client, service, output, scope):
             print(f"Resuming {service} from {path}.", file=sys.stderr)
         complete = False
         try:
+            checkpoint.use_archive(output)
             yield
             complete = True
         finally:
@@ -441,6 +602,7 @@ def export_run(client, service, output, scope):
                 if keep:
                     checkpoint.db.commit()
             finally:
+                checkpoint.close_archive()
                 checkpoint.db.close()
             if not keep:
                 shutil.rmtree(path)

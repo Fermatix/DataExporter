@@ -32,10 +32,18 @@ make test                            # Local tests, if installed
 
 **Output.** Set `EXPORT_DIR` for the directory or pass `--output PATH.zip` to Python. Jira project and JQL exports have separate names. Before upgrading, rename any old quick `mattermost.zip` to `mattermost-quick.zip` if you want to keep it. The new `mattermost.zip` is full.
 
+**Refresh.** `REFRESH=1` (Python: `--overwrite`) rebuilds the ZIP. A failed core read or ID check keeps the previous ZIP intact. Missing optional data, such as a private attachment, can still result in a partial replacement. A successful empty list is accepted; hidden objects cannot be detected.
+
+A new refresh reads the inventory again. With the same credentials and filters, files can come from the previous ZIP if the server confirms the same strong ETag at the same URL. Changed links, missing validators and older ZIPs require a fresh download.
+
 **Network.** Optional environment variables: `EXPORT_TIMEOUT` in seconds (default 60, Mattermost 30), `EXPORT_RETRIES` after the first attempt (0–20; default 2, Jira 4).
 
-Open **report.txt** for counts, checks and gaps, then **report.json** for details. All sources include JSONL. Jira and Mattermost also include CSV, combined and split by project or channel. For linked Jira knowledge bases run the Confluence Cloud export too. YouTrack article changes are in `articles/<id>/revisions.jsonl`. Figma includes PNG and JSONL, not editable .fig files.
+Open **report.txt** for a summary. All six **report.json** files use schema v2: `source`, `mode`, `counts`, `groups`, `checks`, `gaps`, `not_verified` and `outcome` (`complete`, `partial`, `unverified` or `interrupted`). `unverified` means there was no independent ID check.
+
+All sources include JSONL. Jira and Mattermost also include CSV, combined and split by project or channel. For linked Jira knowledge bases run the Confluence Cloud export too. YouTrack article changes are in `articles/<id>/revisions.jsonl`. Figma includes PNG and JSONL, not editable .fig files.
 
 **Progress.** The terminal shows objects, average speed, downloaded GB and ETA for the current phase when its size is known. Estimates can change as new work is discovered. All exporters start with up to 8 simultaneous requests (`WORKERS=1..8`), reduce concurrency on HTTP 429 and gradually recover.
 
-**Interrupted?** Repeat the same command with the same credentials, filters and output path. You can change `WORKERS`. For example, if `make mattermost REFRESH=1` stops, repeat `make mattermost REFRESH=1`.
+**Gaps.** When a temporary failure is recorded and the rate limit allows it, the exporter makes one extra pass using completed reads. For denied resources, restore access and run again with `REFRESH=1`.
+
+**Interrupted?** Press Ctrl+C once and wait for the command to exit. Repeat the same command with the same credentials, filters and output path. You can change `WORKERS`. For example, if `make mattermost REFRESH=1` stops, repeat `make mattermost REFRESH=1`. Saved API responses expire after 24 hours; older files require server confirmation. Successful runs remove their temporary data.

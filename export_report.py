@@ -1,0 +1,126 @@
+"""Common coverage fields and the publication policy for all six exporters."""
+from io import TextIOWrapper
+import json
+import re
+
+from export_index import Index, Records
+
+
+_CORE = {
+    "figma": r"teams/[^/]+/folders|folders/[^/]+/(?:children|files)|files/[^/]+/document",
+    "confluence": r"inventory/(?:spaces-current|spaces-archived|pages|blogposts)|spaces/[^/]+/(?:pages|blogposts)|(?:pages|blogposts)/[^/]+/detail",
+    "trello": r"member/(?:boards|organizations)|workspaces/[^/]+/boards|boards/[^/]+/(?:board|cards|cards/[^/]+/card)",
+    "youtrack": r"issues|admin/projects|articles|articles/[^/]+/observation",
+}
+
+
+class Gaps(Records):
+    def __init__(self):
+        super().__init__()
+        self.blocker = None
+
+    def add(self, path, reason, *, critical=False, **details):
+        if critical and not self.blocker:
+            self.blocker = f"{path}: {reason}"
+        self.append(dict(path=path, reason=reason, critical=critical, **details))
+
+    def collect(self, report):
+        source = report["source"].lower()
+        for path, entry in report.get("resources", {}).items():
+            if entry["status"] in ("read", "saved"):
+                continue
+            critical = bool(re.fullmatch(_CORE.get(source, r"(?!)"), path.removesuffix(".jsonl")))
+            self.add(path, entry.get("reason") or entry["status"], critical=critical,
+                     status=entry["status"], http_status=entry.get("http_status"))
+        if source == "figma":
+            for key, group in report["groups"].items():
+                for kind in ("null_renders", "failed_renders"):
+                    if group.get(kind):
+                        self.add(f"files/{key}/renders.jsonl", kind, count=group[kind])
+        for query, entry in report.get("search_queries", {}).items():
+            status = entry.get("id_recheck", {}).get("status")
+            if status in ("changed", "unavailable", "incomplete") or entry.get("check") == "incomplete":
+                self.add(query, status or "incomplete", critical=True)
+        for key, group in report["groups"].items():
+            if source == "jira" and group.get("access_error"):
+                self.add(f"projects/{key}", group["access_error"], critical=True)
+            if source == "mattermost":
+                state = group["status"]
+                recheck = group["id_recheck"]["status"]
+                if state != "read" or recheck in ("changed", "unavailable"):
+                    self.add(f"channels/{key}", state if state != "read" else recheck, critical=True)
+                if group.get("deleted_posts_access_error"):
+                    self.add(f"channels/{key}/deleted", group["deleted_posts_access_error"])
+        for key, entries in report.get("unavailable", {}).items():
+            for e in entries:
+                self.add(f"issues/{key}/{e['resource']}", e.get("note") or str(e["status"]), **e)
+        for key, reason in report.get("unavailable_files", {}).items():
+            self.add(f"files/{key}", reason)
+        inventory = report.get("inventory", {})
+        if source == "mattermost":
+            objects = inventory.get("objects", [])
+            fallback = any(e["object"] == "joined_including_archived" and e["scope"] == "team" for e in objects)
+            for e in objects:
+                if e["status"] == "ok":
+                    continue
+                discovery = e["object"] in ("joined_including_archived", "public_channels", "joined_teams", "visible_teams")
+                if e["object"] == "joined_including_archived" and e["scope"] == "site" and fallback:
+                    discovery = False
+                self.add(e.get("path") or f"{e['object']}/{e['id']}", e.get("reason") or e["status"], critical=discovery)
+        elif source == "jira":
+            for path, e in inventory.items():
+                if e["status"] != "complete" or e.get("unavailable"):
+                    self.add(path, e.get("reason") or e["status"])
+
+
+def finalize(report, replacing, checkpoint):
+    gaps = Gaps()
+    gaps.collect(report)
+    if replacing and gaps.blocker and not report.get("interrupted"):
+        if checkpoint:
+            checkpoint.discard_json()
+        raise RuntimeError(f"Incomplete core data ({gaps.blocker}). Previous ZIP preserved. "
+                           "Repeat the export after access or service availability is restored.")
+    report["source"] = report["source"].lower()
+    report["schema_version"] = 2
+    report["gaps"] = gaps
+    report["checks"]["core_data"] = "incomplete" if gaps.blocker else "read"
+    if report.get("interrupted"):
+        outcome = "interrupted"
+    elif gaps.rows or report.get("findings"):
+        outcome = "partial"
+    elif report["mode"] == "quick" or report["checks"].get("independent_recheck") == "not_available":
+        outcome = "unverified"
+    else:
+        outcome = "complete"
+    report["outcome"] = outcome
+
+
+def write_json(archive, report):
+    # Avoid materializing large indexes or a second copy of the complete report.
+    def emit(value):
+        if isinstance(value, (Index, dict)):
+            out.write("{")
+            for n, (key, item) in enumerate(value.items()):
+                if n:
+                    out.write(",")
+                out.write(json.dumps(str(key), ensure_ascii=False) + ":")
+                if isinstance(value, Index):
+                    out.write(json.dumps(item, ensure_ascii=False, allow_nan=False))
+                else:
+                    emit(item)
+            out.write("}")
+        elif isinstance(value, Records):
+            out.write("[")
+            for n, gap in enumerate(value.rows.values()):
+                if n:
+                    out.write(",")
+                out.write(json.dumps(gap, ensure_ascii=False))
+            out.write("]")
+        else:
+            out.write(json.dumps(value, ensure_ascii=False, allow_nan=False))
+
+    with archive.open("report.json", "w", force_zip64=True) as binary:
+        with TextIOWrapper(binary, encoding="utf-8", newline="\n") as out:
+            emit(report)
+            out.write("\n")
