@@ -7,18 +7,18 @@ import ssl
 import sys
 import time
 from collections.abc import Callable, Iterator
-from contextlib import nullcontext
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException, HTTPResponse, HTTPSConnection, IncompleteRead
 from itertools import count
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import BinaryIO, TypeVar
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from http_support import ConnectionPool, error_preview, json_body
+from http_support import AdaptiveLimit, ConnectionPool, error_preview, json_body, request_settings
+from export_support import DEFAULT_WORKERS
+from export_run import download_file
 
 
 class ExportError(Exception):
@@ -107,14 +107,12 @@ def is_unsupported(exc: BaseException) -> bool:
 
 
 _T = TypeVar("_T")
-_ATTEMPTS = 3
-_TIMEOUT = 30
 _CHUNK = 64 * 1024
 _RETRYABLE = {408, 429, 500, 502, 503, 504, 507}
 
 
 def _retry_delay(header: str | None, attempt: int) -> float:
-    delay = 0.5 * 2**attempt
+    delay = min(0.5 * 2**attempt, 30)
     if header:
         try:
             if re.fullmatch(r"[0-9]+", header):
@@ -158,7 +156,7 @@ def _listed_posts(data: object) -> Iterator[dict]:
         yield post
 
 
-def _copy_file(resp: HTTPResponse, target: BinaryIO, size: int) -> None:
+def _copy_file(resp: HTTPResponse, target: BinaryIO, size: int, progress=None) -> None:
     length = resp.getheader("Content-Length")
     if length is not None and (not re.fullmatch(r"[0-9]+", length)
                                or (length.lstrip("0") or "0") != str(size)):
@@ -173,6 +171,8 @@ def _copy_file(resp: HTTPResponse, target: BinaryIO, size: int) -> None:
     received = 0
     while chunk := resp.read(_CHUNK):
         received += len(chunk)
+        if progress:
+            progress.advance(received=len(chunk))
         if received > size:
             raise ExportError("Downloaded file exceeds the expected size.")
         try:
@@ -206,8 +206,10 @@ class Client:
         self._api = prefix if prefix.endswith("/api/v4") else prefix + "/api/v4"
         self._token = token
         self._own_id: str | None = None
-        self.network_slots = nullcontext()
-        self.connections = ConnectionPool(lambda: HTTPSConnection(self._host, self._port, timeout=_TIMEOUT))
+        self.network_slots = AdaptiveLimit(DEFAULT_WORKERS)
+        self.progress = self.checkpoint = None
+        timeout, self.retries = request_settings(timeout=30)
+        self.connections = ConnectionPool(lambda: HTTPSConnection(self._host, self._port, timeout=timeout))
 
     def close(self):
         self.connections.close()
@@ -230,16 +232,23 @@ class Client:
             raise ExportError("Invalid Mattermost user profile.")
         return me["username"]
 
-    def _get(self, path: str, consume: Callable[[HTTPResponse], _T], *, compressed=False) -> _T:
+    def _get(self, path: str, consume: Callable[[HTTPResponse], _T], *, compressed=False, transfer=None) -> _T:
         # Only send origin-form paths over TLS to the configured host. http.client
         # neither follows redirects nor consults proxy or netrc settings.
         headers = {"Authorization": "Bearer " + self._token, "Accept-Encoding": "gzip" if compressed else "identity"}
-        for attempt in range(_ATTEMPTS):
+        for attempt in range(self.retries + 1):
             retry_after = None
+            limited = False
             try:
-                with self.network_slots, self.connections.request(self._api + path, headers) as resp:
-                    if resp.status == 200:
+                request_headers = headers | transfer.headers(path) if transfer else headers
+                with self.network_slots, self.connections.request(self._api + path, request_headers) as resp:
+                    if transfer:
+                        transfer.check_status(resp.status)
+                    if resp.status == 200 or (transfer and resp.status in (206, 304)):
                         return consume(resp)
+                    if resp.status in _RETRYABLE:
+                        self.network_slots.retry(resp.status)
+                        limited = resp.status == 429
                     if resp.status in (301, 302, 303, 307, 308):
                         raise ExportError(_redirect_message(self._url(path)))
                     body = error_preview(resp, 8192) if 400 <= resp.status < 500 else b""
@@ -252,29 +261,38 @@ class Client:
                             "api.scheduled_posts.feature_disabled", "api.scheduled_posts.license_error"
                         ):
                             raise _ScheduledPostsDisabled(400)
-                    if resp.status not in _RETRYABLE or attempt == _ATTEMPTS - 1:
+                    if resp.status not in _RETRYABLE or attempt == self.retries:
                         raise _StatusError(resp.status, self._url(path), _known_reason(body))
                     retry_after = resp.getheader("Retry-After")
             except ssl.SSLError:
                 raise ExportError("Mattermost TLS connection failed.") from None
             except IncompleteRead:
-                if attempt == _ATTEMPTS - 1:
+                if attempt == self.retries:
                     raise ExportError("Mattermost response was truncated after retries.") from None
             except (OSError, HTTPException):
-                if attempt == _ATTEMPTS - 1:
+                if attempt == self.retries:
                     raise ExportError("Mattermost connection failed after retries.") from None
-            time.sleep(_retry_delay(retry_after, attempt))
+            delay = _retry_delay(retry_after, attempt)
+            if limited:
+                self.network_slots.cooldown(delay)
+            else:
+                time.sleep(delay)
         raise AssertionError("unreachable")
 
     def _json(self, path: str):
         def read(resp: HTTPResponse):
             try:
-                return json.loads(json_body(resp))
+                body = json_body(resp, self.progress)
+                return json.loads(body), body
             except (ValueError, RecursionError):
                 raise ExportError(f"Mattermost returned a non-JSON response on GET {self._url(path)}. "
                                   "If that address shows a web page, use the site root "
                                   "(https://host or https://host/subpath).") from None
-        return self._get(path, read, compressed=True)
+        def fetch():
+            return self._get(path, read, compressed=True)
+        if self.checkpoint and path != "/users/me":
+            return self.checkpoint.json(path, fetch)
+        return fetch()[0]
 
     def channels(self) -> Iterator[dict]:
         """Yield active joined channels, including teamless DMs and group DMs."""
@@ -334,8 +352,10 @@ class Client:
             if length is None:
                 while chunk := resp.read(_CHUNK):
                     target.write(chunk)
+                    if self.progress:
+                        self.progress.advance(received=len(chunk))
             elif re.fullmatch(r"[0-9]{1,19}", length):
-                _copy_file(resp, target, int(length))
+                _copy_file(resp, target, int(length), self.progress)
             else:
                 raise ExportError("Invalid Content-Length for Mattermost emoji.")
             if not target.tell():
@@ -493,20 +513,12 @@ class Client:
                 or type(info.get("size")) is not int or info["size"] < 0):
             raise ExportError("Invalid Mattermost file metadata.")
         size = info["size"]
-        tmp: Path | None = None
+
+        def fetch(transfer):
+            return self._get(path, lambda resp: transfer.receive(resp, path), transfer=transfer)
 
         try:
-            with NamedTemporaryFile(dir=dest.parent, delete=False) as handle:
-                tmp = Path(handle.name)
-                self._get(path, lambda resp: _copy_file(resp, handle, size))
-            tmp.replace(dest)
-            tmp = None
-        except OSError:
-            raise ExportError("Could not save downloaded file.") from None
-        finally:
-            if tmp is not None:
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    raise ExportError("Could not remove temporary file.") from None
+            download_file(self, (file_id, size), dest, fetch, size, replace=True)
+        except (ValueError, OSError) as exc:
+            raise ExportError(f"Could not save Mattermost file: {exc}") from None
         return info

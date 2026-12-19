@@ -7,6 +7,7 @@ import argparse
 import base64
 from contextlib import closing, contextmanager
 import csv
+import hashlib
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException, HTTPSConnection
@@ -21,7 +22,6 @@ import ssl
 import sys
 import tempfile
 import time
-from threading import BoundedSemaphore
 from typing import Any, Iterator
 from zipfile import ZIP_DEFLATED, ZipFile
 from urllib.error import HTTPError, URLError
@@ -29,14 +29,15 @@ from urllib.parse import quote, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener, getproxies
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from jira_attachments import save_attachments
 from jira_details import enrich_issue
 from jira_errors import ExportError, JiraHTTPError
 from jira_inventory import JiraInventory
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from export_support import DEFAULT_WORKERS, Report, archive_binary, csv_formatter, prefetch, worker_count
-from http_support import ConnectionPool, json_body
+from export_support import DEFAULT_WORKERS, Report, archive_binary, archive_options, archive_path, csv_formatter, prefetch, worker_count
+from http_support import AdaptiveLimit, ConnectionPool, json_body, request_settings
+from export_run import export_run
 
 
 CSV_FIELDS = (
@@ -156,7 +157,8 @@ class JiraTransport:
         path = urlunsplit(("", "", url.path or "/", url.query, ""))
         with self.pool.request(path, dict(request.header_items()),
                                method=request.get_method(), body=request.data) as response:
-            if not 200 <= response.status < 300:
+            if not 200 <= response.status < 300 and not (
+                    response.status == 304 and request.has_header("If-none-match")):
                 raise HTTPError(request.full_url, response.status, response.reason, response.headers, None)
             yield response
 
@@ -176,7 +178,9 @@ class JiraClient:
         self.timeout = timeout
         self.retries = retries
         self.page_size = page_size
-        self.network_slots = BoundedSemaphore(1)
+        self.network_slots = AdaptiveLimit(DEFAULT_WORKERS)
+        self.progress = self.checkpoint = None
+        self.parallel_projects = False
         self.search_checks = {}
         if not token:
             raise ExportError("Не задан токен Jira. Используйте JIRA_TOKEN или введите его при запуске.")
@@ -219,6 +223,14 @@ class JiraClient:
         return min(2 ** attempt, 30)
 
     def request(self, path: str, payload: dict[str, Any] | None = None, *, expect_list: bool = False) -> Any:
+        def read():
+            return self._request(path, payload, expect_list)
+        # The independent ID search must always contact Jira, even after an interrupted recheck.
+        if self.checkpoint and not (payload and payload.get("fields") == ["key"]):
+            return self.checkpoint.json((path, payload, expect_list), read)
+        return read()[0]
+
+    def _request(self, path, payload, expect_list):
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
         for attempt in range(self.retries + 1):
             req = Request(
@@ -229,17 +241,20 @@ class JiraClient:
             )
             try:
                 with self.network_slots, self.opener.open(req, timeout=self.timeout) as response:
-                    body = json_body(response)
+                    body = json_body(response, self.progress)
                 result = json.loads(body)
                 if not isinstance(result, list if expect_list else dict):
                     raise ExportError("Jira вернула неожиданный формат JSON.")
-                return result
+                return result, body
             except HTTPError as exc:
                 if exc.code in {429, 502, 503, 504} and attempt < self.retries:
                     delay = self._retry_delay(exc.headers, attempt)
                     exc.close()
                     print(f"Jira временно недоступна или ограничила запросы. Повтор через {delay:g} с.", file=sys.stderr)
-                    time.sleep(delay)
+                    if exc.code == 429:
+                        self.network_slots.cooldown(delay)
+                    else:
+                        time.sleep(delay)
                     continue
                 message = self._http_error(exc, req)
                 exc.close()
@@ -328,6 +343,11 @@ class JiraClient:
             raise ExportError("Jira не вернула данные текущего пользователя; проверьте токен и адрес.")
         return name
 
+    def _invalid_page(self, message):
+        if self.checkpoint:
+            self.checkpoint.discard_json()
+        return ExportError(message)
+
     def project_keys(self) -> Iterator[str]:
         cloud = self.detect_type() == "cloud"
         start = 0
@@ -337,17 +357,17 @@ class JiraClient:
                 page = self.request(f"/rest/api/3/project/search?orderBy=key&startAt={start}&maxResults={self.page_size}")
                 batch = page.get("values")
                 if page.get("startAt") != start or type(page.get("isLast")) is not bool:
-                    raise ExportError("Jira вернула некорректную страницу списка проектов.")
+                    raise self._invalid_page("Jira вернула некорректную страницу списка проектов.")
                 last = page["isLast"]
             else:
                 batch = self.request("/rest/api/2/project", expect_list=True)
                 last = True
             if not isinstance(batch, list) or (not batch and not last):
-                raise ExportError("Не удалось прочитать полный список проектов Jira.")
+                raise self._invalid_page("Не удалось прочитать полный список проектов Jira.")
             for project in batch:
                 key = project.get("key") if isinstance(project, dict) else None
                 if not isinstance(key, str) or not key.strip():
-                    raise ExportError("В списке проектов Jira отсутствует ключ проекта.")
+                    raise self._invalid_page("В списке проектов Jira отсутствует ключ проекта.")
                 if key not in seen:
                     seen.add(key)
                     yield key
@@ -355,7 +375,7 @@ class JiraClient:
                 return
             start += len(batch)
 
-    def _issues_by_id(self, jql: str, fields: list[str]) -> Iterator[dict[str, Any]]:
+    def _issues_by_id(self, jql: str, fields: list[str], expected: int) -> Iterator[dict[str, Any]]:
         base = strip_order_by(jql)
         last = None
         while True:
@@ -364,17 +384,21 @@ class JiraClient:
             page = self.request("/rest/api/2/search", payload)
             batch = page.get("issues")
             if not isinstance(batch, list) or any(not isinstance(issue, dict) for issue in batch):
-                raise ExportError("Ответ Jira не содержит корректного списка issues.")
+                raise self._invalid_page("Ответ Jira не содержит корректного списка issues.")
+            total = page.get("total")
+            if (page.get("startAt", 0) != 0 or len(batch) > expected or
+                    total is not None and (type(total) is not int or total != expected)):
+                raise self._invalid_page("Выборка по id не совпадает с total Jira. Повторите выгрузку.")
             if not batch:
                 return
             for issue in batch:
                 raw = issue.get("id")
                 if not isinstance(raw, str) or not raw.isdigit() or (last is not None and int(raw) <= last):
-                    raise ExportError("Jira вернула задачи без возрастающих числовых id; выборка по id невозможна.")
+                    raise self._invalid_page("Jira вернула задачи без возрастающих числовых id; выборка по id невозможна.")
                 last = int(raw)
             yield from batch
-            total = page.get("total")
-            if type(total) is int and len(batch) >= total:
+            expected -= len(batch)
+            if not expected:
                 return
 
     def project_groups(self, fields: list[str]) -> Iterator[tuple[str, Iterator[dict[str, Any]]]]:
@@ -416,17 +440,22 @@ class JiraClient:
             page = self.request(path, payload)
             batch = page.get("issues")
             if not isinstance(batch, list) or any(not isinstance(issue, dict) for issue in batch):
-                raise ExportError("Ответ Jira не содержит корректного списка issues.")
+                raise self._invalid_page("Ответ Jira не содержит корректного списка issues.")
             if jira_type == "server" and start == 0:
                 total = page.get("total")
+                if self.progress and type(total) is int and fields != ["key"] and not self.parallel_projects:
+                    self.progress.phase("query", total)
                 window = page.get("maxResultWindow")
                 window = window if type(window) is int and window > 0 else DEFAULT_RESULT_WINDOW
                 if type(total) is int and total > window:
                     # Offset paging fails past the search index window (Jira DC 11+ / OpenSearch), so
                     # page by issue id instead, as Atlassian's knowledge base recommends.
                     print(f"Задач {total}, окно выборки {window}: перехожу на постраничную выборку по id.", file=sys.stderr)
-                    yield from self._issues_by_id(jql, fields)
-                    return
+                    expected_total = total
+                    for issue in self._issues_by_id(jql, fields, total):
+                        received += 1
+                        yield issue
+                    break
             received += len(batch)
             yield from batch
             if jira_type == "cloud":
@@ -435,32 +464,32 @@ class JiraClient:
                 token = page.get("nextPageToken")
                 if not token:
                     if page.get("isLast") is False:
-                        raise ExportError("Jira сообщила о следующей странице, но не вернула nextPageToken.")
+                        raise self._invalid_page("Jira сообщила о следующей странице, но не вернула nextPageToken.")
                     break
                 if not isinstance(token, str) or token in seen_tokens:
-                    raise ExportError("Jira повторила или вернула некорректный токен страницы; выгрузка прервана.")
+                    raise self._invalid_page("Jira повторила или вернула некорректный токен страницы; выгрузка прервана.")
                 seen_tokens.add(token)
             else:
                 total = page.get("total")
                 if total is not None and (not isinstance(total, int) or isinstance(total, bool) or total < 0):
-                    raise ExportError("Ответ поиска Jira не содержит корректного total.")
+                    raise self._invalid_page("Ответ поиска Jira не содержит корректного total.")
                 if total is not None:
                     if (expected_total is not None and total != expected_total) or received > total:
-                        raise ExportError("Количество задач не совпадает с total Jira. Повторите выгрузку.")
+                        raise self._invalid_page("Количество задач не совпадает с total Jira. Повторите выгрузку.")
                     expected_total = total
                 returned_start = page.get("startAt", start)
                 if not isinstance(returned_start, int) or isinstance(returned_start, bool) or returned_start != start:
-                    raise ExportError("Jira вернула неожиданный startAt; выгрузка прервана, чтобы не пропустить задачи.")
+                    raise self._invalid_page("Jira вернула неожиданный startAt; выгрузка прервана, чтобы не пропустить задачи.")
                 start = returned_start + len(batch)
                 if total is not None and start >= total:
                     break
                 if not batch:
                     if total is None:
                         break
-                    raise ExportError("Jira вернула пустую страницу до завершения выгрузки. Повторите запрос.")
+                    raise self._invalid_page("Jira вернула пустую страницу до завершения выгрузки. Повторите запрос.")
 
         if expected_total is not None and received != expected_total:
-            raise ExportError("Получены не все задачи, указанные в total Jira.")
+            raise self._invalid_page("Получены не все задачи, указанные в total Jira.")
         self.search_checks[jql] = {"rows": received, "server_total": expected_total,
                                    "check": "matched_total" if expected_total is not None else "pagination_only"}
 
@@ -607,7 +636,7 @@ def quick_project_reads(groups, staging, workers):
 
 
 def write_archive(client, jql, project, dest, staging, fields, extra_fields, delimiter, full, workers):
-    client.network_slots = BoundedSemaphore(workers)
+    client.network_slots = AdaptiveLimit(workers)
     client.search_checks.clear()
     report = Report("Jira", full, workers if full or jql is None else 1, jql or "All projects returned by the project API")
     r = report.data
@@ -640,6 +669,7 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
                     yield key, client.project_issues(key, fields)
             groups = include_archived(groups)
         project_workers = workers if not full and jql is None else 1
+        client.parallel_projects = project_workers > 1
 
         def add_members():
             for stem in [staging / "issues", *(projects / name for name in stems.values())]:
@@ -710,7 +740,7 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
                                             continue
                                         if name in archive.NameToInfo:
                                             raise ExportError(f"Повтор вложения задачи {issue.get('key')}.")
-                                        archive_binary(archive, local / name, name)
+                                        archive_binary(archive, local / name, name, client.checkpoint)
                                         stats["files"] += 1
                                         stats["file_bytes"] += archive.getinfo(name).file_size
                                     shutil.rmtree(local)
@@ -729,8 +759,8 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
                                 all_raw.write(line)
                                 project_raw.write(line)
                                 count += 1
-                                if full and count % 100 == 0:
-                                    print(f"Выгружено задач с подробностями: {count}", file=sys.stderr)
+                                if client.progress:
+                                    client.progress.advance(objects=1, steps=1)
                     in_progress = None
         except KeyboardInterrupt as stop:
             # Ctrl+C: keep what was read. No further network requests; the files above are already closed.
@@ -750,6 +780,8 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
         r["search_queries"] = dict(client.search_checks)
         if full:
             archived_queries = {project_jql(key) for key in inventory.archived_keys}
+            if client.progress:
+                client.progress.phase("recheck", sum(map(len, query_ids.values())))
             for query, check in r["search_queries"].items():
                 saved = query_ids.get(query, set())
                 again = set()
@@ -762,6 +794,8 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
                         if not identity or identity in again:
                             raise ExportError("Некорректный ID при повторной сверке задач Jira.")
                         again.add(identity)
+                        if client.progress:
+                            client.progress.advance(steps=1)
                 except JiraHTTPError as exc:
                     if exc.status not in (403, 404) and not (query in archived_queries and exc.status == 400):
                         raise
@@ -771,7 +805,8 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
                         "status": "matched" if saved == again else "changed",
                         "saved": len(saved), "on_recheck": len(again),
                         "only_in_archive": len(saved - again), "only_on_recheck": len(again - saved)}
-            r["checks"]["id_recheck"] = ("Second search found the same issue IDs in every query."
+            r["checks"]["id_recheck"] = ("No search queries to verify." if not r["search_queries"] else
+                "Second search found the same issue IDs in every query."
                 if all(q["id_recheck"]["status"] == "matched" for q in r["search_queries"].values())
                 else "WARNING: some queries changed or could not be verified. See search_queries.")
         r["checks"]["issues"] = "One unique ID/key per row. See search_queries: matched_total compares with the API; pagination_only has no independent count."
@@ -784,14 +819,17 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
         else:
             r["not_verified"].append("Quick mode: detail counts cover only search previews; attachment bodies and extended inventory were not requested.")
         r["not_verified"] += ["Live API pagination is not a snapshot. Hidden, deleted and archived issues have no independent total.",
-                              "Jira issue history excludes linked knowledge-base pages. For a Confluence Cloud knowledge base, also run make confluence-full with access to the linked spaces.",
+                              "Jira issue history excludes linked knowledge-base pages. For a Confluence Cloud knowledge base, also run make confluence with access to the linked spaces.",
                               "No guarantee for vendor app data, Jira Service Management Assets, automation, expired audit records or server configuration."]
+        if client.checkpoint and (client.checkpoint.hits or client.checkpoint.resumed_bytes):
+            r["checks"]["resume"] = client.checkpoint.summary()
         report.write(archive)
     return count
 
 
 def write_single(client, jql, dest, file_format, fields, extra_fields, delimiter, workers):
-    client.network_slots = BoundedSemaphore(workers)
+    client.network_slots = AdaptiveLimit(workers)
+    client.parallel_projects = jql is None and workers > 1
     groups = client.project_groups(fields) if jql is None else [(None, client.issues(jql, fields))]
     count = 0
     with quick_project_reads(groups, dest.parent, workers if jql is None else 1) as groups, dest.open(
@@ -812,8 +850,8 @@ def write_single(client, jql, dest, file_format, fields, extra_fields, delimiter
                         handle.write(",\n")
                     json.dump(issue, handle, ensure_ascii=False)
                 count += 1
-                if count % 100 == 0:
-                    print(f"Выгружено задач: {count}", file=sys.stderr)
+                if client.progress:
+                    client.progress.advance(objects=1, steps=1)
         if file_format == "json":
             handle.write("\n]\n")
     return count
@@ -825,7 +863,7 @@ def export_issues(
     *, project: str | None = None, full: bool = False, workers: int = DEFAULT_WORKERS,
 ) -> int:
     if full and file_format != "zip":
-        raise ExportError("--full сохраняет файлы вложений и требует формат ZIP.")
+        raise ExportError("Полная выгрузка требует формат ZIP.")
     extra_fields = list(dict.fromkeys(extra_fields or []))
     if any(field in CSV_COLUMNS for field in extra_fields):
         raise ExportError("Дополнительное поле совпадает с именем стандартной колонки CSV.")
@@ -833,7 +871,8 @@ def export_issues(
         raise ExportError(f"Файл уже существует: {output}. Выберите другое имя или добавьте --overwrite.")
     output.parent.mkdir(parents=True, exist_ok=True)
     fields = list(dict.fromkeys([*CSV_FIELDS, *extra_fields])) if file_format == "csv" else ["*all"]
-    with tempfile.TemporaryDirectory(dir=output.parent, prefix=f".{output.name}.") as tmp:
+    staging = client.checkpoint.work if client.checkpoint else output.parent
+    with tempfile.TemporaryDirectory(dir=staging, prefix=".jira-") as tmp:
         dest = Path(tmp) / "result"
         dest.touch(mode=0o600)
         try:
@@ -859,39 +898,45 @@ def export_issues(
 
 
 def parser() -> argparse.ArgumentParser:
-    result = argparse.ArgumentParser(description="Экспорт задач Jira Cloud / Server / Data Center в ZIP с CSV и JSONL либо в отдельный CSV, JSONL или JSON.")
+    result = argparse.ArgumentParser(allow_abbrev=False, description="Экспорт задач Jira Cloud / Server / Data Center в ZIP с CSV и JSONL. По умолчанию — все доступные проекты.")
     result.add_argument("--url", default=os.environ.get("JIRA_URL"), help="Базовый адрес Jira; также JIRA_URL")
     result.add_argument("--email", default=os.environ.get("JIRA_EMAIL", ""), help="Email Cloud / логин Server для Basic; также JIRA_EMAIL")
     result.add_argument("--jira-type", choices=("auto", "cloud", "server"), default="auto", help="server = Server / Data Center (по умолчанию auto)")
     result.add_argument("--auth", choices=("auto", "basic", "bearer"), default="auto", help="auto: Basic при заданном email, иначе Bearer")
     result.add_argument("--cloud-id", default=os.environ.get("JIRA_CLOUD_ID"), help="Cloud ID для API tokens со scopes; также JIRA_CLOUD_ID")
     query = result.add_mutually_exclusive_group()
-    query.add_argument("--all-projects", action="store_true", help="Все проекты, доступные через API (по умолчанию)")
     query.add_argument("--project", help="Ключ проекта, например TEAM")
     query.add_argument("--jql", help="Любой JQL-фильтр задач")
-    result.add_argument("--output", type=Path, help="Путь результата; по умолчанию exports/issues.zip")
-    result.add_argument("--workers", type=worker_count, default=DEFAULT_WORKERS, help="Параллельные загрузки: 1–8 (по умолчанию %(default)s)")
-    result.add_argument("--full", action="store_true", help="Включить в ZIP вложения, историю, все видимые комментарии и трудозатраты")
-    result.add_argument("--format", choices=("csv", "json", "jsonl", "zip"), help="По умолчанию определяется по расширению --output")
+    archive_options(result, "Skip attachment downloads, extended history, details and inventory")
     result.add_argument("--extra-fields", default="", help="Дополнительные поля CSV через запятую, например customfield_10016,customfield_10020")
-    result.add_argument("--delimiter", choices=(";", ",", "\t"), default=";", help="Разделитель CSV (по умолчанию ;)")
-    result.add_argument("--page-size", type=int, default=100, help="Запрашиваемый размер страницы: 1–1000 (сервер может уменьшить)")
-    result.add_argument("--timeout", type=float, default=60, help="Таймаут одного запроса в секундах")
-    result.add_argument("--retries", type=int, default=4, help="Число повторов при сетевых ошибках и HTTP 429/502/503/504")
-    result.add_argument("--overwrite", action="store_true", help="Разрешить замену существующего файла после успешной выгрузки")
     return result
+
+
+def archive_name(project, jql):
+    if project is not None:
+        # Keep project names portable and distinct from "jira-quick" on case-insensitive disks.
+        if re.fullmatch(r"[A-Za-z0-9_]{1,120}", project) and project.lower() != "quick":
+            return "jira-" + project
+        return "jira-project-" + hashlib.sha256(project.encode()).hexdigest()[:16]
+    if jql is not None:
+        return "jira-jql-" + hashlib.sha256(jql.encode()).hexdigest()[:16]
+    return "jira"
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     try:
-        if not 1 <= args.page_size <= 1000 or not math.isfinite(args.timeout) or args.timeout <= 0 or args.retries < 0:
-            raise ExportError("Нужны --page-size от 1 до 1000, положительный --timeout и неотрицательный --retries.")
-        suffix = args.output.suffix.lower()[1:] if args.output else "zip"
-        file_format = args.format or (suffix if suffix in {"zip", "json", "jsonl"} else "csv")
-        output = args.output or Path("exports/full.zip" if args.full else f"exports/issues.{file_format}")
-        if args.full and file_format != "zip":
-            raise ExportError("--full сохраняет файлы вложений и требует формат ZIP.")
+        timeout, retries = request_settings(retries=4)
+        if args.project is not None:
+            args.project = args.project.strip()
+            jql = project_jql(args.project)
+        elif args.jql is not None:
+            jql = args.jql.strip()
+            if not jql:
+                raise ExportError("JQL не должен быть пустым.")
+        else:
+            jql = None
+        output = archive_path(args, archive_name(args.project, jql))
         interactive = sys.stdin.isatty()
         if not args.url and interactive:
             args.url = input("Адрес Jira (https://…): ").strip()
@@ -906,25 +951,22 @@ def main(argv: list[str] | None = None) -> int:
         token = os.environ.get("JIRA_TOKEN", "")
         if not token and interactive:
             token = input("Токен Jira: ").strip()
-        jql = None
-        if args.project is not None:
-            jql = project_jql(args.project)
-        elif args.jql is not None:
-            jql = args.jql.strip()
-            if not jql:
-                raise ExportError("JQL не должен быть пустым.")
         client = JiraClient(args.url, token, args.email, args.jira_type, args.auth,
-                            args.cloud_id, args.timeout, args.retries, args.page_size)
+                            args.cloud_id, timeout, retries)
         with closing(client):
             print(f"Вход в Jira выполнен: {client.verify_login()}", file=sys.stderr)
-            count = export_issues(client, jql, output, file_format,
-                                  [field.strip() for field in args.extra_fields.split(",") if field.strip()],
-                                  args.delimiter, args.overwrite, project=args.project, full=args.full, workers=args.workers)
+            if os.path.lexists(output) and not args.overwrite:
+                raise ExportError(f"Файл уже существует: {output}. Используйте REFRESH=1 или --overwrite.")
+            scope = (client.url, client.api_url, client.authorization, client.jira_type, jql, client.page_size,
+                     not args.quick, "zip", args.extra_fields, ";")
+            with export_run(client, "Jira", output, scope):
+                count = export_issues(client, jql, output, "zip",
+                                      [field.strip() for field in args.extra_fields.split(",") if field.strip()],
+                                      overwrite=args.overwrite, project=args.project, full=not args.quick, workers=args.workers)
         print(f"Готово. Выгружено задач: {count}. Файл: {output.resolve()}")
-        if file_format == "zip":
-            print("Сверка и ограничения выгрузки: report.txt и report.json внутри архива.")
+        print("Сверка и ограничения выгрузки: report.txt и report.json внутри архива.")
         return 0
-    except ExportError as exc:
+    except (ExportError, ValueError, RuntimeError) as exc:
         print(f"Ошибка: {exc}", file=sys.stderr)
         return 1
     except OSError:

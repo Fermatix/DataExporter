@@ -156,7 +156,8 @@ def download_source(base_url, url):
 
 
 class Export:
-    def __init__(self, api, out, catalog):
+    def __init__(self, api, out, catalog, quick=False):
+        self.quick = quick
         self.api, self.out, self.catalog = api, out, catalog
 
     def available(self, template):
@@ -271,7 +272,8 @@ class Export:
                              reason="Article returned without the requested content field")
 
         def binary(item):
-            self.attachment(item, directory, saved, no_url)
+            if not self.quick:
+                self.attachment(item, directory, saved, no_url)
 
         def comment(item):
             cid = identifier(item)
@@ -299,7 +301,9 @@ class Export:
 def export_fn(api, out, args):
     schema = api.get("api/openapi.json")
     catalog = Catalog(schema)
-    export = Export(api, out, catalog)
+    export = Export(api, out, catalog, args.quick)
+    if args.quick:
+        out.note("Quick mode: attachment metadata only; history included where available.")
     templates = set(ROOTS) | {"activitiesPage", "issues/{id}/activitiesPage",
                               "issues/{id}/links/{issueLinkId}/issues",
                               "issues/{id}/comments/{issueCommentId}/reactions",
@@ -341,12 +345,18 @@ def export_fn(api, out, args):
                     for future in done:
                         future.result()
 
+        if out.progress:
+            out.progress.phase("collections", len(ROOTS) + 1)
         for root in ROOTS:
             visit = (lambda row, r=root: submit(r, row)) if root in CHILDREN else None
             export.read(root, root, root, visit)
+            if out.progress:
+                out.progress.advance(steps=1)
         export.activities("activitiesPage", "activitiesPage", "articles/activities", ARTICLE_CATEGORIES)
         for future in pending:
             future.result()
+        if out.progress:
+            out.progress.advance(steps=1)
 
 
 if __name__ == "__main__":

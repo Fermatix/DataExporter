@@ -170,12 +170,12 @@ class Export:
             self.array(name + "/suggested-states", space_route + "/state", scope=scope)
         icon = detail.get("icon") or {}
         link = icon.get("apiDownloadLink") or icon.get("path")
-        if link and not self.args.skip_binaries:
+        if link and not self.args.quick:
             self.out.file(name + "/icon", lambda target: self.file_link(link, target), scope=scope)
         self.out.groups[scope] = {k: detail[k] for k in ("key", "name", "status") if k in detail}
 
     def attachment_file(self, row, name, scope, version, current):
-        if self.args.skip_binaries:
+        if self.args.quick:
             return
         parent = next((row[k] for k in ("pageId", "blogPostId", "customContentId") if row.get(k)), None)
         link = row.get("downloadLink") or (row.get("_links") or {}).get("download")
@@ -353,17 +353,19 @@ class Export:
 def export_fn(api, out, args):
     out.note("Visible live data only. Private drafts, trash, deleted data, hidden content and "
              "app internals are not inventoried. Search indexing and concurrent edits can leave gaps.")
-    if args.skip_binaries:
+    if args.quick:
         out.note("Attachment binaries and space icons skipped by request.")
-    with closing(Jobs(out.tmp / "confluence-jobs.sqlite")) as jobs:
+    if out.progress:
+        out.progress.phase("known content")
+    with closing(Jobs(out.tmp / "confluence-jobs.sqlite", out.progress)) as jobs:
         export = Export(api, out, args, jobs)
         export.inventory()
         for _ in independent_reads(export.process, jobs.take, args.workers):
-            pass
+            if out.progress:
+                out.progress.advance(steps=1)
 
 
 def configure(parser):
-    parser.add_argument("--skip-binaries", action="store_true", help="Skip attachment files and space icons")
     parser.add_argument("--custom-content-type", action="append", default=[], metavar="KEY",
                         help="Also enumerate this app content type directly (repeatable)")
 

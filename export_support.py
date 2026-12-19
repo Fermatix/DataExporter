@@ -7,10 +7,14 @@ from contextlib import contextmanager
 import csv
 from datetime import datetime, timezone
 import json
+import os
+from pathlib import Path
 from io import TextIOWrapper
 from shutil import copyfileobj
 import sys
 from zipfile import ZIP_STORED, ZipInfo
+
+from export_run import check_space
 
 
 DEFAULT_WORKERS = 8
@@ -27,20 +31,24 @@ def csv_formatter(columns, *, delimiter=","):
     return csv.DictWriter(_CsvLine(), fieldnames=columns, delimiter=delimiter)
 
 
-def archive_binary(archive, local, name):
+def archive_binary(archive, local, name, checkpoint=None):
     """Skip redundant DEFLATE work for already compressed media, even without extensions."""
     with local.open("rb") as source:
         header = source.read(12)
-        compressed = (header.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a",
+        compressed = (header.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a", b"OggS", b"\x1aE\xdf\xa3",
                                          b"PK\x03\x04", b"\x1f\x8b\x08", b"7z\xbc\xaf\x27\x1c"))
                       or header[4:8] == b"ftyp"
                       or (header[:4] == b"RIFF" and header[8:12] == b"WEBP"))
         if compressed:
             info = ZipInfo.from_file(local, name)
             info.compress_type = ZIP_STORED
+            check_space(local.parent, info.file_size)
             with archive.open(info, "w") as target:
+                offset = archive.fp.tell()
                 target.write(header)
                 copyfileobj(source, target, 256 * 1024)
+            if checkpoint:
+                checkpoint.packed_file(archive, local, offset)
             return
     archive.write(local, name)
 
@@ -54,6 +62,23 @@ def worker_count(value):
     if not 1 <= count <= 8:
         raise ValueError("workers must be between 1 and 8")
     return count
+
+
+def archive_options(parser, quick_help):
+    parser.add_argument("--quick", action="store_true", help=quick_help + " (default: full export)")
+    parser.add_argument("--output", type=Path, help="ZIP path (default directory: EXPORT_DIR or exports/)")
+    parser.add_argument("--workers", type=worker_count, default=DEFAULT_WORKERS,
+                        help="Maximum concurrent requests (1–8; default: %(default)s)")
+    parser.add_argument("--overwrite", action="store_true", help="Replace the existing ZIP on success")
+
+
+def archive_path(args, name):
+    if args.output is not None:
+        if args.output.suffix.lower() != ".zip":
+            raise ValueError("--output must end in .zip")
+        return args.output
+    suffix = "-quick" if args.quick else ""
+    return Path(os.environ.get("EXPORT_DIR") or "exports") / f"{name}{suffix}.zip"
 
 
 def independent_reads(function, take, workers):
@@ -124,6 +149,7 @@ class Report:
             d["inventory_summary"] = {"collections_by_outcome": status_counts,
                                       "reported_records_by_resource": by_resource}
         discrepancies = {
+            "no_search_queries_to_verify": int(d.get("search_queries") == {} and d["mode"] == "full"),
             "issue_details_unavailable": sum(map(len, d.get("unavailable", {}).values())),
             "channels_with_deleted_post_access_errors": sum(
                 "deleted_posts_access_error" in group for group in d["groups"].values()),

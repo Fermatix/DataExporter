@@ -5,10 +5,10 @@ Export the Confluence data an Atlassian account can read into a ZIP containing J
 ```sh
 export CONFLUENCE_URL='https://your-site.atlassian.net/wiki'
 export CONFLUENCE_EMAIL='you@example.com'
-python3 confluence/confluence_exporter.py --output exports/confluence.zip
+make confluence
 ```
 
-The shared CLI prompts for the **Atlassian API token** without echoing it. For unattended runs, provide it in `CONFLUENCE_TOKEN` through your secret manager. Authentication uses Basic auth with the email and token. A bare site URL also works: the shared CLI appends `/wiki`. For a **scoped API token**, set the URL to `https://api.atlassian.com/ex/confluence/<cloudId>/wiki`. Use the Cloud ID, not the site name. See Atlassian's [Basic auth instructions](https://developer.atlassian.com/cloud/confluence/basic-auth-for-rest-apis/) and [API token and scoped URL instructions](https://support.atlassian.com/atlassian-account/docs/manage-api-tokens-for-your-atlassian-account/).
+The shared CLI prompts for the **Atlassian API token**. For unattended runs, provide it in `CONFLUENCE_TOKEN` through your secret manager. Authentication uses Basic auth with the email and token. A bare site URL also works: the shared CLI appends `/wiki`. For a **scoped API token**, set the URL to `https://api.atlassian.com/ex/confluence/<cloudId>/wiki`. Use the Cloud ID, not the site name. See Atlassian's [Basic auth instructions](https://developer.atlassian.com/cloud/confluence/basic-auth-for-rest-apis/) and [API token and scoped URL instructions](https://support.atlassian.com/atlassian-account/docs/manage-api-tokens-for-your-atlassian-account/).
 
 Grant the account access to the spaces and content you intend to export. For scoped tokens, check the scopes on the individual endpoints: pages, attachments, comments, tasks and spaces have separate read scopes, and v1 search, group, settings, template and attachment-download endpoints have their own requirements. A token does not override the account's permissions. Group membership, audit records, space settings and permissions may require additional privileges; audit history is limited by the site's retention policy.
 
@@ -17,7 +17,7 @@ Grant the account access to the spaces and content you intend to export. For sco
 | `--url URL` | Override `CONFLUENCE_URL`. |
 | `--output PATH`, `--overwrite` | Choose the ZIP path and explicitly permit replacement. |
 | `--workers N` | Read independent content records concurrently. Use `1` for sequential reads. |
-| `--skip-binaries` | Keep attachment metadata and version history, but omit attachment bytes and space icons. |
+| `--quick` / `QUICK=1` | Keep attachment metadata and version history, but omit attachment bytes and space icons. |
 | `--custom-content-type KEY` | Enumerate a known app content type directly, even if search missed it. Repeat for additional keys. |
 
 **Reading the archive.** Start with `report.txt` and `report.json`. Check individual resource outcomes: a successful run can have missing resources or a collection that stopped partway through pagination. JSONL files contain the API records with nested fields intact; each line is one record, without the pagination envelope. Indexes and detail files intentionally overlap. Join on Confluence IDs rather than names. For example, find a page in `spaces/<space-id>/pages.jsonl`, read its body in `pages/<page-id>/detail.jsonl`, then follow an ID from its `inline-comments.jsonl` to `inline-comments/<comment-id>/children.jsonl`.

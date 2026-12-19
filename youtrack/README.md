@@ -10,8 +10,10 @@ From the repository root:
 
 ```sh
 export YOUTRACK_URL='https://example.youtrack.cloud'
-# Set YOUTRACK_TOKEN in the environment, or enter it at the hidden interactive prompt.
-python3 youtrack/youtrack_exporter.py --output exports/youtrack.zip --workers 4
+# Set YOUTRACK_TOKEN in the environment, or enter it at the interactive prompt.
+make youtrack
+# Or skip attachment files and keep metadata, comments and history:
+make youtrack QUICK=1  # exports/youtrack-quick.zip
 ```
 
 For a server under a context path, set the site URL to e.g. `https://tracker.example.org/youtrack`. **Do not append `/api`.** The shared CLI sends `YOUTRACK_TOKEN` as a Bearer token. Use `--url` to override the site URL and `--overwrite` to replace an archive. Unattended runs need both settings. The installed version must serve `<site>/api/openapi.json`; this lets the exporter select fields and resources advertised by that server.

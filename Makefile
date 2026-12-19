@@ -1,28 +1,37 @@
-.DEFAULT_GOAL := export
-EXPORT_DIR ?= $(CURDIR)/exports
+.DEFAULT_GOAL := help
+PYTHON ?= python3
+EXPORT_DIR ?= exports
+WORKERS ?= 8
+QUICK ?= 0
+REFRESH ?= 0
+export EXPORT_DIR WORKERS QUICK REFRESH PROJECT
 
-.PHONY: export refresh jira-full full-refresh help test mattermost mattermost-full mattermost-refresh mattermost-full-refresh mattermost-help
+SERVICES := jira mattermost trello confluence youtrack figma
+.PHONY: $(SERVICES) help test
 
-jira-full export refresh full-refresh help:
-	@$(MAKE) -C jira $@ EXPORT_DIR="$(abspath $(EXPORT_DIR))"
+help:
+	@echo "Full exports: make jira | mattermost | trello | confluence | youtrack | figma"
+	@echo "  REFRESH=1    Replace the ZIP only after a successful export"
+	@echo "  QUICK=1      Skip file downloads; see README for each service"
+	@echo "  PROJECT=KEY  Jira: export one project"
+	@echo "  WORKERS=1..8 Maximum concurrent requests (default 8)"
+	@echo "  EXPORT_DIR   Output directory (default exports/)"
+	@echo "  Network:     EXPORT_TIMEOUT (seconds), EXPORT_RETRIES (0..20)"
+	@echo "Repeat the same command after interruption to resume."
+	@echo "Examples: make jira PROJECT=TEAM REFRESH=1; make mattermost QUICK=1"
+	@echo "make test      Run local tests"
 
-mattermost:
-	@$(MAKE) -C Matermost export EXPORT_DIR="$(abspath $(EXPORT_DIR))"
-
-mattermost-full mattermost-refresh mattermost-full-refresh mattermost-help:
-	@$(MAKE) -C Matermost $(@:mattermost-%=%) EXPORT_DIR="$(abspath $(EXPORT_DIR))"
+$(SERVICES): directory = $(if $(filter mattermost,$@),Mattermost,$@)
+$(SERVICES):
+	@case "$$REFRESH:$$QUICK" in [01]:[01]) ;; *) echo "REFRESH and QUICK must be 0 or 1" >&2; exit 2;; esac
+	@if [ -n "$$PROJECT" ] && [ "$@" != jira ]; then echo "PROJECT requires jira" >&2; exit 2; fi
+	@$(PYTHON) $(directory)/$@_exporter.py --workers "$$WORKERS" \
+		$(if $(filter 1,$(QUICK)),--quick) \
+		$(if $(filter 1,$(REFRESH)),--overwrite) $(if $(strip $(PROJECT)),--project="$$PROJECT")
 
 test:
-	@$(MAKE) -C jira test
-	@$(MAKE) -C Matermost test
-	@for d in tests $(addsuffix /tests,$(SERVICES)); do $(PYTHON) -m unittest discover -s "$$d" -v || exit 1; done
-
-PYTHON ?= python3
-WORKERS ?= 8
-SERVICES := trello confluence youtrack figma
-SERVICE_TARGETS := $(addsuffix -full,$(SERVICES)) $(addsuffix -full-refresh,$(SERVICES)) $(addsuffix -help,$(SERVICES))
-.PHONY: $(SERVICE_TARGETS)
-
-$(SERVICE_TARGETS): service = $(firstword $(subst -, ,$@))
-$(SERVICE_TARGETS):
-	@$(PYTHON) $(service)/$(service)_exporter.py $(if $(filter %-help,$@),--help,--workers "$(WORKERS)" --output "$(EXPORT_DIR)/$(service).zip" $(if $(filter %-refresh,$@),--overwrite))
+	@found=0; for d in jira Mattermost . trello confluence youtrack figma; do \
+		if [ -d "$$d/tests" ]; then \
+			found=1; PYTHONPATH="$$d:." $(PYTHON) -m unittest discover -s "$$d/tests" -v || exit 1; \
+		fi; \
+	done; if [ "$$found" = 0 ]; then echo "No local tests installed (tests/ is git-ignored)."; fi

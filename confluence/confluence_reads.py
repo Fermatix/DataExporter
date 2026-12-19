@@ -51,7 +51,8 @@ def pages(api, path, params=None, *, offset=False):
 
 class Jobs:
     """Disk-backed deduplication: global inventories, searches and replies overlap."""
-    def __init__(self, path):
+    def __init__(self, path, progress=None):
+        self.progress = progress
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.lock = Lock()
         self.db.execute("CREATE TABLE jobs (kind TEXT, id TEXT, data TEXT, UNIQUE(kind,id))")
@@ -63,8 +64,10 @@ class Jobs:
                 "title", "version", "fileSize", "downloadLink")
         data = {k: row[k] for k in keys if k in row}
         with self.lock:
-            self.db.execute("INSERT OR IGNORE INTO jobs VALUES (?,?,?)",
-                            (kind, str(row["id"]), json.dumps(data)))
+            inserted = self.db.execute("INSERT OR IGNORE INTO jobs VALUES (?,?,?)",
+                                       (kind, str(row["id"]), json.dumps(data))).rowcount
+            if self.progress and inserted:
+                self.progress.advance(discovered=1)
 
     def take(self, limit):
         with self.lock, closing(self.db.execute(

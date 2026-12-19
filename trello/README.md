@@ -9,14 +9,14 @@ Get a Trello API key from the **Trello Auth** tab in your [Power-Up administrati
 From the repository root:
 
 ```sh
-make trello-full
+make trello
 # Or, to keep metadata but skip binary downloads:
-python3 trello/trello_exporter.py --metadata-only --output exports/trello-metadata.zip
+make trello QUICK=1  # exports/trello-quick.zip
 ```
 
-The shared CLI prompts for the key and token in a terminal; for automation supply **`TRELLO_KEY`** and **`TRELLO_TOKEN`** in the environment. The base (`--url` / `TRELLO_URL`) is **`https://api.trello.com`**, without `/1`. The exporter adds the version prefix. All API requests are GETs, with credentials in the OAuth Authorization header. Cross-origin file redirects use the shared public HTTPS downloader without credentials.
+The shared CLI prompts for the key and token in a terminal; for automation supply **`TRELLO_KEY`** and **`TRELLO_TOKEN`** in the environment. The API base is fixed at **`https://api.trello.com`**, without `/1`. The exporter adds the version prefix. All API requests are GETs, with credentials in the OAuth Authorization header. Cross-origin file redirects use the shared public HTTPS downloader without credentials.
 
-The default output is `exports/trello.zip`. Use `--overwrite` to replace it. Boards and their cards share one worker pool, so a single large board can use all workers. Make uses eight workers by default; set `WORKERS=3 make trello-full` to reduce concurrency. The Python CLI defaults to three. Trello limits each token to 100 requests per 10 seconds. Large accounts can take time: each card has a detail read and a separate history feed. Check `report.txt` and `report.json` for inaccessible or partial resources and file counts. Check the report **notes** as well as resource outcomes: a supplementary endpoint that rejects its parameters or a download the transport rejects is named there.
+The default output is `exports/trello.zip`. Use `--overwrite` to replace it. Boards and their cards share one worker pool, so a single large board can use all workers. Both Make and Python default to eight workers; set `WORKERS=3 make trello` to reduce concurrency. Trello limits each token to 100 requests per 10 seconds. Large accounts can take time: each card has a detail read and a separate history feed. Check `report.txt` and `report.json` for inaccessible or partial resources and file counts. Check the report **notes** as well as resource outcomes: a supplementary endpoint that rejects its parameters or a download the transport rejects is named there.
 
 ## Archive contents
 

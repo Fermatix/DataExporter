@@ -52,8 +52,6 @@ def configure(p):
                            ("folder","FIGMA_FOLDERS","project (folder) IDs or links")):
         p.add_argument("--"+opt, action="append", default=os.environ.get(env,"").split(),
                        help=f"Repeat for multiple {desc}; or set {env} (space-separated).")
-    p.add_argument("--skip-version-documents", action="store_true",
-                   help="Save version metadata but skip downloading each historical JSON document.")
 
 
 def records(obj, field):
@@ -183,6 +181,7 @@ def export(api, out, args):
             stats["name"] = current.get("name")
             stats["version"] = current.get("version")
             stats["editor_type"] = current.get("editorType")
+        if current and not args.quick:
             thumbnail = current.get("thumbnailUrl")
             nodes = list(render_targets(current["document"]))
             current.clear()
@@ -233,7 +232,8 @@ def export(api, out, args):
             images = api.get(path+"/images")["meta"]["images"]
             with prefetch(fill, images.items(), min(asset_workers, len(images)) or 1) as results:
                 yield from results
-        rows("fills", fills())
+        if not args.quick:
+            rows("fills", fills())
         def comments():
             for comment in records(api.get(path+"/comments"),"comments"):
                 cid = valid_key(comment["id"])
@@ -249,7 +249,7 @@ def export(api, out, args):
                 if ver in seen_versions:
                     raise ValueError("Figma repeated a version ID.")
                 seen_versions.add(ver)
-                if not args.skip_version_documents:
+                if not args.quick:
                     member = "versions/"+segment(ver)
                     def historical():
                         query = {"version":ver, "geometry":"paths", "plugin_data":"shared"}
@@ -277,13 +277,18 @@ def export(api, out, args):
         seen_files.update(batch)
         # Share the same request budget between files and independent CDN assets.
         asset_workers = max(1, args.workers // len(batch))
+        if out.progress:
+            out.progress.phase("designs", len(batch))
         with prefetch(one_file, batch, args.workers) as result:
             for branches in result:
                 keys.extend(branches)
-    out.note("PNG: top-level objects, nested frames/components/sections/slides and nodes with export settings, at 1x. Null renders are counted per file.")
+                if out.progress:
+                    out.progress.advance(steps=1)
+    if not args.quick:
+        out.note("PNG: top-level objects, nested frames/components/sections/slides and nodes with export settings, at 1x. Null renders are counted per file.")
     out.note("Private plugin data and undiscovered teams/drafts are outside scope. Assets and comments can change during export.")
-    if args.skip_version_documents:
-        out.note("Historical document downloads disabled; version metadata only.")
+    if args.quick:
+        out.note("Quick mode: no renders, thumbnails, fills or historical documents; version metadata retained.")
 
 
 if __name__ == "__main__":

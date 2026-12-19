@@ -8,24 +8,24 @@ https://docs.atlassian.com/software/jira/docs/api/REST/9.12.0/#api/2/attachment
 from __future__ import annotations
 
 from contextlib import ExitStack
-from http.client import HTTPException, IncompleteRead
+from http.client import HTTPException
 from pathlib import Path
 import re
 import ssl
 import time
 import unicodedata
-from typing import TYPE_CHECKING, Any, BinaryIO
+from typing import TYPE_CHECKING, Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlsplit
 from urllib.request import Request
 
+from export_run import download_file
 from jira_errors import ExportError, JiraHTTPError
 
 if TYPE_CHECKING:
     from jira_exporter import JiraClient
 
 
-_CHUNK = 64 * 1024
 _RETRYABLE = {408, 429, 500, 502, 503, 504}
 
 
@@ -111,39 +111,30 @@ def _download_url(base: str, item: dict, identifier: str) -> str:
         return f"{base}/secure/attachment/{identifier}/{segment}"
 
 
-def _download(client: JiraClient, url: str, size: int, output: BinaryIO) -> None:
+def _download(client: JiraClient, url: str, transfer) -> None:
     for attempt in range(client.retries + 1):
-        output.seek(0)
-        output.truncate()
-        request = Request(url, headers={"Accept-Encoding": "identity", "Accept": "*/*"})
+        request = Request(url, headers={"Accept-Encoding": "identity", "Accept": "*/*", **transfer.headers(url)})
         # Also prevent forwarding credentials if an opener ever enables redirects.
         request.add_unredirected_header("Authorization", client.authorization)
         headers = None
         try:
             with client.network_slots, client.opener.open(request, timeout=client.timeout) as response:
-                if response.status != 200 or response.headers.get("Content-Range") is not None:
-                    raise ExportError("Jira не вернула полное содержимое вложения (HTTP 200).")
-                length = response.headers.get("Content-Length")
-                if length is not None and (not re.fullmatch(r"[0-9]+", length)
-                                           or (length.lstrip("0") or "0") != str(size)):
-                    raise ExportError("Content-Length не совпадает с размером вложения Jira.")
-                total = 0
-                while chunk := response.read(min(_CHUNK, size - total + 1)):
-                    total += len(chunk)
-                    if total > size:
-                        raise ExportError("Получено больше данных, чем указано в размере вложения Jira.")
-                    try:
-                        output.write(chunk)
-                    except OSError:
-                        raise ExportError("Не удалось записать вложение на диск.") from None
-                if total != size:
-                    raise IncompleteRead(b"", size - total)
+                transfer.receive(response, url)
             return
+        except ValueError as exc:
+            raise ExportError(f"Некорректный ответ при скачивании вложения Jira: {exc}") from None
         except HTTPError as exc:
             with exc:
+                transfer.check_status(exc.code)
+                if exc.code == 304 and transfer.conditional:
+                    transfer.receive(exc, url)
+                    return
                 if exc.code not in _RETRYABLE or attempt == client.retries:
                     raise JiraHTTPError(exc.code, f"Не удалось скачать вложение: HTTP {exc.code}.") from None
                 headers = exc.headers
+                if exc.code == 429:
+                    client.network_slots.cooldown(client._retry_delay(headers, attempt))
+                    continue
         except (URLError, OSError, HTTPException) as exc:
             if isinstance(getattr(exc, "reason", exc), ssl.SSLCertVerificationError):
                 raise ExportError("Не удалось проверить TLS-сертификат Jira.") from None
@@ -202,20 +193,18 @@ def save_attachments(client: JiraClient, issue: dict[str, Any], staging: Path, s
                        if cloud else _download_url(client.url, item, identifier))
                 path = directory / _member_name(identifier, item.get("filename"))
                 gap = None
-                with path.open("xb") as output:
+                try:
+                    download_file(client, (identifier, size), path,
+                                  lambda transfer: _download(client, url, transfer), size)
                     cleanup.callback(path.unlink, missing_ok=True)
-                    try:
-                        _download(client, url, size, output)
-                    except JiraHTTPError as exc:
-                        # Server / Data Center answers a login redirect (3xx) or 401 on /secure/attachment when
-                        # a Personal Access Token predates Jira 8.17 or SSO sits in front of the servlet.
-                        login_wall = exc.status == 401 or 300 <= exc.status < 400
-                        if skipped is None or not (exc.status in (403, 404) or login_wall):
-                            raise
-                        gap = {"resource": "attachment", "id": identifier, "status": exc.status}
-                        if login_wall:
-                            gap["note"] = ("Download redirected to a login page or denied. On Jira Server / Data Center "
-                                           "attachments need Jira 8.17+ for Personal Access Tokens; SSO may intercept /secure/attachment.")
+                except JiraHTTPError as exc:
+                    login_wall = exc.status == 401 or 300 <= exc.status < 400
+                    if skipped is None or not (exc.status in (403, 404) or login_wall):
+                        raise
+                    gap = {"resource": "attachment", "id": identifier, "status": exc.status}
+                    if login_wall:
+                        gap["note"] = ("Download redirected to a login page or denied. On Jira Server / Data Center "
+                                       "attachments need Jira 8.17+ for Personal Access Tokens; SSO may intercept /secure/attachment.")
                 if gap:
                     path.unlink(missing_ok=True)  # No empty placeholder for a skipped download.
                     skipped.append(gap)

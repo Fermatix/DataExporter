@@ -227,7 +227,7 @@ def export_card(api, out, board_id, cid, files, remember_action):
 
 
 def export_trello(api, out, args):
-    files = not args.metadata_only
+    files = not args.quick
     who = next(single(api, ME, ALL))  # A failed identity check is fatal, not an empty export.
     out.record("member/profile.jsonl", who, scope="member")
     boards = set()
@@ -289,12 +289,14 @@ def export_trello(api, out, args):
     out.note("Trello exports are permission-limited, live reads. Action feeds omit some "
              "event types and cannot recover deleted data. See trello/README.md for scope.")
     if not files:
-        out.note("Binary downloads disabled by --metadata-only.")
+        out.note("Binary downloads disabled by --quick.")
     candidates = frozenset(referenced)
     # Feed discovered cards back to the same pool. Only the coordinator advances
     # these iterators; a large board never needs a second pool or a Future per card.
     board_job = object()
     queues = deque([zip(sorted(boards), repeat(board_job))])
+    if out.progress:
+        out.progress.phase("known boards/cards", len(boards))
 
     def take(limit):
         while limit and queues:
@@ -315,11 +317,15 @@ def export_trello(api, out, args):
 
         if cid is board_job:
             cards = export_board(api, out, bid, remember_action)
+            if out.progress:
+                out.progress.advance(discovered=len(cards))
             return found, zip(repeat(bid), cards)
         export_card(api, out, bid, cid, files, remember_action)
         return found, None
 
     for found, cards in independent_reads(read, take, args.workers):
+        if out.progress:
+            out.progress.advance(steps=1)
         referenced.difference_update(found)
         if cards is not None:
             queues.appendleft(cards)
@@ -330,13 +336,8 @@ def export_trello(api, out, args):
              single(api, "1/actions/" + part(aid), ALL), extra=True)
 
 
-def configure(parser):
-    parser.add_argument("--metadata-only", action="store_true",
-                        help="Keep attachment and asset metadata without downloading files.")
-
-
 def main(argv=None):
-    return run_cli("trello", export_trello, argv, configure=configure)
+    return run_cli("trello", export_trello, argv)
 
 
 if __name__ == "__main__":

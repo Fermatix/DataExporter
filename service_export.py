@@ -18,14 +18,15 @@ import socket
 import ssl
 import sys
 import tempfile
-from threading import BoundedSemaphore, Lock
+from threading import Lock
 import time
 import unicodedata
 from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from export_support import DEFAULT_WORKERS, archive_binary, timestamp, worker_count
-from http_support import ConnectionPool, error_preview, json_body
+from export_support import DEFAULT_WORKERS, archive_binary, archive_options, archive_path, timestamp
+from export_run import download_file, export_run
+from http_support import AdaptiveLimit, ConnectionPool, error_preview, json_body, request_settings
 
 
 class ApiError(Exception):
@@ -198,10 +199,12 @@ class Api:
         if self.base.query:
             raise ValueError("Do not include a query in the server URL.")
         self.headers = headers
-        self.slots = BoundedSemaphore(workers)
+        self.progress = self.checkpoint = None
+        self.slots = AdaptiveLimit(workers)
+        self.timeout, self.retries = request_settings()
         self.tls = ssl.create_default_context()
         self.connections = ConnectionPool(lambda: HTTPSConnection(
-            self.base.hostname, self.base.port or 443, timeout=60, context=self.tls), workers)
+            self.base.hostname, self.base.port or 443, timeout=self.timeout, context=self.tls), workers)
         self.blocked_until = {}
         self.rate_lock = Lock()
 
@@ -230,12 +233,14 @@ class Api:
         self.connections.close()
 
     @contextmanager
-    def _response(self, u, public, headers, binary):
+    def _response(self, u, public, headers, transfer):
         path = urlunsplit(("", "", u.path or "/", u.query, ""))
-        request_headers = {"Accept-Encoding": "identity" if binary else "gzip", "User-Agent": "DataExporter/1.0"}
+        request_headers = {"Accept-Encoding": "identity" if transfer else "gzip", "User-Agent": "DataExporter/1.0"}
+        if transfer:
+            request_headers.update(transfer.headers(u.geturl()))
         if public:
             # CDN requests never share connections or credentials with the API.
-            with closing(_PublicHTTPS(u.hostname, u.port or 443, timeout=60, context=self.tls)) as conn:
+            with closing(_PublicHTTPS(u.hostname, u.port or 443, timeout=self.timeout, context=self.tls)) as conn:
                 conn.request("GET", path, headers=request_headers)
                 yield conn.getresponse()
         else:
@@ -244,9 +249,10 @@ class Api:
             with self.connections.request(path, request_headers) as response:
                 yield response
 
-    def _read(self, url, target, headers, external=False):
-        for attempt in range(3):
+    def _read(self, url, transfer, headers, external=False):
+        for attempt in range(self.retries + 1):
             current, public = url, external
+            limited = False
             try:
                 for _ in range(6):
                     u = _url(current)
@@ -256,7 +262,9 @@ class Api:
                             if self.blocked_until.get(bucket, 0) > time.monotonic():
                                 raise http_error(429, current)
                     with self.slots:
-                        with self._response(u, public, headers, target is not None) as resp:
+                        with self._response(u, public, headers, transfer) as resp:
+                            if transfer:
+                                transfer.check_status(resp.status)
                             if resp.status in (301,302,303,307,308):
                                 loc = resp.getheader("Location")
                                 if not loc:
@@ -266,12 +274,14 @@ class Api:
                                 if not public:
                                     if _origin(dest) == _origin(self.base):
                                         self._local(current, None)
-                                    elif target is not None:
+                                    elif transfer:
                                         public = True
                                     else:
                                         raise ApiError(resp.status, "Cross-origin API redirect refused.")
                                 continue
                             if resp.status in (429, 502, 503, 504):
+                                self.slots.retry(resp.status)
+                                limited = resp.status == 429
                                 delay = resp.getheader("Retry-After")
                                 if delay:
                                     try:
@@ -282,52 +292,59 @@ class Api:
                                 elif resp.status == 429 and u.hostname == "api.trello.com":
                                     pause = 10  # Trello limits per 10-second window and sends no Retry-After.
                                 else:
-                                    pause = 2 ** attempt
+                                    pause = min(2 ** attempt, 30)
                                 # Honour a long Retry-After (Atlassian: up to the hourly reset; Figma: per-minute
                                 # tiers) rather than silently turning the rest of the run into gaps.
-                                if resp.status == 429 and bucket and (pause > 900 or attempt == 2):
+                                if resp.status == 429 and bucket and (pause > 900 or attempt == self.retries):
                                     with self.rate_lock:
                                         self.blocked_until[bucket] = time.monotonic() + min(pause, 86400)
-                                if pause > 900 or attempt == 2:
+                                if pause > 900 or attempt == self.retries:
                                     raise http_error(resp.status, current, retry_after=pause)
                                 break
+                            if transfer and resp.status in (200, 206, 304):
+                                return transfer.receive(resp, u.geturl())
                             if resp.status != 200:
                                 raise http_error(resp.status, current, error_preview(resp, 300))
-                            if target is None:
-                                try:
-                                    return json.loads(json_body(resp))
-                                except ValueError:
-                                    u2 = urlsplit(current)
-                                    raise ValueError("Expected JSON but received another kind of response on GET "
-                                                     f"{urlunsplit((u2.scheme, u2.netloc, u2.path, '', ''))}. "
-                                                     "Check the server URL and its context path.") from None
-                            if resp.getheader("Content-Encoding","identity").lower() != "identity":
-                                raise ValueError("Unexpected compressed binary response.")
-                            size = 0
-                            with Path(target).open("wb") as out:
-                                while chunk := resp.read(128 * 1024):
-                                    out.write(chunk)
-                                    size += len(chunk)
-                            length = resp.getheader("Content-Length")
-                            if length is not None and size != int(length):
-                                raise IncompleteRead(b"", int(length) - size)
-                            return size
+                            try:
+                                body = json_body(resp, self.progress)
+                                return json.loads(body), body
+                            except ValueError:
+                                u2 = urlsplit(current)
+                                raise ValueError("Expected JSON but received another kind of response on GET "
+                                                 f"{urlunsplit((u2.scheme, u2.netloc, u2.path, '', ''))}. "
+                                                 "Check the server URL and its context path.") from None
                 else:
                     raise ValueError("Too many HTTP redirects.")
             except (TimeoutError, ConnectionError, IncompleteRead):
-                if attempt == 2:
+                if attempt == self.retries:
                     raise
-                pause = 2 ** attempt
-            time.sleep(pause)
+                pause = min(2 ** attempt, 30)
+            if limited:
+                self.slots.cooldown(pause)
+            else:
+                time.sleep(pause)
 
     def get(self, path, params=None, *, headers=None):
-        return self._read(self._local(path, params), None, headers)
+        url = self._local(path, params)
+        def read():
+            return self._read(url, None, headers)
+        # Render URLs and fill links are generated on demand, even without signed query parameters.
+        parts = urlsplit(url)
+        temporary = parts.hostname == "api.figma.com" and (
+            parts.path.startswith("/v1/images/") or parts.path.endswith("/images"))
+        if self.checkpoint and not temporary:
+            return self.checkpoint.json((url, headers), read)
+        return read()[0]
 
     def download(self, path, target, params=None, *, headers=None):
-        return self._read(self._local(path, params), target, headers)
+        return self._download(self._local(path, params), target, headers, False)
 
     def external_download(self, url, target):
-        return self._read(url, target, None, external=True)
+        return self._download(url, target, None, True)
+
+    def _download(self, url, target, headers, external):
+        return download_file(self, (url, headers, external), Path(target),
+                             lambda transfer: self._read(url, transfer, headers, external))
 
 
 class _SmallRows:
@@ -354,8 +371,10 @@ class _SmallRows:
 
 class Archive:
     """Independent disk-backed resources; ZIP publication is serial and atomic."""
-    def __init__(self, tmp, service, workers):
+    def __init__(self, tmp, service, workers, progress=None, checkpoint=None):
+        self.checkpoint = checkpoint
         self.tmp = Path(tmp)
+        self.progress = progress
         self.service = service
         self.small = _SmallRows(self.tmp / "small-jsonl")
         self.workers = workers
@@ -397,6 +416,8 @@ class Archive:
             small = bytearray()
             try:
                 for row in iterable:
+                    if self.progress:
+                        self.progress.advance(objects=1)
                     document = self.service == "figma" and isinstance(row, dict) and "document" in row
                     if not document:
                         line = json.dumps(row, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
@@ -448,6 +469,8 @@ class Archive:
             raise ValueError("Downloaded file size mismatch.")
         self.paths[path] = local
         entry.update(status="saved", count=1, bytes=size)
+        if self.progress:
+            self.progress.advance(objects=1)
         return size
 
     def finish(self, output, overwrite):
@@ -461,10 +484,14 @@ class Archive:
                                   file_bytes=sum(e.get("bytes",0) for e in self.resources.values())),
                       resource_outcomes=counts, groups=self.groups, resources=self.resources, notes=self.notes)
         zpath = self.tmp / "result.zip"
+        if self.progress:
+            self.progress.phase("packing", len(self.paths))
         self.small.flush()
         with ExitStack() as stack, ZipFile(zpath, "x", ZIP_DEFLATED) as z:
             packed = stack.enter_context(self.small.path.open("rb")) if self.small.offset else None
             for name in sorted(self.paths):
+                if self.progress:
+                    self.progress.advance(steps=1)
                 local = self.paths.pop(name)
                 if local is None:
                     z.writestr(name, b"")
@@ -478,7 +505,7 @@ class Archive:
                     z.writestr(name, data)
                     continue
                 if self.resources[name]["kind"] == "file":
-                    archive_binary(z, local, name)
+                    archive_binary(z, local, name, self.checkpoint)
                 else:
                     z.write(local, name)
                 local.unlink()
@@ -502,15 +529,19 @@ class Archive:
 
 def run_cli(service, export_fn, argv=None, configure=None):
     prefix = service.upper()
-    parser = argparse.ArgumentParser(description=f"Export visible {service} data into a ZIP containing JSONL.")
-    parser.add_argument("--url", default=os.environ.get(prefix+"_URL"))
-    parser.add_argument("--output", type=Path, default=Path("exports")/(service+".zip"))
-    parser.add_argument("--workers", type=worker_count, default=DEFAULT_WORKERS)
-    parser.add_argument("--overwrite", action="store_true")
+    parser = argparse.ArgumentParser(allow_abbrev=False, description=f"Export visible {service} data into a ZIP containing JSONL.")
+    fixed = {"figma": "https://api.figma.com", "trello": "https://api.trello.com"}
+    if service not in fixed:
+        parser.add_argument("--url", default=os.environ.get(prefix+"_URL"))
+    quick_help = {
+        "trello": "Skip uploaded files and image assets",
+        "confluence": "Skip attachment downloads and space icons",
+        "youtrack": "Skip attachment downloads, keep metadata and history",
+        "figma": "Skip PNGs, fills, thumbnails and historical document bodies",
+    }
+    archive_options(parser, quick_help[service])
     if configure:
         configure(parser)
-    # Trello allows 100 requests per 10 seconds per token; Figma file and image reads are 10-20 per minute.
-    parser.set_defaults(workers={"trello": 3, "figma": 2}.get(service, DEFAULT_WORKERS))
     args = parser.parse_args(argv)
     def setting(key, label, hidden=False):
         value = os.environ.get(prefix+"_"+key)
@@ -520,12 +551,10 @@ def run_cli(service, export_fn, argv=None, configure=None):
             raise ValueError("Set "+prefix+"_"+key)
         return value.strip()
     try:
+        args.output = archive_path(args, service)
         if not args.overwrite and os.path.lexists(args.output):
-            raise ValueError("Archive already exists; use --overwrite or the refresh target.")
-        defaults = {"figma":"https://api.figma.com", "trello":"https://api.trello.com"}
-        base = args.url or defaults.get(service) or setting("URL", "HTTPS server URL")
-        if service in defaults and base.rstrip("/") != defaults[service]:
-            raise ValueError("Use the official "+service+" API base URL.")
+            raise ValueError("Archive already exists; use --overwrite or REFRESH=1.")
+        base = fixed.get(service) or args.url or setting("URL", "HTTPS server URL")
         entered, base = base, site_url(service, base)
         if base != entered.strip().rstrip("/"):
             print(f"Server URL adjusted to {base}: page path dropped.", file=sys.stderr)
@@ -545,8 +574,10 @@ def run_cli(service, export_fn, argv=None, configure=None):
         with closing(Api(base, headers, args.workers)) as api:
             verify_login(service, api)
             args.output.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(dir=args.output.parent, prefix=".export-") as tmp:
-                out = Archive(tmp, service, args.workers)
+            settings = {k: v for k, v in vars(args).items() if k not in ("workers", "output", "overwrite")}
+            with export_run(api, service, args.output, (base, headers, settings)), \
+                    tempfile.TemporaryDirectory(dir=api.checkpoint.work, prefix=".export-") as tmp:
+                out = Archive(tmp, service, args.workers, api.progress, api.checkpoint)
                 if service == "trello":
                     # Once the identity check passed, Trello's 401 means "no permission for this board".
                     out.optional.add(401)
@@ -554,11 +585,16 @@ def run_cli(service, export_fn, argv=None, configure=None):
                     out.optional.add(429)  # Render buckets stay blocked; other resources continue.
                     out.optional.add(401)  # After /v1/me passed, 401 is an endpoint-specific scope gap.
                 export_fn(api, out, args)
+                if api.checkpoint.hits or api.checkpoint.resumed_bytes:
+                    out.note(api.checkpoint.summary())
                 out.finish(args.output, args.overwrite)
         print(f"Saved {args.output}. See report.txt for coverage and gaps.")
         return 0
+    except KeyboardInterrupt:
+        print("Export interrupted.", file=sys.stderr)
+        return 130
     except (socket.gaierror, ConnectionError, TimeoutError, ssl.SSLError) as exc:
-        host = urlsplit(locals().get("base") or args.url or "").hostname or "the server"
+        host = urlsplit(locals().get("base") or "").hostname or "the server"
         print(f"Export failed: could not connect to {host} ({exc}). Check the server URL, VPN and network.", file=sys.stderr)
         return 1
     except (OSError, EOFError, ValueError, ApiError, RuntimeError, HTTPException) as exc:
