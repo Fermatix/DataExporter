@@ -4,8 +4,11 @@ import hashlib
 import json
 import os
 import re
+import unicodedata
 from urllib.parse import urlsplit
 from zipfile import BadZipFile, ZipFile
+
+from .export_index import IdSet, Index
 
 
 @contextmanager
@@ -34,6 +37,21 @@ def output_lock(output):
                 path.unlink(missing_ok=True)
     finally:
         os.close(fd)
+
+
+def segment(value):
+    value = str(value)
+    if re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,100}", value) and not value.endswith(".") and not re.fullmatch(
+            r"(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?", value, re.I):
+        return value
+    # Keep useful extensions and readable names, while protecting against path
+    # traversal, device names, normalization collisions and overlong ZIP names.
+    leaf = re.split(r"[/\\]", value)[-1]
+    clean = "".join(c if c.isalnum() or c in " ._-" else "_" for c in leaf).strip(" .")
+    stem, suffix = os.path.splitext(clean)
+    clipped = unicodedata.normalize("NFC", stem).encode()[:96].decode("utf-8","ignore")
+    suffix = suffix if len(suffix.encode()) <= 20 else ""
+    return "~" + hashlib.sha256(value.encode()).hexdigest()[:20] + "-" + clipped + suffix
 
 
 def selection(server, account=None, **filters):
@@ -127,10 +145,196 @@ _PRIMARY = {
     "mattermost": ("channels.jsonl", "posts.jsonl", "channels/*/posts.jsonl"),
     "youtrack": ("issues.jsonl", "articles.jsonl", "projects.jsonl"),
     "confluence": ("pages.jsonl", "blogposts.jsonl",
-                   "pages/*/detail.jsonl", "blogposts/*/detail.jsonl"),
+                   "pages/*/detail.jsonl", "blogposts/*/detail.jsonl",
+                   "databases/*/entries.jsonl", "databases/*/views.jsonl", "databases/*/fields.jsonl"),
     "trello": ("boards.jsonl", "workspaces.jsonl", "boards/*/board.jsonl", "boards/*/cards.jsonl"),
     "figma": ("files/*/document.jsonl",),
 }
+
+# Only these JSONL members need to be read from the previous archive. A stable
+# identity belongs to the underlying object, not its position in a listing.
+_TRACKED = {
+    "jira": r"issues|(?:archived-)?projects|projects/[^/]+/(?:history|issue-details)",
+    "mattermost": r"channels|posts|calls|channels/[^/]+/(?:history|reactions)|inventory/post/[^/]+/(?:edit_history|reactions)",
+    "trello": r"boards|workspaces|boards/[^/]+/cards|(?:boards|workspaces)/[^/]+/history",
+    "youtrack": r"projects|issues|articles|(?:issues|articles)/[^/]+/comments|issues/[^/]+/activities|"
+                r"(?:projects/[^/]+|issues/unassigned)/history",
+    "confluence": r"spaces-(?:current|archived)|(?:pages|blogposts)(?:-archived|-trashed|-deleted)?|attachments|"
+                  r"databases/[^/]+/(?:fields|views|entries)|"
+                  r"(?:[^/]+/[^/]+|unassigned-comments)/comments(?:-history)?|(?:attachments|custom-content)/[^/]+/history|"
+                  r"(?:footer-comments|inline-comments|custom-content|attachments)/[^/]+/versions(?:/[^/]+/content)?",
+    "figma": r"(?:teams|folders)/[^/]+/(?:folders|children|files)|files/[^/]+/(?:history|comments|versions(?:/[^/]+)?)",
+}
+_TRACKED = {service: re.compile(r"(?:" + paths + r")\.jsonl") for service, paths in _TRACKED.items()}
+
+
+def tracked(service, path):
+    return service in _TRACKED and _TRACKED[service].fullmatch(path)
+
+
+def _jira_sections(row):
+    sections = {"watchers.json": row.get("watchers"), "votes.json": row.get("votes"),
+                "remote-links.jsonl": row.get("remoteLinks"), "properties.jsonl": row.get("properties")}
+    for field, value in (row.get("service") or {}).items():
+        suffix = "json" if field == "request" else "jsonl"
+        sections[f"service/{field}.{suffix}"] = value
+    return sections
+
+
+def _partial_detail(identity, value):
+    data = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    return (*identity, hashlib.sha256(data).hexdigest())
+
+
+def _jira_details(path, row, inventory):
+    """A complete, now empty list is legitimate; a failed read is not."""
+    issue = str(row.get("id") or row["key"])
+    prefix = f"{path}#{row.get('key') or issue}/"
+    for field, value in _jira_sections(row).items():
+        if value is None:
+            continue
+        identity = ("issue detail", issue, field)
+        if inventory is None:  # Previous archive: protect data, not empty collections.
+            if not value:
+                continue
+            if field == "watchers.json" and not (value.get("watchers") or value.get("watchCount")):
+                continue
+            if field == "votes.json" and not (value.get("voters") or value.get("votes")):
+                continue
+            yield identity
+        else:
+            status = inventory.get(prefix + field, {}).get("status")
+            if status == "complete":
+                yield identity
+            elif status == "partial" and value:
+                # An account may always see only a subset of users/properties.
+                # Allow the same partial response again, never a smaller subset.
+                yield _partial_detail(identity, value)
+
+
+def _geometry(root, version, document):
+    """Keep only one digest per path type and immutable version, not an index per node."""
+    digests = {}
+    pending = [document]
+    while pending:
+        node = pending.pop()
+        pending.extend(node.get("children") or ())
+        for field in ("fillGeometry", "strokeGeometry"):
+            paths = node.get(field)
+            if not paths:
+                continue
+            if field not in digests:
+                digests[field] = hashlib.sha256()
+            digests[field].update(json.dumps([node.get("id"), paths], sort_keys=True,
+                                              separators=(",", ":")).encode())
+    for field, digest in digests.items():
+        yield "geometry", root, version, field, digest.hexdigest()
+
+
+def identities(service, path, row, full, *, inventory=None, replacing=True):
+    """Yield stable IDs and distinguish a saved revision body from metadata alone."""
+    root, _, leaf = path.removesuffix(".jsonl").rpartition("/")
+    key = row.get("id") or row.get("key")
+    if not root and leaf != "calls":
+        if key is not None:
+            yield leaf.removeprefix("archived-").partition("-")[0], str(key)
+        if service != "jira" or leaf != "issues" or not full:
+            return
+        fields = row.get("fields") or {}
+        for field, collection in (("comment", "comments"), ("worklog", "worklogs")):
+            group = fields.get(field)
+            if isinstance(group, dict):
+                for item in group.get(collection) or ():
+                    if item.get("id") is not None:
+                        yield field, str(key), str(item["id"])
+        # Older archives included the changelog on the issue itself.
+    if service == "jira":
+        if leaf == "issue-details":
+            if replacing:
+                yield from _jira_details(path, row, inventory)
+            return
+        for item in (row.get("changelog") or {}).get("histories") or ():
+            yield "changelog", str(key), str(item["id"])
+    elif service == "mattermost":
+        post = row.get("post_id")
+        if leaf == "edit_history":
+            yield "edit", row.get("original_id") or root.split("/")[-1].removeprefix("id-"), row["id"]
+        elif leaf == "history":
+            for edit in row["edit_history"]:
+                yield "edit", post, edit["id"]
+        elif leaf == "reactions":
+            yield "reaction", post, row.get("user_id"), row.get("emoji_name")
+        elif leaf == "calls":
+            if not row.get("unmatched"):
+                yield "call", post
+                for user in row.get("participants") or ():
+                    yield "participant", post, user
+            for group in ("recordings", "transcriptions", "captions"):
+                for item in row.get(group) or ():
+                    for field in ("job_id", "file_id"):
+                        if item.get(field):
+                            yield group, field, item[field]
+                            if not row.get("unmatched"):
+                                yield "call asset", post, group, field, item[field]
+    elif service == "trello":
+        yield ("cards" if leaf == "cards" else root.split("/")[0] + " action"), key
+    elif service == "youtrack":
+        if leaf == "history":
+            yield "activity", segment(row["issue_id"]), row["activity"]["id"]
+        elif leaf == "activities":
+            yield "activity", root.split("/")[-1], key
+        else:
+            yield "comment", root, key
+    elif service == "confluence":
+        if root.startswith("databases/") and leaf in ("fields", "views", "entries"):
+            if key is not None:
+                yield "database", root, leaf, str(key)
+            return
+        if leaf in ("versions", "content"):
+            # v2 split revision bodies into separate members.
+            owner = root.partition("/versions/")[0]
+            kind, target = owner.split("/")
+            version = row if leaf == "versions" else row["version"]
+            if version.get("status") == "draft" or row.get("status") == "draft":
+                return
+            row = {"version": version, "content": row if leaf == "content" else None}
+            leaf = "history"
+            root = owner
+            if kind in ("inline-comments", "footer-comments"):
+                row.update(comment_type=kind, comment_id=target)
+                leaf = "comments-history"
+        if leaf == "history":
+            identity = ("version", root, row["version"]["number"])
+            entity = row.get("content") or row["version"].get("custom") or {}
+        else:
+            comment = (row["comment_type"], str(row["comment_id"]))
+            if leaf == "comments":
+                yield comment
+                return
+            identity = (*comment, row["version"]["number"])
+            entity = row.get("content") or row["version"].get("comment") or {}
+        yield identity
+        if any(isinstance(v, dict) and isinstance(v.get("value"), str)
+               for v in (entity.get("body") or {}).values()):
+            yield (*identity, "body")
+    elif service == "figma":
+        if leaf == "versions":
+            yield "version", root, row["id"]
+        elif root.count("/") == 2 and root.endswith("/versions"):
+            yield "document", root.removesuffix("/versions"), row["version"]
+            if replacing and isinstance(row.get("document"), dict):
+                yield from _geometry(root.removesuffix("/versions"), row["version"], row["document"])
+        elif leaf == "history":
+            version = row["version"]["id"]
+            yield "version", root, version
+            if isinstance((row.get("file") or {}).get("document"), dict):
+                yield "document", root, version
+                if replacing:
+                    yield from _geometry(root, version, row["file"]["document"])
+        elif leaf == "comments":
+            yield "comment", root, key
+        else:
+            yield ("file" if leaf == "files" else "folder"), key
 
 
 def _current_name(service, path):
@@ -141,6 +345,8 @@ def _current_name(service, path):
     if service == "confluence":
         return path.removeprefix("inventory/")
     if service == "trello":
+        if re.fullmatch(r"(?:boards|workspaces)/[^/]+/(?:cards/[^/]+/)?actions\.jsonl", path):
+            return "/".join(path.split("/")[:2]) + "/history.jsonl"
         return {"member/boards.jsonl": "boards.jsonl", "member/organizations.jsonl": "workspaces.jsonl"}.get(path, path)
     if service == "youtrack" and path == "admin/projects.jsonl":
         return "projects.jsonl"
@@ -168,7 +374,9 @@ def binary_key(service, path):
         if "/embedded/comments/" in path:
             return "comment-image/" + path.rsplit("/", 1)[1]
     if service == "trello" and "/attachments/" in path:
-        return re.sub(r"^(boards/[^/]+)/cards/([^/]+)/attachments/", r"\1/attachments/\2/", path.rsplit("/", 1)[0])
+        # A card keeps its ID and uploaded files when it moves between boards.
+        key = re.sub(r"^boards/[^/]+/", "", path.rsplit("/", 1)[0])
+        return re.sub(r"^cards/([^/]+)/attachments/", r"attachments/\1/", key)
     if service == "figma" and path.startswith("files/") and re.search(r"/(png|fills|svg|pdf)/", path):
         return path
     if path.startswith("member/assets/") or path.endswith(("/icon", "/thumbnail")) or "/embedded/" in path:
@@ -177,7 +385,6 @@ def binary_key(service, path):
 
 def _personal_only(old):
     """Exclude a removed draft file only if no working reference also used it."""
-    from .export_index import IdSet
     personal, work = IdSet(), IdSet()
     if "files.jsonl" in old.NameToInfo and any(name.startswith("inventory/") for name in old.NameToInfo):
         with old.open("files.jsonl") as stream:
@@ -204,11 +411,52 @@ def _retired(service, path, personal):
     return False
 
 
-def protect_refresh(output, new, service, checkpoint):
+def _embedded_signatures(archive, paths):
+    """Rotated links are equivalent only within the same owner and revision."""
+    owners = Index()
+    if any("/embedded/comments/" in p for p in paths):
+        for name in archive.NameToInfo:
+            if not name.endswith(("/comments.jsonl", "/comments-history.jsonl")):
+                continue
+            with archive.open(name) as stream:
+                for line in stream:
+                    row = json.loads(line)
+                    for image in row.get("embedded") or ():
+                        path = image.get("archive_path")
+                        if path in paths:
+                            owners[path] = [row["comment_type"], row["comment_id"],
+                                            (row.get("version") or {}).get("number")]
+    for path in paths:
+        owner = path.partition("/embedded/")[0]
+        comment = owners.get(path)
+        if "/embedded/comments/" in path and not comment:
+            yield path, path
+            continue
+        digest = hashlib.sha256()
+        with archive.open(path) as stream:
+            while block := stream.read(256 * 1024):
+                digest.update(block)
+        yield path, json.dumps([owner, comment, digest.hexdigest()])
+
+
+def _lost_image(old, new, missing):
+    # Match one-to-one. An unchanged neighbouring copy cannot hide a removal.
+    added = IdSet()
+    for path in new.NameToInfo:
+        if "/embedded/" in path and path not in old.NameToInfo:
+            added.add(path)
+    counts = Index()
+    for _, key in _embedded_signatures(new, added):
+        counts[key] = counts.get(key, 0) + 1
+    for path, key in _embedded_signatures(old, missing):
+        if not counts.get(key):
+            return path
+        counts[key] -= 1
+
+
+def protect_refresh(output, new, service, checkpoint, *, retained=None, full=True):
     if not output.is_file() or service not in _PRIMARY:
         return
-    from .export_index import IdSet
-
     primary = re.compile("|".join(re.escape(s).replace(r"\*", "[^/]+") for s in _PRIMARY[service]))
 
     def fail(reason):
@@ -222,16 +470,37 @@ def protect_refresh(output, new, service, checkpoint):
                 path = _current_name(service, info.filename)
                 if info.file_size and primary.fullmatch(path):
                     member = new.NameToInfo.get(path)
-                    if member is None or not member.file_size:
+                    # The last card can move away; the ID check below still requires it.
+                    moved_cards = service == "trello" and path.endswith("/cards.jsonl") and retained is not None
+                    if member is None or (not member.file_size and not moved_cards):
                         fail(f"Previously populated collection is now empty: {path}")
+                if retained is not None and tracked(service, path):
+                    with old.open(info) as stream:
+                        for line in stream:
+                            row = json.loads(line)
+                            for identity in identities(service, path, row, full):
+                                if json.dumps(identity) not in retained:
+                                    if identity[0] == "issue detail":
+                                        value = _jira_sections(row)[identity[2]]
+                                        if json.dumps(_partial_detail(identity, value)) in retained:
+                                            continue
+                                    if identity[0] == "geometry":
+                                        fail(f"Changed or missing {identity[3]} for {identity[1]} version {identity[2]}")
+                                    fail(f"Missing previously saved record in {path}: {identity}")
             saved = IdSet()
             for path in new.NameToInfo:
                 if key := binary_key(service, path):
                     saved.add(key)
             personal = _personal_only(old) if service == "mattermost" else None
+            missing = IdSet()
             for path in old.NameToInfo:
                 if (key := binary_key(service, path)) and key not in saved and not _retired(service, path, personal):
+                    if service == "confluence" and "/embedded/" in path:
+                        missing.add(path)
+                        continue
                     fail(f"Missing previously saved file: {path}")
+            if missing and (path := _lost_image(old, new, missing)):
+                fail(f"Missing previously saved file: {path}")
     except BadZipFile:
         if checkpoint:
             fail("Cannot verify previous archive")

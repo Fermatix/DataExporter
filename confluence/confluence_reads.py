@@ -7,6 +7,21 @@ from urllib.parse import parse_qs, urlsplit
 from shared.export_run import checked_pages
 
 
+ATTACHMENT_PARENTS = {"pages": "pageId", "blogposts": "blogPostId", "custom-content": "customContentId"}
+
+
+def check_attachment(expected, actual):
+    """Compare both owner type and ID; a listing may omit the owner."""
+    key = expected["id"]
+    if str(actual.get("id")) != str(key):
+        raise ValueError(f"attachments/{key}: mismatched attachment ID")
+    parents = {(field, str(row[field])) for row in (expected, actual)
+               for field in ATTACHMENT_PARENTS.values() if row.get(field) not in (None, "")}
+    if len(parents) > 1:
+        raise ValueError(f"attachments/{key}: conflicting attachment parents")
+    return dict(parents)
+
+
 @checked_pages(ValueError, KeyError, TypeError, AttributeError)
 def pages(api, path, params=None, *, offset=False):
     """Continue on the original authenticated route, never on a server-supplied host."""
@@ -73,8 +88,22 @@ class Jobs:
         with self.lock:
             inserted = self.db.execute("INSERT OR IGNORE INTO jobs VALUES (?,?,?)",
                                        (kind, str(row["id"]), json.dumps(data))).rowcount
+            if kind == "attachments":
+                previous = data
+                if not inserted:
+                    saved, = self.db.execute("SELECT data FROM jobs WHERE kind=? AND id=?",
+                                             (kind, str(row["id"]))).fetchone()
+                    previous = json.loads(saved)
+                owner = check_attachment(previous, data)
+                # The global listing may have no parent. Retain the first known
+                # one even after the job was taken by a worker.
+                if owner and not any(previous.get(k) for k in owner):
+                    self.db.execute("UPDATE jobs SET data=? WHERE kind=? AND id=?",
+                                    (json.dumps({**previous, **owner}), kind, str(row["id"])))
             if self.progress and inserted:
                 self.progress.advance(discovered=1)
+            if kind == "attachments":
+                return owner
 
     def take(self, limit):
         with self.lock, closing(self.db.execute(

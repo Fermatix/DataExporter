@@ -2,19 +2,19 @@
 
 from __future__ import annotations
 
-from collections import deque
-from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, nullcontext
 import socket
 import ssl
 import sys
 import tempfile
 from http.client import HTTPException
-from itertools import chain, repeat
+from itertools import chain
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from shared.export_support import independent_reads
+from shared.export_support import bounded_map
 from shared.export_index import GroupedRows, IdSet
 from shared.export_run import checked_pages, validate_download
 from shared.service_export import read_object, ApiError, run_cli, segment
@@ -40,10 +40,11 @@ def objects(api, path, params=None):
     yield from data
 
 
-def single(api, path, params=None, *, member=None):
+@checked_pages(ValueError)
+def single(api, path, params=None, *, expected_id, member=None):
     data = read_object(api, member, path, params)
-    if not isinstance(data, dict):
-        raise ValueError(f"Expected a Trello object at {path}")
+    if not isinstance(data, dict) or data.get("id") != expected_id:
+        raise ValueError(f"Trello returned a missing or mismatched ID at {path}")
     yield data
 
 
@@ -230,12 +231,12 @@ def actions(api, out, store, scope, base, cid=None):
         store.add(member, item, item["id"], merge=combine)
 
 
-def export_board(api, out, board_id, store):
+def export_board(api, out, board_id, store, listings):
     scope = f"boards/{segment(board_id)}"
     base = f"1/boards/{part(board_id)}"
     save(out, scope, "board", map(board_record, single(api, base, {
         **ALL, "tags": "true", "pluginData": "true", "lists": "none",
-    })), extra=True)
+    }, expected_id=board_id)), extra=True)
     resources(api, out, scope, base, [
         ("lists", INVENTORY), ("members", ALL),
         ("memberships", {"filter": "all", "member": "true", "member_fields": "all",
@@ -247,17 +248,18 @@ def export_board(api, out, board_id, store):
     if labels == 1000:
         out.note(f"{scope}: labels reached Trello's 1000-label limit; there is no documented cursor.")
     actions(api, out, store, scope, base)
-    card_ids = []
     member = scope + "/cards.jsonl"
     listing = pages(api, base + "/cards/all", {**ALL, "sort": "-id"}, limit=100)
+    def overlap(first, second):
+        return {"board": first["board"], "card": combine(first["card"], second["card"]), "overlap": True}
     for row in out.optional_rows(member + "#list", listing, scope=scope):
-        card_ids.append(row["id"])
-        store.add(member, row, row["id"])
+        listings.add("cards", {"board": board_id, "card": row}, row["id"], merge=overlap)
     out.groups[scope] = {"board_id": board_id}
-    return card_ids
 
 
-def export_card(api, out, board_id, cid, files, store):
+def export_card(api, out, listing, boards, files, store):
+    board_id, listed = listing["board"], listing["card"]
+    cid = listed["id"]
     scope = f"boards/{segment(board_id)}"
     member = scope + "/cards.jsonl"
     card_base = f"1/cards/{part(cid)}"
@@ -268,9 +270,24 @@ def export_card(api, out, board_id, cid, files, store):
     def optional(name, rows):
         return out.optional_rows(f"{member}#{segment(cid)}/{name}", rows, scope=scope, extra=range(300, 600))
 
-    record = next(optional("detail", single(api, card_base, detail)), None)
-    if record is not None and record.get("id") != cid:
-        raise ValueError(f"{scope}: mismatched card ID for {cid}")
+    conflict = listing.get("overlap") or listed.get("idBoard", board_id) != board_id
+    record = None if conflict else next(optional("detail", single(api, card_base, detail, expected_id=cid)), None)
+    if conflict or (record is not None and record.get("idBoard", board_id) != board_id):
+        # A move can place the same card on two listing pages, even across a resume.
+        # Resolve the current parent before writing any card-specific files or actions.
+        try:
+            with out.checkpoint.live() if out.checkpoint else nullcontext():
+                record = next(single(api, card_base, detail, expected_id=cid))
+            confirmed = record.get("idBoard")
+            if confirmed not in boards:
+                raise ValueError(f"Trello card {cid}: current board missing or outside the export")
+        except (ApiError, ValueError):
+            if out.checkpoint:
+                out.checkpoint.discard_json()
+            raise
+        out.note(f"Card {cid}: conflicting board membership; confirmed board {confirmed}.")
+        scope = f"boards/{segment(confirmed)}"
+        member = scope + "/cards.jsonl"
     values = dict(record or {})
     for name in (("checkItemStates", "customFieldItems", "membersVoted", "pluginData", "stickers")
                  if record is None else ("pluginData",)):
@@ -279,10 +296,10 @@ def export_card(api, out, board_id, cid, files, store):
             values[name] = list(optional(name, objects(api, f"{card_base}/{name}", params)))
     if not isinstance(values.get("attachments"), list):
         values["attachments"] = list(optional("attachments", objects(api, card_base + "/attachments", ALL)))
-    store.add(member, values, cid, merge=combine)
     if files:
         attachment_files(api, out, scope + "/attachments/" + segment(cid), cid, values["attachments"])
     actions(api, out, store, scope, card_base, cid)
+    return member, combine(listed, values)
 
 
 def export_trello(api, out, args):
@@ -314,7 +331,7 @@ def export_workspaces(api, out, args, store):
     for oid in sorted(workspaces):
         base = f"1/organizations/{part(oid)}"
         scope = f"workspaces/{segment(oid)}"
-        save(out, scope, "organization", single(api, base, ALL),
+        save(out, scope, "organization", single(api, base, ALL, expected_id=oid),
              lambda row: store.add("workspaces.jsonl", row, oid, merge=combine), extra=True)
         save(out, scope, "boards", map(board_record, objects(api, base + "/boards", INVENTORY)), remember_board)
         resources(api, out, scope, base, [
@@ -328,37 +345,26 @@ def export_workspaces(api, out, args, store):
              "event types and cannot recover deleted data. See trello/README.md for scope.")
     if args.quick:
         out.note("Binary downloads disabled by --quick.")
-    # Feed discovered cards back to the same pool. Only the coordinator advances
-    # these iterators; a large board never needs a second pool or a Future per card.
-    board_job = object()
-    queues = deque([zip(sorted(boards), repeat(board_job))])
-    if out.progress:
-        out.progress.phase("known boards/cards", len(boards))
+    # Finish discovery before dispatching each unique card once. Keep listings
+    # on disk, separate from the store the card workers populate concurrently.
+    with closing(GroupedRows()) as listings, ThreadPoolExecutor(max_workers=args.workers) as pool:
+        def board(bid):
+            export_board(api, out, bid, store, listings)
 
-    def take(limit):
-        while limit and queues:
-            job = next(queues[0], None)
-            if job is None:
-                queues.popleft()
-            else:
-                yield job
-                limit -= 1
+        def card(item):
+            return export_card(api, out, item, boards, not args.quick, store)
 
-    def read(job):
-        bid, cid = job
-        if cid is board_job:
-            cards = export_board(api, out, bid, store)
-            if out.progress:
-                out.progress.advance(discovered=len(cards))
-            return zip(repeat(bid), cards)
-        export_card(api, out, bid, cid, not args.quick, store)
-        return None
-
-    for cards in independent_reads(read, take, args.workers):
         if out.progress:
-            out.progress.advance(steps=1)
-        if cards is not None:
-            queues.appendleft(cards)
+            out.progress.phase("boards", len(boards))
+        for _ in bounded_map(pool, board, sorted(boards), args.workers):
+            if out.progress:
+                out.progress.advance(steps=1)
+        if out.progress:
+            out.progress.phase("cards", listings.count("cards"))
+        for member, row in bounded_map(pool, card, listings.rows("cards"), args.workers):
+            store.add(member, row, row["id"])
+            if out.progress:
+                out.progress.advance(steps=1)
 
     for member in ("boards.jsonl", "workspaces.jsonl"):
         out.rows(member, store.rows(member))

@@ -1,43 +1,13 @@
-# Confluence Cloud exporter
+# Confluence Cloud
 
-Export the Confluence data an Atlassian account can read into a ZIP containing JSONL records and attachment files. The exporter makes only GET requests and uses Python 3.10+ and the standard library. Run it from the repository root:
+From the [repository root](../README.md):
 
 ```sh
-export CONFLUENCE_URL='https://your-site.atlassian.net/wiki'
-export CONFLUENCE_EMAIL='you@example.com'
-make confluence
+make confluence            # Full export → exports/confluence.zip
+make confluence QUICK=1    # Keep page history, skip file downloads
+make confluence REFRESH=1  # Update the existing ZIP
 ```
 
-The shared CLI prompts for the **Atlassian API token**. For unattended runs, provide it in `CONFLUENCE_TOKEN` through your secret manager. Authentication uses Basic auth with the email and token. A bare site URL also works: the shared CLI appends `/wiki`. For a **scoped API token**, set the URL to `https://api.atlassian.com/ex/confluence/<cloudId>/wiki`. Use the Cloud ID, not the site name. See Atlassian's [Basic auth instructions](https://developer.atlassian.com/cloud/confluence/basic-auth-for-rest-apis/) and [API token and scoped URL instructions](https://support.atlassian.com/atlassian-account/docs/manage-api-tokens-for-your-atlassian-account/).
+Enter your site URL, Atlassian email and API token, or set `CONFLUENCE_URL`, `CONFLUENCE_EMAIL` and `CONFLUENCE_TOKEN`.
 
-Grant the account access to the spaces and content you intend to export. For scoped tokens, check the scopes on the individual endpoints: pages, attachments, comments, tasks and spaces have separate read scopes, and v1 search, group, settings, template and attachment-download endpoints have their own requirements. A token does not override the account's permissions. Group membership, audit records, space settings and permissions may require additional privileges; audit history is limited by the site's retention policy.
-
-| Option | Effect |
-| --- | --- |
-| `--url URL` | Override `CONFLUENCE_URL`. |
-| `--output PATH`, `--overwrite` | Choose the ZIP path and explicitly permit replacement. |
-| `--workers N` | Read independent content records concurrently. Use `1` for sequential reads. |
-| `--quick` / `QUICK=1` | Keep attachment metadata and version history, but omit attachment bytes and space icons. |
-| `--custom-content-type KEY` | Enumerate a known app content type directly, even if search missed it. Repeat for additional keys. |
-
-**Reading the archive.** Check `report.txt` and `report.json`. Find a page in `pages.jsonl` or `spaces/<space-id>/pages.jsonl` and open `pages/<page-id>/detail.jsonl` for the current text.
-
-| Archive location | Contents |
-| --- | --- |
-| Root JSONL files | `spaces-current.jsonl`, `spaces-archived.jsonl`, `pages.jsonl`, `blogposts.jsonl`, `attachments.jsonl`, tasks, labels, other indexed content and available status-specific lists. |
-| `site/` | Groups, audit records, retention, site settings, templates and available role definitions. |
-| `spaces/<id>/`, `groups/<id>/` | Space descriptions and available icons, page/blog indexes, labels, properties, direct permission assignments, applicable role assignments, operations, settings, suggested states, and space templates/blueprints. Group files contain the visible members. |
-| `pages/<id>/`, `blogposts/<id>/`, `custom-content/<id>/` | Detail and available storage-format body (raw for apps that use it), version records and details, properties, labels, allowed operations, attachment and comment indexes. Pages and blogs also have likes, direct permissions, restriction state and published content state. |
-| `comments.jsonl`, `comments-history.jsonl` under each owner | Footer and inline comments, replies, properties, operations, likes and revisions. Join by `comment_type` and `comment_id`. Follow `parent_comment_id` for threads. Unresolved threads are kept in `unassigned-comments/`. |
-| `attachments/<id>/` | Raw metadata, labels, properties, operations, footer comments and version history. Files are stored under `files/<version>/<safe-name>`. The original title remains in JSON, including when it cannot be used as a filename. |
-| `folders/`, `whiteboards/`, `embeds/`, `databases/` | Discoverable hierarchy, detail records, properties and operations. Databases include available fields, views and entries. |
-
-Each `history.jsonl` line contains `version` and any available `detail`. The exporter checks both content ID and revision number. If `version.page` already contains the matching body, read it there. Otherwise a matching separate response is stored in `content`. The same rule applies to blogs and comments. Missing bodies appear in the report. The source group records available site, cloud ID, edition and commit metadata.
-
-For attachments the exporter requests each visible version separately; it never substitutes the current binary for a missing historical version. A binary available only through a current, unversioned link goes under `files/current-observed/`. The shared client streams files and follows public HTTPS CDN redirects without forwarding Atlassian credentials.
-
-**Coverage limits.** This is a live read, not a transactional snapshot or a restorable Confluence site backup. Full mode explicitly queries archived pages and trashed/deleted pages and blog posts. Drafts and personal account settings are excluded. Purged content, hidden spaces, inaccessible history and the full organization user directory may be absent. Account IDs may remain unresolved. Search indexing and concurrent edits can change which objects are found. Named app types and visible tree/reply edges supplement discovery, but cannot reveal inaccessible objects. The exporter uses the API's storage or raw body; it does not render macros, copy linked websites, capture a whiteboard canvas, or reconstruct third-party app state. Properties and permissions represent what their endpoints return at read time, not historical permissions or a calculation of effective access. Full mode also attempts embedded image links in storage bodies, including revisions. `embedded.jsonl` maps current page links to downloads. Revision and comment rows carry these links in `embedded`. Attachments referenced by name are handled by the attachment export. Binaries without an accessible download route may be missing; compare the attachment inventory and report before relying on the archive. Atlassian retired the legacy `/wiki/download/attachments` route for API-token access in November 2025; a binary reachable only that way is recorded as a gap with HTTP 410. The exporter checks the login first (`rest/api/user/current`), accepts a page URL copied from the browser by cutting it back to `/wiki`, and waits for Atlassian's `Retry-After` instead of recording rate-limited reads as gaps.
-
-**API references.** Request paths and parameters were checked against Atlassian's [Confluence Cloud v2 OpenAPI definition](https://dac-static.atlassian.com/cloud/confluence/openapi-v2.v3.json) and [v1 OpenAPI definition](https://dac-static.atlassian.com/cloud/confluence/swagger.v3.json). The exporter follows JSON `_links.next` cursors, HTTP `Link` continuations and v1 offset pagination. See [v2 pagination](https://developer.atlassian.com/cloud/confluence/rest/v2/intro/), [versions](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-version/), [comments](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-comment/), [CQL content types](https://developer.atlassian.com/cloud/confluence/cql-fields/#type) and the [v1 attachment download endpoint](https://developer.atlassian.com/cloud/confluence/rest/v1/api-group-content---attachments/).
-
-For development, local fixture tests live under the git-ignored `confluence/tests/`. If present, run `python3 -m unittest discover -s confluence/tests -v` from the repository root. They use the shared archive writer and do not require credentials or contact a tenant.
+Site URL: `https://your-site.atlassian.net/wiki`. For scoped tokens, use `https://api.atlassian.com/ex/confluence/<cloudId>/wiki`.

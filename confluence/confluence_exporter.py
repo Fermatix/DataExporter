@@ -19,7 +19,7 @@ from shared.export_index import GroupedRows, Index
 from shared.export_support import independent_reads, bounded_map
 from shared.export_run import validate_download
 from shared.service_export import read_object, ApiError, InvalidDownload, run_cli, segment
-from confluence.confluence_reads import Jobs, pages
+from confluence.confluence_reads import ATTACHMENT_PARENTS, Jobs, check_attachment, pages
 
 
 STORAGE = {"body-format": "storage"}
@@ -76,14 +76,19 @@ class Export:
                 yield item
         return self.out.rows(name + ".jsonl", read(), scope=scope)
 
-    def one(self, name, path, params=None, *, scope=None, expected_id=None):
+    def one(self, name, path, params=None, *, scope=None, expected_id=None, attachment=None):
         value = None
+        owner = None
 
         def read():
-            nonlocal value
+            nonlocal value, owner
             value = read_object(self.api, name + ".jsonl", path, params)
             if not isinstance(value, dict):
                 raise ValueError(f"{path}: expected an object")
+            if attachment is not None:
+                owner = check_attachment(attachment, value)
+                if self.jobs is not None:
+                    owner = self.jobs.add("attachments", value)
             if expected_id is not None and str(value.get("id")) != str(expected_id):
                 self.out.gap(name + ".jsonl", kind="jsonl", scope=scope, reason="Unexpected content ID")
                 value = None
@@ -95,7 +100,8 @@ class Export:
             yield value
 
         self.out.rows(name + ".jsonl", read(), scope=scope)
-        return value
+        # Preserve the raw response in the ZIP and use the known parent for downloads.
+        return {**value, **owner} if owner else value
 
     def array(self, name, path, *, scope=None):
         def read():
@@ -222,7 +228,7 @@ class Export:
     def attachment_file(self, row, name, scope, version, current):
         if self.args.quick:
             return
-        parent = next((row[k] for k in ("pageId", "blogPostId", "customContentId") if row.get(k)), None)
+        parent = next((row[k] for k in ATTACHMENT_PARENTS.values() if row.get(k)), None)
         link = row.get("downloadLink") or (row.get("_links") or {}).get("download")
         filename = segment(row.get("title") or "content")
         member = f"{name}/files/{segment(version or 'current')}/{filename}"
@@ -428,7 +434,8 @@ class Export:
             self.out.rows(name + "/detail.jsonl", get_custom(), scope=scope)
         else:
             detail = self.one(name + "/detail", route, params, scope=scope,
-                              expected_id=row["id"] if kind in ("pages", "blogposts") else None)
+                              expected_id=row["id"] if kind in ("pages", "blogposts") else None,
+                              attachment=row if attachment else None)
         if kind in ("pages", "blogposts") and detail is not None:
             if not isinstance(((detail.get("body") or {}).get("storage") or {}).get("value"), str):
                 self.out.gap(name + "/detail.jsonl", kind="jsonl", scope=scope,
@@ -449,9 +456,13 @@ class Export:
             state_params = {"status": row["status"]} if row.get("status") in ("current", "archived") else {}
             self.one(name + "/state", self.v1 + "content/" + component(row["id"]) + "/state",
                      state_params, scope=scope)
-        if kind in ("pages", "blogposts", "custom-content"):
+        if kind in ATTACHMENT_PARENTS:
+            def attachment_job(item):
+                expected = {"id": item["id"], ATTACHMENT_PARENTS[kind]: row["id"]}
+                check_attachment(expected, item)
+                self.jobs.add("attachments", {**item, **expected})
             self.many(name + "/attachments", route + "/attachments", scope=scope,
-                      visit=self.discover("attachments"))
+                      visit=attachment_job)
         if kind in TREE.values():
             self.many(name + "/direct-children", route + "/direct-children", scope=scope,
                       visit=self.tree_child)

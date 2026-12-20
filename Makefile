@@ -9,10 +9,14 @@ export PREFLIGHT ARCHIVE
 export EXPORT_DIR WORKERS QUICK REFRESH PROJECT
 
 SERVICES := jira mattermost trello confluence youtrack figma
-.PHONY: $(SERVICES) help test verify
+FULL_ALIASES := $(addsuffix -full,$(SERVICES))
+.PHONY: $(SERVICES) $(FULL_ALIASES) help test verify
+
+$(FULL_ALIASES): %-full: %
 
 help:
 	@echo "Full exports: make jira | mattermost | trello | confluence | youtrack | figma"
+	@echo "  make <service>-full is an alias for make <service> (e.g. make jira-full)"
 	@echo "  REFRESH=1    Reuse confirmed files; keep the old ZIP if core reads fail"
 	@echo "  PREFLIGHT=1  Probe access and sample sizes without writing a ZIP"
 	@echo "make verify ARCHIVE=exports/jira.zip   Offline ZIP and JSONL check"

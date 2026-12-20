@@ -138,6 +138,9 @@ class GroupedRows:
             self.db.execute("INSERT INTO records VALUES (?,?,?) ON CONFLICT(bucket,id) DO UPDATE SET data=excluded.data",
                             (bucket, key, json.dumps(row, ensure_ascii=False, separators=(",", ":"), allow_nan=False)))
 
+    def count(self, bucket):
+        return self.db.execute("SELECT COUNT(*) FROM records WHERE bucket=?", (bucket,)).fetchone()[0]
+
     def rows(self, bucket):
         # Called only by the coordinator after workers have joined.
         for data, in self.db.execute("SELECT data FROM records WHERE bucket=? ORDER BY rowid", (bucket,)):

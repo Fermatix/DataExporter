@@ -24,6 +24,7 @@ from shared.http_support import AdaptiveLimit
 from shared.export_run import export_run, retry_export, RetryGaps
 from shared.export_index import IdSet, Index
 from shared.export_guard import selection, check_selection
+from shared.export_verify import verify_replacement
 
 
 COLUMNS = ("id", "channel_id", "user_id", "root_id", "type", "create_at",
@@ -220,7 +221,7 @@ def refresh_channel(client, directory, channel, include_deleted):
     return channel, spool, state, check, deleted_error
 
 
-def build_zip(client: Client, directory: Path, target: Path, full: bool, workers: int, replacing=False) -> None:
+def build_zip(client: Client, directory: Path, target: Path, full: bool, workers: int, replacing=False) -> dict:
     formatter = csv_formatter(COLUMNS)
     channel_dir = directory / "channel"
     channel_dir.mkdir()
@@ -270,6 +271,8 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
                 if deleted_error:
                     stats["deleted_posts_access_error"] = deleted_error
                 r["groups"][channel_id] = stats
+                if id_component(channel_id) != channel_id:
+                    stats["directory"] = id_component(channel_id)
                 call_index = ChannelCalls(channel_id)
                 if inventory:
                     extra = inventory.admin_channels.pop(channel_id, {})
@@ -363,6 +366,7 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
         if checkpoint and (checkpoint.hits or checkpoint.resumed_bytes):
             r["checks"]["resume"] = checkpoint.summary()
         report.write(archive, replacing=replacing, checkpoint=checkpoint)
+    return r
 
 
 def export_archive(client: Client, output: Path, *, full: bool = False,
@@ -375,13 +379,15 @@ def export_archive(client: Client, output: Path, *, full: bool = False,
     with tempfile.TemporaryDirectory(dir=checkpoint.work if checkpoint else output.parent, prefix=".mattermost-") as tmp:
         directory = Path(tmp)
         target = directory / "archive.zip"
-        build_zip(client, directory, target, full, worker_count(workers), replacing=overwrite and os.path.lexists(output))
+        report = build_zip(client, directory, target, full, worker_count(workers),
+                           replacing=overwrite and os.path.lexists(output))
         target.chmod(0o600)
         if overwrite:
             if checkpoint:
                 checkpoint.close_archive()
                 if checkpoint.selection is not None:
                     check_selection(output, "mattermost", "full" if full else "quick", checkpoint.selection)
+            verify_replacement(target, output, checkpoint, report, getattr(client, "progress", None))
             os.replace(target, output)
         else:
             # Atomically publish without clobbering a concurrent export.

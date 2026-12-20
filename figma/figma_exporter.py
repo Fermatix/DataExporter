@@ -350,7 +350,8 @@ def export(api, out, args):
             nodes = list(render_targets(current["document"]))
             current.clear()
             if thumbnail:
-                out.file(prefix+"thumbnail", lambda target:api.external_download(thumbnail, target), scope=key)
+                out.file(prefix+"thumbnail", lambda target:api.external_download(thumbnail, target),
+                         scope=key, recoverable=(500, 502, 503, 504))
             stats["render_targets"] = len(nodes)
             for fmt in ("png", "svg", "pdf"):
                 rows("renders" if fmt == "png" else fmt + "-renders", renders(nodes, stats["version"], fmt, asset_workers))
@@ -360,7 +361,7 @@ def export(api, out, args):
             ref, url = item
             member = prefix+"fills/"+segment(ref) if url else None
             if member:
-                out.file(member, lambda t: api.external_download(url, t), scope=key)
+                out.file(member, lambda t: api.external_download(url, t), scope=key, recoverable=(500, 502, 503, 504))
                 if out.resources[member]["status"] != "saved":
                     return dict(image_ref=ref, requested_path=None, error=out.resources[member]["reason"])
             return dict(image_ref=ref, requested_path=member)
@@ -402,7 +403,8 @@ def export(api, out, args):
                         raise
                     del query["geometry"]
                     data = api.get(path, query)
-                    out.note(f"{key}: version {ver} retried without vector paths after HTTP {exc.status}.")
+                    out.gap(member + "/geometry", kind="jsonl", scope=key, status=exc.status,
+                            reason=f"Version {ver} retried without vector paths after HTTP {exc.status}")
                 if data.get("version") != ver or not isinstance(data.get("document"), dict):
                     out.gap(member, kind="jsonl", scope=key,
                             reason=f"Response missing document or does not match requested version {ver}")

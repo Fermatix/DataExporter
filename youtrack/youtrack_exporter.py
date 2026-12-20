@@ -161,12 +161,56 @@ def download_source(base_url, url):
 class Export:
     def __init__(self, api, out, catalog, quick=False):
         self.quick = quick
-        self.issue_projects = Index()
+        self.membership = {"issues": Index(), "articles": Index()}
         self.events = None
         self.api, self.out, self.catalog = api, out, catalog
 
     def available(self, template):
         return self.catalog.supports(template)
+
+    def project_objects(self, root, fields):
+        # All project readers have finished before either global collection starts.
+        def individual(key):
+            route = f"api/{root}/" + quote(key, safe="")
+            member = f"{root}.jsonl#" + segment(key)
+            def fetch():
+                row = self.api.get(route, {"fields": fields})
+                if not isinstance(row, dict) or row.get("id") != key:
+                    self.out.gap(member, kind="jsonl", scope=route, reason="Missing or mismatched object ID")
+                    return
+                yield row
+            return next(self.out.optional_rows(member, fetch(), scope=route,
+                                               extra=(500, 502, 503, 504)), None)
+
+        listed = IdSet()
+        interrupted = None
+        try:
+            for row in pages(self.api, root, fields, self.out.note):
+                key = identifier(row)
+                listed.add(key)
+                if root == "articles" and not isinstance(row.get("content"), str):
+                    detail = individual(key)
+                    if detail:
+                        row = {**row, **detail}
+                yield row
+        except ApiError as exc:
+            if exc.status not in self.out.optional:
+                raise
+            interrupted = exc
+
+        recovered = 0
+        for key in self.membership[root]:
+            if key in listed:
+                continue
+            row = individual(key)
+            if row:
+                recovered += 1
+                yield row
+        if recovered:
+            self.out.note(f"Recovered {recovered} {root} from project membership missing in the global list.")
+        if interrupted:
+            # Archive.rows records the partial search even if every known ID was recovered.
+            raise interrupted
 
     def read(self, template, path, member, visit=None):
         if not self.available(template):
@@ -178,7 +222,9 @@ class Export:
             fields = "id,$type"
 
         def rows():
-            if collection:
+            if template in self.membership:
+                records = self.project_objects(template, fields)
+            elif collection:
                 records = pages(self.api, path, fields, self.out.note)
             else:
                 record = read_object(self.api, member + ".jsonl", "api/" + path, {"fields": fields})
@@ -287,9 +333,9 @@ class Export:
                                content_sha256=(hashlib.sha256(content.encode("utf-8")).hexdigest()
                                                if isinstance(content, str) else None))
             self.out.record(directory + "/observation.jsonl", observation, scope=path)
-            if "content" not in row:
+            if not isinstance(content, str):
                 self.out.gap(directory + "/observation.jsonl", kind="jsonl", scope=path,
-                             reason="Article returned without the requested content field")
+                             reason="Article returned without readable text after individual lookup")
 
         def binary(item):
             if not self.quick:
@@ -319,9 +365,9 @@ class Export:
 
         for child in CHILDREN[root]:
             handler = {"attachments": binary, "comments": comment, "links": link}.get(child)
-            if root == PROJECTS and child == "issues":
-                def handler(issue):
-                    self.issue_projects[identifier(issue)] = key
+            if root == PROJECTS and child in self.membership:
+                def handler(item):
+                    self.membership[child][identifier(item)] = key
             self.read(template + "/" + child, path + "/" + child, directory + "/" + child, handler)
         if root in ("issues", "articles"):
             self.out.rows(directory + "/reactions.jsonl", reactions(), scope=path)
@@ -331,7 +377,7 @@ class Export:
                 self.out.gap(member, kind="file", scope=directory, reason="No usable download URL in attachment metadata")
                 self.out.note(f"{member}: no download URL in attachment metadata")
         if root == "issues" and self.available(template + "/activitiesPage"):
-            project = (row.get("project") or {}).get("id") or self.issue_projects.get(key)
+            project = (row.get("project") or {}).get("id") or self.membership["issues"].get(key)
             parent = "projects/" + segment(project) if project else "issues/unassigned"
             member = parent + "/history.jsonl"
             feed = history(self.api, path + "/activitiesPage", self.catalog.fields("ActivityItem"), ISSUE_CATEGORIES)

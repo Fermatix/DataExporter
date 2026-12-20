@@ -36,6 +36,7 @@ from jira_attachments import save_attachments
 from jira_details import enrich_issue, with_histories
 from shared.export_index import IdSet, Index
 from shared.export_guard import selection, check_selection
+from shared.export_verify import verify_replacement
 from jira_errors import ExportError, JiraHTTPError
 from jira_inventory import JiraInventory
 
@@ -795,6 +796,8 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
                         if inventory:
                             inventory.project(key, stem)
                         r["groups"][key] = dict(issues=0, files=0, file_bytes=0, comments=0, worklogs=0, histories=0)
+                        if stem != key:
+                            r["groups"][key]["directory"] = stem
                     stats = r["groups"][key]
                     if inventory and key in inventory.archived_keys:
                         stats["archived"] = True
@@ -937,7 +940,7 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
         if client.checkpoint and (client.checkpoint.hits or client.checkpoint.resumed_bytes):
             r["checks"]["resume"] = client.checkpoint.summary()
         report.write(archive, replacing=replacing, checkpoint=client.checkpoint)
-    return count
+    return count, r
 
 
 def write_single(client, jql, dest, file_format, fields, extra_fields, delimiter, workers):
@@ -990,8 +993,9 @@ def export_issues(
         dest.touch(mode=0o600)
         try:
             if file_format == "zip":
-                count = write_archive(client, jql, project, dest, Path(tmp) / "members", fields, extra_fields, delimiter, full, worker_count(workers),
-                                      replacing=overwrite and os.path.lexists(output))
+                count, report = write_archive(client, jql, project, dest, Path(tmp) / "members", fields, extra_fields,
+                                              delimiter, full, worker_count(workers),
+                                              replacing=overwrite and os.path.lexists(output))
             else:
                 count = write_single(client, jql, dest, file_format, fields, extra_fields, delimiter, worker_count(workers))
         except KeyboardInterrupt as stop:
@@ -1006,6 +1010,8 @@ def export_issues(
                 client.checkpoint.close_archive()
                 if client.checkpoint.selection is not None:
                     check_selection(output, "jira", "full" if full else "quick", client.checkpoint.selection)
+            if file_format == "zip":
+                verify_replacement(dest, output, client.checkpoint, report, client.progress)
             os.replace(dest, output)
         else:
             try:

@@ -19,14 +19,14 @@ import sys
 import tempfile
 from threading import Lock
 import time
-import unicodedata
 from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 import zlib
 
 from .export_catalog import Catalogs
-from .export_index import Index
-from .export_guard import selection, check_selection, lost_history, protect_refresh
+from .export_index import IdSet, Index
+from .export_guard import selection, check_selection, lost_history, segment
+from .export_verify import verify_replacement
 from .export_report import EXPORTER_VERSION, finalize, write_json
 from .export_support import DEFAULT_WORKERS, archive_binary, archive_options, archive_path, timestamp
 from .export_stop import pause as wait_retry
@@ -155,21 +155,6 @@ def verify_login(service, api):
     return name
 
 
-def segment(value):
-    value = str(value)
-    if re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,100}", value) and not value.endswith(".") and not re.fullmatch(
-            r"(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?", value, re.I):
-        return value
-    # Keep useful extensions and readable names, while protecting against path
-    # traversal, device names, normalization collisions and overlong ZIP names.
-    leaf = re.split(r"[/\\]", value)[-1]
-    clean = "".join(c if c.isalnum() or c in " ._-" else "_" for c in leaf).strip(" .")
-    stem, suffix = os.path.splitext(clean)
-    clipped = unicodedata.normalize("NFC", stem).encode()[:96].decode("utf-8","ignore")
-    suffix = suffix if len(suffix.encode()) <= 20 else ""
-    return "~" + hashlib.sha256(value.encode()).hexdigest()[:20] + "-" + clipped + suffix
-
-
 def _url(value):
     u = urlsplit(value)
     if (u.scheme != "https" or not u.hostname or u.username is not None or u.password is not None
@@ -224,6 +209,7 @@ class Api:
             self.base.hostname, self.base.port or 443, timeout=self.timeout, context=self.tls), workers)
         self.public_pools = OrderedDict()
         self.denied = Index()
+        self.failed_links = IdSet()
         self.retry_after = 0
         self.blocked_until = {}
         self.rate_lock = Lock()
@@ -426,15 +412,48 @@ class Api:
         parts = urlsplit(url)
         temporary = parts.hostname == "api.figma.com" and (
             parts.path.startswith("/v1/images/") or parts.path.endswith("/images"))
-        if self.checkpoint:
-            return self.checkpoint.json((url, headers), read, temporary=temporary)
-        return read()[0]
+        if not self.checkpoint:
+            return read()[0]
+        data = self.checkpoint.json((url, headers), read, temporary=temporary)
+        if self.checkpoint.retrying and self.failed_links and isinstance(data, dict):
+            self._renew_figma_links(data, path, params, headers, temporary)
+        return data
+
+    def _renew_figma_links(self, data, path, params, headers, temporary):
+        # Keep successful URLs so their binaries are reused on the recovery pass.
+        if temporary:
+            images = data.get("meta", data).get("images") or {}
+            expired = [key for key, link in images.items() if link and link in self.failed_links]
+            if not expired:
+                return
+            if urlsplit(path).path.lstrip("/").startswith("v1/images/"):
+                params = {**(params or {}), "ids": ",".join(expired)}
+        elif "document" not in data or data.get("thumbnailUrl") not in self.failed_links:
+            return
+        try:
+            fresh, _ = self._read(self._local(path, params), None, headers)
+        except ApiError:
+            # Retry the original download without losing the successful siblings.
+            return
+        if temporary:
+            links = fresh.get("meta", fresh).get("images") or {}
+            for key in expired:
+                if links.get(key):
+                    images[key] = links[key]
+        elif fresh.get("version") == data.get("version") and fresh.get("thumbnailUrl"):
+            data["thumbnailUrl"] = fresh["thumbnailUrl"]
 
     def download(self, path, target, params=None, *, headers=None):
         return self._download(self._local(path, params), target, headers, False)
 
     def external_download(self, url, target):
-        return self._download(url, target, None, True)
+        try:
+            return self._download(url, target, None, True)
+        except (ApiError, InvalidDownload) as exc:
+            if (self.base.hostname == "api.figma.com" and self.checkpoint and not self.checkpoint.retrying
+                    and getattr(exc, "status", None) in (None, 401, 403, 404, 408, 410, 500, 502, 503, 504)):
+                self.failed_links.add(url)
+            raise
 
     def _download(self, url, target, headers, external):
         return download_file(self, (url, headers, external), Path(target),
@@ -674,8 +693,6 @@ class Archive:
                 local.unlink()
             if self.checkpoint:
                 self.checkpoint.tag_objects(z)
-            if overwrite:
-                protect_refresh(output, z, self.service, self.checkpoint)
             self.catalogs.write(z, report)
             write_json(z, report)
             with z.open("report.txt", "w", force_zip64=True) as summary:
@@ -699,6 +716,7 @@ class Archive:
         if overwrite:
             if "selection" in report:
                 check_selection(output, self.service, self.mode, report["selection"])
+            verify_replacement(zpath, output, self.checkpoint, report, self.progress)
             os.replace(zpath, output)
         else:
             os.link(zpath, output)
@@ -767,10 +785,10 @@ def run_cli(service, export_fn, argv=None, configure=None, prepare=None):
                         out.optional.add(429)
                     export_fn(api, out, args)
                     allow_retry = not api.checkpoint.retrying and getattr(api, "retry_after", 0) <= time.monotonic()
-                    if allow_retry and any(
+                    if allow_retry and ((service == "figma" and getattr(api, "failed_links", None)) or any(
                         e.get("http_status") in (408, 429, 500, 502, 503, 504)
                         or e.get("reason") == "binary transfer failed" for e in out.resources.values()
-                    ):
+                    )):
                         raise RetryGaps
                     if api.checkpoint.hits or api.checkpoint.resumed_bytes:
                         out.note(api.checkpoint.summary())

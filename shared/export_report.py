@@ -13,7 +13,7 @@ _CORE = {
     "figma": r"teams/[^/]+/folders|folders/[^/]+/(?:children|files)|files/[^/]+/document",
     "confluence": r"(?:spaces-current|spaces-archived|pages|blogposts)|spaces/[^/]+/(?:pages|blogposts)|(?:pages|blogposts)/[^/]+/detail",
     "trello": r"(?:boards|workspaces)(?:\.jsonl#list)?|workspaces/[^/]+/boards|boards/[^/]+/(?:board|cards|cards\.jsonl#(?:list|[^/]+/detail))",
-    "youtrack": r"issues|projects|articles|articles/[^/]+/observation",
+    "youtrack": r"(?:issues|articles)(?:\.jsonl#[^/]+)?|projects|articles/[^/]+/observation",
 }
 
 
@@ -54,6 +54,9 @@ class Gaps(Records):
                     self.add(f"channels/{key}", state if state != "read" else recheck, critical=True)
                 if group.get("deleted_posts_access_error"):
                     self.add(f"channels/{key}/deleted", group["deleted_posts_access_error"])
+                if group.get("unmatched_call_assets"):
+                    self.add(f"channels/{key}/calls", "Missing parent call for recording or transcript",
+                             count=group["unmatched_call_assets"])
         for key, entries in report.get("unavailable", {}).items():
             for e in entries:
                 self.add(f"issues/{key}/{e['resource']}", e.get("note") or str(e["status"]), **e)

@@ -1,23 +1,14 @@
-# Jira exporter
+# Jira
 
-When exporting all projects, Jira Cloud's project list is checked against the server's `total` when supplied. Repeated project IDs, inconsistent totals and broken page links trigger a fresh read. A persistent mismatch prevents publication.
+From the [repository root](../README.md):
 
-1. From the repository root, run `make jira`. Enter your Jira HTTPS address. A page URL copied from the browser works too: the page part, such as `/browse/KEY-1` or `/jira/software/projects/KEY/boards/1`, is dropped automatically, while a Server / Data Center context path like `https://jira.example/jira` is kept. If Jira answers with an HTTP error, the message names the requested URL so you can see which address was used. For Cloud use your email and API token; for Server / Data Center with a personal access token, leave the login blank and enter the token.
-2. Open `exports/jira.zip`. Read `report.txt`, then open `issues.csv` in Excel or read `issues.jsonl` for all issue fields returned by search. Look under `projects/` for the same formats per project, including empty projects. In JSONL, each downloaded attachment has an `archivePath`.
-3. To replace the archive, run `make jira REFRESH=1`. If you stop a run with Ctrl+C after at least one issue was read, what was read so far is kept as `exports/jira.partial.zip` (or `jira-quick.partial.zip`); its `report.txt` starts with an INTERRUPTED block listing the projects that were completely read and the one that was cut off. Repeat the command to resume. Full mode processes up to eight issues concurrently. Quick mode reads up to eight projects concurrently when exporting all projects; set `WORKERS=1` for serial reads or choose up to 8. For issues only, use `make jira QUICK=1` or `make jira QUICK=1 REFRESH=1` (`exports/jira-quick.zip`). For one project use `make jira PROJECT=TEAM` (`exports/jira-TEAM.zip`). A custom `--jql` gets its own `jira-jql-<hash>.zip`. Add CSV columns with `--extra-fields customfield_10016,customfield_10020`. Run `python3 jira/jira_exporter.py --help` for all filters.
+```sh
+make jira               # All accessible projects → exports/jira.zip
+make jira PROJECT=TEAM  # One project → exports/jira-TEAM.zip
+make jira QUICK=1       # Skip file downloads and extended history
+make jira REFRESH=1     # Update exports/jira.zip
+```
 
-Full mode downloads visible comment, worklog and change-history pages and attachment files. Jira Cloud requests change histories in batches (normally 100 issues) and falls back to individual reads for missing or invalid results and unsupported endpoints. On Server / Data Center: Jira 11 disables Basic authentication by default, so use a Personal Access Token (Jira 8.14+); attachments need Jira 8.17+ for token access, otherwise the login redirect is recorded as a gap; attachment links are re-rooted on the address you typed when Jira's Base URL differs (reverse proxy); projects with more issues than the search window (10,000 by default on Jira 11+) are read in issue-id order instead of by offset. ID pagination must match the initial server total and is included in the independent ID comparison.
+Enter your Jira URL. For Cloud, enter your email and API token. For Server or Data Center with a personal access token, leave the login blank.
 
-**Full archive layout.** `issues.csv` and `issues.jsonl` contain current issues across all selected projects. The same files under `projects/<key>/` cover one project. Comments and worklogs stay in `fields`. Join these project files on `id` or `key`:
-
-- `history.jsonl`: one row per issue with the original `changelog`, including `histories` when returned.
-- `issue-details.jsonl`: one row per issue with available `watchers`, `votes`, `remoteLinks`, `properties`, `sprintChanges` and Service Management data in `service` (request, SLA, approvals, participants, comments, attachment metadata, statuses and transitions).
-- `details.json`, `components.jsonl`, `versions.jsonl`, roles, statuses, boards and field metadata describe the project itself. `versions.jsonl` lists releases, not issue changes.
-
-Unfiltered full exports include `projects.jsonl`, `archived-projects.jsonl` when available, and `site/` for global catalogs. Board, dashboard, filter and sprint details live in `boards/`, `dashboards/`, `filters/` and `sprints/`. A project or JQL filter limits discovery.
-
-The full report compares saved issue IDs with a second search and attachment sizes with Jira metadata. Access denials and unsupported collections are listed in `report.json`. Jira may hide objects without reporting them. Full mode also tries an issue search for each archived project it discovers. Jira can exclude archived issues even when both searches agree. Neither mode is a snapshot or a backup of Jira configuration, app data or Assets.
-
-An unfiltered full run discovers service desks, queues, customers, organizations and request types under `service/`. For Cloud Assets use `JIRA_CLOUD_ID` and credentials with workspace access to include schemas, object types and objects with attributes. AQL uses read-only POST searches. Unsupported or denied resources appear in the report.
-
-An unfiltered full export also requests the available Jira audit records under `site/audit.jsonl`; this can require administrator access. The issue changelog and audit records do not contain historical knowledge-base page bodies. For a Jira Service Management portal linked to Confluence Cloud, also run `make confluence` against its Confluence site.
+Environment: `JIRA_URL`, `JIRA_EMAIL`, `JIRA_TOKEN`. For scoped Cloud tokens, also set `JIRA_CLOUD_ID`.

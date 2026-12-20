@@ -1,7 +1,6 @@
 """Reporting and bounded I/O concurrency shared by both command-line exporters."""
 from __future__ import annotations
 
-from collections import deque
 from contextvars import copy_context
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
@@ -18,7 +17,6 @@ from .export_catalog import Catalogs
 from .export_run import check_space
 from .export_stop import check_stop
 from .export_report import EXPORTER_VERSION, finalize, write_json
-from .export_guard import protect_refresh
 
 
 DEFAULT_WORKERS = 8
@@ -86,19 +84,39 @@ def archive_path(args, name):
     return Path(os.environ.get("EXPORT_DIR") or "exports") / f"{name}{suffix}.zip"
 
 
-def bounded_map(pool, fn, items, window):
-    """Share a child pool without unbounded futures or losing read tracking."""
+def bounded_map(pool, fn, items, window, *, lookahead=None):
+    """Refill free slots on completion; emit in order with bounded read-ahead."""
     if pool is None:
         yield from map(fn, items)
         return
-    pending = deque()
+    # Historical documents can be very large. Only allow one extra window
+    # behind a slow read unless a caller explicitly requests more buffering.
+    limit = lookahead or window * 2
+    source = iter(items)
+    pending, ready = {}, {}
+    submitted = emitted = 0
+    exhausted = False
     try:
-        for item in items:
-            pending.append(pool.submit(copy_context().run, fn, item))
-            if len(pending) >= window:
-                yield pending.popleft().result()
-        while pending:
-            yield pending.popleft().result()
+        while True:
+            check_stop()
+            while not exhausted and len(pending) < window and submitted - emitted < limit:
+                try:
+                    item = next(source)
+                except StopIteration:
+                    exhausted = True
+                    break
+                pending[pool.submit(copy_context().run, fn, item)] = submitted
+                submitted += 1
+            if emitted in ready:
+                yield ready.pop(emitted).result()
+                emitted += 1
+            elif pending:
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    ready[pending.pop(future)] = future
+                del done, future
+            else:
+                break
     finally:
         if pending:
             for task in pending:
@@ -129,37 +147,11 @@ def prefetch(function, items, workers):
         yield map(function, items)
         return
     pool = ThreadPoolExecutor(max_workers=workers)
-    source = iter(items)
-
-    def results():
-        # Refill a freed slot even while an earlier job is still running.
-        # Keep serial ZIP/manifest order and cap completed lookahead.
-        pending, ready = {}, {}
-        submitted = emitted = 0
-        exhausted = False
-        while True:
-            check_stop()
-            while not exhausted and len(pending) < workers and submitted - emitted < workers * 8:
-                try:
-                    item = next(source)
-                except StopIteration:
-                    exhausted = True
-                    break
-                pending[pool.submit(function, item)] = submitted
-                submitted += 1
-            if emitted in ready:
-                result = ready.pop(emitted).result()
-                emitted += 1
-                yield result
-            elif pending:
-                done, _ = wait(pending, return_when=FIRST_COMPLETED)
-                for future in done:
-                    ready[pending.pop(future)] = future
-            else:
-                return
+    results = bounded_map(pool, function, items, workers, lookahead=workers * 8)
     try:
-        yield results()
+        yield results
     finally:
+        results.close()
         pool.shutdown(wait=True, cancel_futures=True)
 
 
@@ -207,9 +199,6 @@ class Report:
         }
         d["findings"] = {key: n for key, n in discrepancies.items() if n}
         finalize(d, replacing, checkpoint)
-        if replacing and checkpoint and not d.get("interrupted"):
-            checkpoint.close_archive()
-            protect_refresh(checkpoint.prior_output, archive, d["source"], checkpoint)
         self.catalogs.write(archive, d)
         write_json(archive, d)
         lines = [f'{d["source"]} export ({d["mode"]})', f'DataExporter {EXPORTER_VERSION}', f'Outcome: {d["outcome"]}', f'Scope: {d["scope"]}',
