@@ -308,6 +308,7 @@ def verify(path, *, previous=None, checkpoint=None, prepared=None, progress=None
                     if not isinstance(data, dict):
                         if protected:
                             raise ValueError(f"{name}:{i}: expected an object")
+                        del data, line
                         continue
                     if protected:
                         for identity in identities(source, name, data, mode == "full",
@@ -341,6 +342,8 @@ def verify(path, *, previous=None, checkpoint=None, prepared=None, progress=None
                     if source == "figma" and name.endswith(("renders.jsonl", "/fills.jsonl")):
                         if data.get("requested_path") and not data.get("error"):
                             archive.getinfo(data["requested_path"])
+                    # A single Figma revision can occupy hundreds of MiB once parsed.
+                    del data, line
         if links:
             links.check(totals, archive)
             if not report.get("catalogs"):

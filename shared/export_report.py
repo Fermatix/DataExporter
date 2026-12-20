@@ -1,4 +1,5 @@
 """Common coverage fields and the publication policy for all six exporters."""
+from collections import Counter
 from io import TextIOWrapper
 import json
 import re
@@ -27,14 +28,32 @@ class Gaps(Records):
             self.blocker = f"{path}: {reason}"
         self.append(dict(path=path, reason=reason, critical=critical, **details))
 
-    def collect(self, report):
-        source = report["source"].lower()
-        for path, entry in report.get("resources", {}).items():
+    def collect_resources(self, report, source):
+        # Disk-backed entries are decoded just once for counts and gaps.
+        outcomes = Counter()
+        records = files = size = 0
+        for path, entry in report["resources"].items():
+            outcomes[entry["status"]] += 1
+            if entry["kind"] == "jsonl":
+                records += entry["count"]
+            elif entry["kind"] == "file":
+                files += entry["count"]
+            size += entry.get("bytes", 0)
             if entry["status"] in ("read", "saved"):
                 continue
             critical = bool(re.fullmatch(_CORE.get(source, r"(?!)"), path.removesuffix(".jsonl")))
             self.add(path, entry.get("reason") or entry["status"], critical=critical,
                      status=entry["status"], http_status=entry.get("http_status"))
+        if not any(outcomes[state] for state in ("read", "saved", "partial")):
+            failures = dict(Counter(e.get("http_status", e["status"]) for e in report["resources"].values()))
+            raise ValueError(f"No requested resource could be read ({failures}); existing archive preserved.")
+        report["counts"] = dict(records=records, files=files, file_bytes=size)
+        report["resource_outcomes"] = outcomes
+
+    def collect(self, report):
+        source = report["source"].lower()
+        if "resources" in report:
+            self.collect_resources(report, source)
         if source == "figma":
             for key, group in report["groups"].items():
                 for kind in ("null_renders", "failed_renders", "unverified_renders"):

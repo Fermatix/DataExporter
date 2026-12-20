@@ -2,7 +2,6 @@
 """Read visible Confluence Cloud data using the v2 and supported v1 REST APIs."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from html.parser import HTMLParser
 from hashlib import sha256
@@ -16,7 +15,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 # The root Makefile executes this file directly.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from shared.export_index import GroupedRows, Index
-from shared.export_support import independent_reads, bounded_map
+from shared.export_support import WorkPool, independent_reads, bounded_map
 from shared.export_run import validate_download
 from shared.service_export import read_object, ApiError, InvalidDownload, run_cli, segment
 from confluence.confluence_reads import ATTACHMENT_PARENTS, Jobs, check_attachment, pages
@@ -139,21 +138,27 @@ class Export:
             self.many(f"{name}/templates/{kind}", self.v1 + "template/" + kind, params,
                       offset=True, scope=scope)
 
-    def inventory(self):
-        for kind, params in [
-            ("pages", STORAGE), ("blogposts", STORAGE), ("attachments", {}),
-            ("tasks", {**STORAGE, "include-blank-tasks": "true"}), ("labels", {}),
-        ]:
-            self.many(kind, self.v2 + kind, params,
-                      visit=None if kind in ("labels", "tasks") else self.discover(kind))
-        if not self.args.quick:
-            for kind in ("pages", "blogposts"):
-                for status in (("archived", "trashed", "deleted") if kind == "pages" else ("trashed", "deleted")):
-                    self.many(f"{kind}-{status}", self.v2 + kind, {**STORAGE, "status": status},
-                              visit=self.discover(kind))
-        for status in ("current", "archived"):
-            self.many("spaces-" + status, self.v2 + "spaces", {**SPACE, "status": status},
-                      visit=self.discover("spaces"))
+    def inventory(self, pool):
+        # Keep each content type's current listing ahead of archived/deleted
+        # variants. The first discovery supplies the status for detail reads.
+        def discover(kind):
+            if kind == "spaces":
+                for status in ("current", "archived"):
+                    self.many("spaces-" + status, self.v2 + "spaces", {**SPACE, "status": status},
+                              visit=self.discover("spaces"))
+            elif kind in COMMENTS:
+                self.comment_list(kind, self.v2 + kind)
+            elif kind == "groups":
+                self.many("site/groups", self.v1 + "group", offset=True, visit=self.discover("groups"))
+            else:
+                self.many(kind, self.v2 + kind, STORAGE if kind in TEXT else {}, visit=self.discover(kind))
+                if kind in ("pages", "blogposts") and not self.args.quick:
+                    for status in (("archived", "trashed", "deleted") if kind == "pages" else ("trashed", "deleted")):
+                        self.many(f"{kind}-{status}", self.v2 + kind, {**STORAGE, "status": status},
+                                  visit=self.discover(kind))
+
+        for _ in pool.ordered(discover, ("pages", "blogposts", "attachments", "spaces", *COMMENTS, "groups")):
+            pass
         self.many("other-content", self.v1 + "search", {
             "cql": "type NOT IN (page, blogpost, attachment, comment)",
             "includeArchivedSpaces": "true",
@@ -161,9 +166,12 @@ class Export:
         for key in dict.fromkeys(self.args.custom_content_type):
             self.many("custom/" + segment(key), self.v2 + "custom-content", {"type": key},
                       visit=self.discover("custom-content"))
-        for kind in COMMENTS:
-            self.comment_list(kind, self.v2 + kind)
-        self.many("site/groups", self.v1 + "group", offset=True, visit=self.discover("groups"))
+        mode = self.one("site/space-role-mode", self.v2 + "space-role-mode")
+        self.roles = bool(mode and mode.get("mode") in ("ROLES", "ROLES_TRANSITION"))
+
+    def site(self):
+        self.many("tasks", self.v2 + "tasks", {**STORAGE, "include-blank-tasks": "true"})
+        self.many("labels", self.v2 + "labels", {})
         self.many("site/audit", self.v1 + "audit", offset=True)
         for path in ("settings/systemInfo", "settings/lookandfeel", "audit/retention"):
             data = self.one("site/" + path, self.v1 + path)
@@ -173,8 +181,6 @@ class Export:
                     **{k: (data or {}).get(k) for k in ("cloudId", "commitHash", "edition")},
                 }
         self.templates("site")
-        mode = self.one("site/space-role-mode", self.v2 + "space-role-mode")
-        self.roles = bool(mode and mode.get("mode") in ("ROLES", "ROLES_TRANSITION"))
         if self.roles:
             for path in ("space-roles", "space-permissions"):
                 self.many("site/" + path, self.v2 + path)
@@ -261,10 +267,10 @@ class Export:
             self.out.gap(member, kind="file", scope=scope, reason=f"No version-specific download route for {version}")
         else:
             with validate_download(validate):
-                self.out.file(member, fetch, scope=scope)
+                self.out.file(member, fetch, scope=scope, direct=True)
         if current and link and not matching_link and self.out.resources[member]["status"] == "unavailable":
             # Keep bytes still obtainable from the live link without labelling them as revision N.
-            self.out.file(f"{name}/files/current-observed/{filename}", lambda t: self.file_link(link, t), scope=scope)
+            self.out.file(f"{name}/files/current-observed/{filename}", lambda t: self.file_link(link, t), scope=scope, direct=True)
 
     def embedded(self, detail, name, scope, *, inline=False):
         if self.args.quick:
@@ -613,14 +619,16 @@ def export_fn(api, out, args):
         out.progress.phase("known content")
     with (closing(Jobs(out.tmp / "confluence-jobs.sqlite", out.progress)) as jobs,
           closing(GroupedRows()) as comments, closing(GroupedRows()) as revisions,
-          ThreadPoolExecutor(max_workers=args.workers) as pool):
+          WorkPool(args.workers) as pool):
         export = Export(api, out, args, jobs)
         export.comment_rows, export.comment_versions = comments, revisions
         export.revision_pool = pool if args.workers > 1 else None
-        export.inventory()
-        for _ in independent_reads(export.process, jobs.take, args.workers):
+        export.inventory(pool)
+        site = pool.submit(export.site)
+        for _ in independent_reads(export.process, jobs.take, pool):
             if out.progress:
                 out.progress.advance(steps=1)
+        site.result()
         export.publish_comments()
 
 

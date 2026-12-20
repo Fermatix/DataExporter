@@ -487,6 +487,7 @@ def protect_refresh(output, new, service, checkpoint, *, retained=None, full=Tru
                                     if identity[0] == "geometry":
                                         fail(f"Changed or missing {identity[3]} for {identity[1]} version {identity[2]}")
                                     fail(f"Missing previously saved record in {path}: {identity}")
+                            del row, line
             saved = IdSet()
             for path in new.NameToInfo:
                 if key := binary_key(service, path):

@@ -21,7 +21,7 @@ from urllib.parse import quote, unquote, urlsplit
 from urllib.request import Request
 
 from shared.export_stop import pause
-from shared.export_run import download_file
+from shared.export_run import archive_only, download_file
 from jira_errors import ExportError, JiraHTTPError
 
 if TYPE_CHECKING:
@@ -201,8 +201,9 @@ def save_attachments(client: JiraClient, issue: dict[str, Any], staging: Path, s
                 item, identifier, size, url, path = job
                 gap = None
                 try:
-                    download_file(client, (identifier, size), path,
-                                  lambda transfer: _download(client, url, transfer), size)
+                    with archive_only():
+                        download_file(client, (identifier, size), path,
+                                      lambda transfer: _download(client, url, transfer), size)
                     cleanup.callback(path.unlink, missing_ok=True)
                 except JiraHTTPError as exc:
                     login_wall = exc.status == 401 or 300 <= exc.status < 400

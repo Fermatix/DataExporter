@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from contextvars import copy_context
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 import csv
 from datetime import datetime, timezone
@@ -11,15 +11,48 @@ import os
 from pathlib import Path
 from shutil import copyfileobj
 import sys
-from zipfile import ZIP_STORED, ZipInfo
+import tempfile
+from threading import Lock, local
+import weakref
+from zipfile import BadZipFile, ZIP_STORED, ZipInfo
 
 from .export_catalog import Catalogs
-from .export_run import check_space
+from .export_run import check_space, RetryPrior
 from .export_stop import check_stop
 from .export_report import EXPORTER_VERSION, finalize, write_json
 
 
 DEFAULT_WORKERS = 8
+
+
+class StagedMembers:
+    """Collect one job’s ZIP members in a single bounded spool for the ordered writer."""
+    def __init__(self):
+        self.data = tempfile.SpooledTemporaryFile(max_size=128 * 1024)
+        # A failed page or Ctrl+C can abandon a prepared result before publish().
+        weakref.finalize(self, self.data.close)
+        self.members = []
+
+    @contextmanager
+    def open(self, name, mode, *, force_zip64):
+        start = self.data.tell()
+        try:
+            yield self.data
+        finally:
+            # Even a denied later page must keep the rows already read.
+            self.members.append((name, start, self.data.tell()))
+
+    def writestr(self, name, data):
+        with self.open(name, "w", force_zip64=True) as out:
+            out.write(data)
+
+    def copy_to(self, archive, rename=None):
+        with self.data:
+            for name, start, end in self.members:
+                self.data.seek(start)
+                with archive.open(rename(name) if rename else name, "w", force_zip64=True) as out:
+                    while self.data.tell() < end:
+                        out.write(self.data.read(min(end - self.data.tell(), 256 * 1024)))
 
 
 class _CsvLine:
@@ -35,6 +68,23 @@ def csv_formatter(columns, *, delimiter=","):
 
 def archive_binary(archive, local, name, checkpoint=None):
     """Skip redundant DEFLATE work for already compressed media, even without extensions."""
+    if checkpoint and (direct := checkpoint.deferred.pop(str(local), None)):
+        member, key, url, tag = direct
+        old = checkpoint.prior.getinfo(member)
+        check_space(local.parent, old.file_size)
+        info = ZipInfo(name, old.date_time)
+        info.file_size = old.file_size
+        info.extra = checkpoint.extra(key, url, tag)
+        try:
+            with checkpoint.prior.open(old) as source, archive.open(info, "w") as target:
+                while chunk := source.read(256 * 1024):
+                    check_stop()
+                    target.write(chunk)
+        except (BadZipFile, EOFError):
+            raise RetryPrior from None
+        if info.file_size != old.file_size or info.CRC != old.CRC:
+            raise RetryPrior
+        return
     with local.open("rb") as source:
         header = source.read(12)
         compressed = (header.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a", b"OggS", b"\x1aE\xdf\xa3",
@@ -105,8 +155,16 @@ def bounded_map(pool, fn, items, window, *, lookahead=None):
                 except StopIteration:
                     exhausted = True
                     break
-                pending[pool.submit(copy_context().run, fn, item)] = submitted
+                job = pool.submit(copy_context().run, fn, item)
+                pending[job] = submitted
                 submitted += 1
+                # A saturated WorkPool may have run this job inline. Drain it
+                # before building another potentially large historical document.
+                if isinstance(pool, WorkPool) and job.done():
+                    ready[pending.pop(job)] = job
+                    del job
+                    break
+                del job
             if emitted in ready:
                 yield ready.pop(emitted).result()
                 emitted += 1
@@ -124,19 +182,61 @@ def bounded_map(pool, fn, items, window, *, lookahead=None):
             wait(pending)
 
 
-def independent_reads(function, take, workers):
+class WorkPool(ThreadPoolExecutor):
+    """Lend idle threads to nested jobs without queuing a child behind its parent."""
+
+    def __init__(self, workers):
+        super().__init__(max_workers=workers)
+        self.workers = workers
+        self.busy = 0
+        self.lock = Lock()
+        self.thread = local()
+
+    def submit(self, fn, /, *args, **kwargs):
+        def run():
+            self.thread.worker = True
+            return fn(*args, **kwargs)
+
+        # The producer may queue ahead. Count *queued* jobs as well as running
+        # ones so that a parent only waits on a child with a reserved thread.
+        with self.lock:
+            if self.busy < self.workers or not getattr(self.thread, "worker", False):
+                job = super().submit(run)
+                self.busy += 1
+            else:
+                job = None
+        if job is not None:
+            job.add_done_callback(self._release)
+            return job
+        check_stop()
+        ready = Future()
+        try:
+            ready.set_result(fn(*args, **kwargs))
+        except Exception as exc:
+            ready.set_exception(exc)
+        return ready
+
+    def _release(self, job):
+        with self.lock:
+            self.busy -= 1
+
+    def ordered(self, fn, items, *, window=None):
+        n = window or self.workers
+        return bounded_map(self if n > 1 else None, fn, items, n, lookahead=n)
+
+
+def independent_reads(function, take, pool):
     """Keep independent reads bounded. Completed jobs may discover more work."""
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        pending = set()
-        while True:
-            check_stop()
-            batch = take(2 * workers - len(pending))
-            pending.update(pool.submit(function, item) for item in batch)
-            if not pending:
-                return
-            done, pending = wait(pending, return_when=FIRST_COMPLETED)
-            for future in done:
-                yield future.result()
+    pending = set()
+    while True:
+        check_stop()
+        batch = take(2 * pool.workers - len(pending))
+        pending.update(pool.submit(function, item) for item in batch)
+        if not pending:
+            return
+        done, pending = wait(pending, return_when=FIRST_COMPLETED)
+        for future in done:
+            yield future.result()
 
 
 @contextmanager

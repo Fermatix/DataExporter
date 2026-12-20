@@ -388,19 +388,25 @@ class JiraInventory:
             if self.cloud:
                 self._rows(f"{base}/gadgets.jsonl", self._wrapped(f"{path}/{id_}/gadget", "gadgets"))
 
-    def _boards(self, root, key=None):
+    def _boards(self, root, key=None, *, defer=False):
         path = "/rest/agile/1.0/board"
         refs = []
         params = {"projectKeyOrId": key} if key else {}
         def remember(board):
             refs.append((_numeric_id(board["id"]), board.get("type")))
         self._rows(f"{root}/boards.jsonl", self._pages(path, **params), visit=remember)
+        if defer:
+            return refs
+        self.board_details(refs)
+
+    def board_details(self, refs):
+        # Shared boards, filters and sprints are deduplicated by the archive writer.
         for board, kind in refs:
             base = f"boards/{board}"
             config = f"{base}/configuration.json"
             if config in self.coverage:
                 continue
-            url = f"{path}/{board}"
+            url = f"/rest/agile/1.0/board/{board}"
             data = self._object(config, f"{url}/configuration")
             # On DC, a board may disclose a useful filter outside favourites.
             ref = data.get("filter") if data else None
@@ -452,7 +458,7 @@ class JiraInventory:
                                  dc_meta=not self.cloud, field="fieldId")
             self._rows(f"{root}/create-fields/{type_id}.jsonl", fields, optional_status=optional)
 
-    def project(self, key, directory=None):
+    def project(self, key, directory=None, *, defer_boards=False):
         """Project metadata and boards returned by Jira for this project only."""
         key = _segment(key)
         root = f"projects/{directory or key}"
@@ -485,7 +491,7 @@ class JiraInventory:
             self._children(f"{root}/role-details.jsonl", roles.items(), details_for_role, optional_status=ROLE_OPTIONAL)
         self._create_fields(root, key)
         self._properties(root, path)
-        self._boards(root, key)
+        return self._boards(root, key, defer=defer_boards)
 
     def _children(self, name, pairs, fetch, optional_status=(403, 404)):
         """Keep accessible siblings after a denied or malformed individual child."""

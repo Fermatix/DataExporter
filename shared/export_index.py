@@ -56,6 +56,12 @@ class Index(MutableMapping):
             else:
                 self.db.execute("UPDATE entries SET value=? WHERE key=?", (data, key))
 
+    def __contains__(self, key):
+        with self.lock:
+            if self.db is None:
+                return key in self.small
+            return self.db.execute("SELECT 1 FROM entries WHERE key=?", (key,)).fetchone() is not None
+
     def __getitem__(self, key):
         with self.lock:
             if self.db is None:
@@ -84,8 +90,11 @@ class Index(MutableMapping):
                 yield key, self._decode(raw)
 
     def __iter__(self):
-        for key, _ in self.items():
-            yield key
+        if self.db is None:
+            yield from self.small
+        else:
+            for key, in self.db.execute("SELECT key FROM entries ORDER BY rowid"):
+                yield key
 
     def values(self):
         for _, value in self.items():
@@ -98,7 +107,11 @@ class Index(MutableMapping):
 
 class IdSet(Index):
     def add(self, key):
-        self[key] = None
+        with self.lock:
+            if self.db is None:
+                self[key] = None
+            else:
+                self.size += self.db.execute("INSERT OR IGNORE INTO entries VALUES (?, 'jnull')", (key,)).rowcount
 
     def remove(self, key):
         del self[key]

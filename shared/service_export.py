@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 import base64
-from collections import Counter, OrderedDict
+from collections import OrderedDict
 from contextlib import ExitStack, closing, contextmanager
 from email.utils import parsedate_to_datetime
 import hashlib
@@ -30,7 +30,7 @@ from .export_verify import verify_replacement
 from .export_report import EXPORTER_VERSION, finalize, write_json
 from .export_support import DEFAULT_WORKERS, archive_binary, archive_options, archive_path, timestamp
 from .export_stop import pause as wait_retry
-from .export_run import checked_pages, download_file, export_run, retry_export, RetryGaps, history_reads
+from .export_run import archive_only, checked_pages, download_file, export_run, retry_export, RetryGaps, history_reads
 from .http_support import AdaptiveLimit, ConnectionPool, error_preview, json_response, request_settings
 
 
@@ -460,6 +460,54 @@ class Api:
                              lambda transfer: self._read(url, transfer, headers, external))
 
 
+def _write_design(row, stream):
+    """Use the fast JSON encoder per bounded subtree, never for a whole large design."""
+    options = dict(ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+    def fits(value):
+        # Bound both many small geometry objects and long text/path values.
+        budget = 256 * 1024
+        pending = [value]
+        while pending:
+            item = pending.pop()
+            if isinstance(item, (dict, list)):
+                budget -= 32 * len(item)
+                if budget < 0:
+                    return False
+                if isinstance(item, dict):
+                    pending.extend(item.values())
+                    pending.extend(item)
+                else:
+                    pending.extend(item)
+            elif isinstance(item, str):
+                budget -= len(item)
+                if budget < 0:
+                    return False
+        return True
+
+    def write(value):
+        if not isinstance(value, (dict, list)) or fits(value):
+            stream.write(json.dumps(value, **options))
+        elif isinstance(value, list):
+            stream.write("[")
+            for i, child in enumerate(value):
+                if i:
+                    stream.write(",")
+                write(child)
+            stream.write("]")
+        else:
+            stream.write("{")
+            for i, (key, child) in enumerate(value.items()):
+                if i:
+                    stream.write(",")
+                stream.write(json.dumps(key, **options))
+                stream.write(":")
+                write(child)
+            stream.write("}")
+
+    write(row)
+
+
 class _SmallRows:
     """Stage small JSONL members in one append-only file, flushing in batches."""
     def __init__(self, path):
@@ -571,8 +619,8 @@ class Archive:
                         f.write(small.decode("utf-8"))
                         small.clear()
                     if document:
-                        # Keep large design trees streaming instead of allocating a second copy.
-                        json.dump(row, f, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+                        _write_design(row, f)
+                        del row
                     else:
                         f.write(line)
                         del line
@@ -614,10 +662,11 @@ class Archive:
                 for line in f:
                     yield json.loads(line)
 
-    def file(self, path, fetch, *, scope=None, retry=False, recoverable=()):
+    def file(self, path, fetch, *, scope=None, retry=False, recoverable=(), direct=False):
         entry, local = self._begin(path, scope, "file", retry)
         try:
-            n = fetch(local)
+            with archive_only(direct):
+                n = fetch(local)
         except InvalidDownload as exc:
             entry.update(status="unavailable", reason=str(exc))
             self._end(path)
@@ -628,7 +677,10 @@ class Archive:
                 raise
             self._end(path)
             return 0
-        size = local.stat().st_size
+        if self.checkpoint and (prior := self.checkpoint.deferred.get(str(local))):
+            size = self.checkpoint.prior.getinfo(prior[0]).file_size
+        else:
+            size = local.stat().st_size
         if n is not None and n != size:
             raise ValueError("Downloaded file size mismatch.")
         self.paths[path] = local
@@ -641,21 +693,14 @@ class Archive:
     def finish(self, output, overwrite, *, allow_retry=False):
         if self.active:
             raise ValueError("Unfinished archive resources; existing archive preserved.")
-        if self.checkpoint:
+        if self.checkpoint and not self.checkpoint.deferred:
             # Downloads are done. Release the old ZIP's directory before building the new one.
             self.checkpoint.close_archive()
-        if not any(e["status"] in ("read","saved","partial") for e in self.resources.values()):
-            outcomes = dict(Counter(e.get("http_status",e["status"]) for e in self.resources.values()))
-            raise ValueError(f"No requested resource could be read ({outcomes}); existing archive preserved.")
-        counts = Counter(e["status"] for e in self.resources.values())
         report = dict(source=self.service, mode=self.mode, scope="Visible resources for this account and selection",
                       checks={"independent_recheck": "not_available"},
                       not_verified=["Live API pagination is not a snapshot. Hidden data has no independent total."],
                       workers=self.workers, started_utc=self.started, finished_utc=timestamp(),
-                      counts=dict(records=sum(e["count"] for e in self.resources.values() if e["kind"]=="jsonl"),
-                                  files=sum(e["count"] for e in self.resources.values() if e["kind"]=="file"),
-                                  file_bytes=sum(e.get("bytes",0) for e in self.resources.values())),
-                      resource_outcomes=counts, groups=self.groups, resources=self.resources, notes=self.notes)
+                      groups=self.groups, resources=self.resources, notes=self.notes)
         finalize(report, overwrite and os.path.lexists(output), self.checkpoint)
         self.small.flush()
         if overwrite and output.is_file() and self.service in ("confluence", "youtrack"):
@@ -690,8 +735,9 @@ class Archive:
                     self.catalogs.file(name, self.resources[name]["scope"])
                 else:
                     z.write(local, name)
-                local.unlink()
+                local.unlink(missing_ok=True)
             if self.checkpoint:
+                self.checkpoint.close_archive()
                 self.checkpoint.tag_objects(z)
             self.catalogs.write(z, report)
             write_json(z, report)
@@ -702,7 +748,7 @@ class Archive:
                 line(f"Outcome: {report['outcome']}")
                 line(f"DataExporter {EXPORTER_VERSION}")
                 line(f"Saved: {report['counts']}")
-                line(f"Resources: {dict(counts)}")
+                line(f"Resources: {dict(report['resource_outcomes'])}")
                 line("Groups:")
                 for key, group in self.groups.items():
                     line(f"  {key}: {group}")

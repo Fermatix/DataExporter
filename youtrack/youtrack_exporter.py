@@ -5,13 +5,14 @@ from __future__ import annotations
 import hashlib
 from contextlib import closing
 import sys
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, wait
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from shared.export_index import GroupedRows, IdSet, Index
 from shared.export_run import checked_pages, validate_download
+from shared.export_support import WorkPool
 from shared.service_export import read_object, ApiError, run_cli, segment
 if __package__:
     from .yt_schema import Catalog
@@ -161,6 +162,7 @@ def download_source(base_url, url):
 class Export:
     def __init__(self, api, out, catalog, quick=False):
         self.quick = quick
+        self.pool = None
         self.membership = {"issues": Index(), "articles": Index()}
         self.events = None
         self.api, self.out, self.catalog = api, out, catalog
@@ -310,7 +312,7 @@ class Export:
                 return
             urls.add(url)
         # A later comment can supply a different signed URL for this attachment.
-        self.out.file(member, fetch, scope=directory, retry=True, recoverable=(500, 502, 503, 504))
+        self.out.file(member, fetch, scope=directory, retry=True, direct=True, recoverable=(500, 502, 503, 504))
         if self.out.resources[member]["status"] == "saved":
             saved.add(key)
 
@@ -352,11 +354,17 @@ class Export:
             if not self.available(template_path):
                 return
             fields, _ = self.catalog.response(template_path)
-            for cid in comments:
+            def fetch(cid):
                 route = path + "/comments/" + quote(cid, safe="") + "/reactions"
                 feed = pages(self.api, route, fields, self.out.note)
                 for reaction in self.out.optional_rows(directory + "/reactions.jsonl#" + segment(cid), feed, scope=route):
                     yield dict(reaction, comment_id=cid)
+            if self.pool is None:
+                for cid in comments:
+                    yield from fetch(cid)
+            else:
+                for batch in self.pool.ordered(lambda cid: list(fetch(cid)), comments):
+                    yield from batch
 
         def link(item):
             lid = identifier(item)
@@ -421,10 +429,12 @@ def export_fn(api, out, args):
              "See the YouTrack README for omitted resources and embedded collection limits.")
 
     # The producer pages inventories. Workers handle independent parents; no
-    # worker waits on another worker. Bound outstanding jobs and live records.
+    # child job queues behind a waiting parent. Reserve one slot for discovery.
     workers = max(1, args.workers)
     pending = set()
-    with closing(GroupedRows()) as events, ThreadPoolExecutor(max_workers=max(1, workers - 1)) as pool:
+    with closing(GroupedRows()) as events, WorkPool(max(1, workers - 1)) as pool:
+        if workers > 1:
+            export.pool = pool
         export.events = events
         def submit(root, row):
             if workers == 1:

@@ -12,7 +12,7 @@ import hashlib
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException, HTTPSConnection
-from itertools import groupby
+from itertools import chain, groupby, islice
 import json
 import math
 import os
@@ -23,7 +23,6 @@ import ssl
 import sys
 import tempfile
 import time
-import weakref
 from typing import Any, Iterator
 from zipfile import ZIP_DEFLATED, ZipFile
 from urllib.error import HTTPError, URLError
@@ -40,7 +39,7 @@ from shared.export_verify import verify_replacement
 from jira_errors import ExportError, JiraHTTPError
 from jira_inventory import JiraInventory
 
-from shared.export_support import DEFAULT_WORKERS, Report, archive_binary, archive_options, archive_path, csv_formatter, prefetch, worker_count
+from shared.export_support import DEFAULT_WORKERS, Report, StagedMembers, archive_binary, archive_options, archive_path, bounded_map, csv_formatter, prefetch, worker_count
 from shared.http_support import AdaptiveLimit, ConnectionPool, json_response, request_settings
 from shared.export_stop import active_connection, pause
 from shared.export_run import checked_pages, export_run, retry_export
@@ -621,26 +620,14 @@ def issue_project(issue: dict[str, Any]) -> str:
     return key
 
 
-class IssueInventory:
-    """Collect small detail members in RAM. Spill a large issue to one flat stream."""
-    def __init__(self):
-        self.data = tempfile.SpooledTemporaryFile(max_size=128 * 1024)
-        # A failed page or Ctrl+C can abandon a prepared result before publish().
-        weakref.finalize(self, self.data.close)
-        self.members = []
+class IssueInventory(StagedMembers):
+    def publish_project(self, inventory, stem, coverage, boards):
+        def target(name):
+            return name.replace("projects/_/", f"projects/{stem}/", 1)
 
-    @contextmanager
-    def open(self, name, mode, *, force_zip64):
-        start = self.data.tell()
-        try:
-            yield self.data
-        finally:
-            # Even a denied later page must keep the rows already read.
-            self.members.append((name, start, self.data.tell()))
-
-    def writestr(self, name, data):
-        with self.open(name, "w", force_zip64=True) as out:
-            out.write(data)
+        self.copy_to(inventory.archive, target)
+        inventory.coverage.update((target(k), v) for k, v in coverage.items())
+        inventory.board_details(boards)
 
     def publish(self, out, identity):
         """Assemble one line without deserializing large SLA or property lists."""
@@ -718,6 +705,42 @@ def quick_project_reads(groups, staging, workers):
         yield read_groups()
 
 
+def visible_issues(client, source, key, stats, archived):
+    try:
+        yield from source
+    except JiraHTTPError as exc:
+        if exc.status not in (403, 404) and not (key in archived and exc.status == 400):
+            raise
+        stats["access_error"] = f"HTTP {exc.status}"
+        client.search_checks[project_jql(key)] = {"check": "incomplete", "reason": str(exc)}
+
+
+@contextmanager
+def archive_projects(groups, staging, workers, inventory):
+    if not inventory or workers == 1:
+        with quick_project_reads(groups, staging, workers) as results:
+            yield ((key, issues, None) for key, issues in results)
+        return
+
+    def start(group):
+        key, issues = group
+        spool = IssueInventory()
+        local = JiraInventory(inventory.client, spool)
+        boards = local.project(key, "_", defer_boards=True)
+        stats = {}
+        source = visible_issues(inventory.client, issues, key, stats, inventory.archived_keys)
+        # Finish singleton projects concurrently; larger ones retain bulk history
+        # and the full per-issue window when the writer reaches the project.
+        first = list(islice(source, 2))
+        ready = None
+        if len(first) == 1:
+            ready = prepare_issue(inventory.client, first.pop(), staging)
+        return key, chain(first, source), (spool, local.coverage, boards, stats, ready)
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        yield bounded_map(pool, start, groups, workers, lookahead=workers)
+
+
 @contextmanager
 def attachment_workers(client, workers):
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -764,7 +787,7 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
                 for key in sorted(inventory.archived_keys - seen_projects):
                     yield key, client.project_issues(key, fields)
             groups = include_archived(groups)
-        project_workers = workers if not full and jql is None else 1
+        project_workers = workers if jql is None else 1
         client.parallel_projects = project_workers > 1
 
         def add_members():
@@ -780,10 +803,11 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
 
         in_progress = None
         try:
-            with quick_project_reads(groups, staging, project_workers) as groups, open_pair(
+            with archive_projects(groups, staging, project_workers, inventory) as groups, open_pair(
                     staging / "issues", formatter) as (all_csv, all_raw):
-                for key, issues in groups:
+                for key, issues, staged in groups:
                     in_progress = key
+                    ready = None
                     append = key in stems
                     if not append:
                         # Keep names portable, unique even on case-insensitive filesystems.
@@ -793,26 +817,21 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
                         stems[key] = stem
                         used.add(stem.lower())
                         (projects / stem).mkdir()
-                        if inventory:
+                        if staged:
+                            spool, coverage, boards, access, ready = staged
+                            spool.publish_project(inventory, stem, coverage, boards)
+                        elif inventory:
                             inventory.project(key, stem)
-                        r["groups"][key] = dict(issues=0, files=0, file_bytes=0, comments=0, worklogs=0, histories=0)
+                        # The lazy search may still report a permission error on later pages.
+                        r["groups"][key] = access if staged else {}
+                        r["groups"][key].update(issues=0, files=0, file_bytes=0, comments=0, worklogs=0, histories=0)
                         if stem != key:
                             r["groups"][key]["directory"] = stem
                     stats = r["groups"][key]
                     if inventory and key in inventory.archived_keys:
                         stats["archived"] = True
-                    if full and jql is None:
-                        # Only project-scoped permission changes are recoverable here.
-                        # Wrap the source, so already fetched issues still drain from the worker queue.
-                        def visible_issues(source, key, stats):
-                            try:
-                                yield from source
-                            except JiraHTTPError as exc:
-                                if exc.status not in (403, 404) and not (key in inventory.archived_keys and exc.status == 400):
-                                    raise
-                                stats["access_error"] = f"HTTP {exc.status}"
-                                client.search_checks[project_jql(key)] = {"check": "incomplete", "reason": str(exc)}
-                        issues = visible_issues(issues, key, stats)
+                    if full and jql is None and not staged:
+                        issues = visible_issues(client, issues, key, stats, inventory.archived_keys)
                     directory = projects / stems[key]
                     with ExitStack() as stack:
                         project_csv, project_raw = stack.enter_context(open_pair(directory / "issues", formatter, append))
@@ -824,6 +843,8 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
                         else:
                             prepare = lambda issue: (issue, None, [], {}, None)
                         with prefetch(prepare, issues, workers if full else 1) as prepared:
+                            if ready is not None:
+                                prepared = chain((ready,), prepared)
                             for issue, local, skipped, coverage, spool in prepared:
                                 if skipped:
                                     r["unavailable"][issue.get("key") or issue["id"]] = skipped
@@ -895,13 +916,14 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
             archived_queries = {project_jql(key) for key in inventory.archived_keys}
             if client.progress:
                 client.progress.phase("recheck", sum(query_counts.values()))
-            for query, check in r["search_queries"].items():
+            def recheck(item):
+                query, check = item
                 saved = query_counts.get(query, 0)
                 again = IdSet()
                 matched = 0
                 if check["check"] == "incomplete":
                     check["id_recheck"] = {"status": "incomplete", "saved": saved}
-                    continue
+                    return
                 try:
                     for issue in client.issues(query, ["key"]):
                         identity = issue.get("id") or issue.get("key")
@@ -920,6 +942,9 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
                         "status": "matched" if saved == matched == len(again) else "changed",
                         "saved": saved, "on_recheck": len(again),
                         "only_in_archive": saved - matched, "only_on_recheck": len(again) - matched}
+            with prefetch(recheck, r["search_queries"].items(), workers) as checks:
+                for _ in checks:
+                    pass
             r["checks"]["id_recheck"] = ("No search queries to verify." if not r["search_queries"] else
                 "Second search found the same issue IDs in every query."
                 if all(q["id_recheck"]["status"] == "matched" for q in r["search_queries"].values())

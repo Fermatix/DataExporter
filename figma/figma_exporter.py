@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import re
@@ -12,7 +11,7 @@ from urllib.parse import urlsplit
 import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from shared.export_support import bounded_map, prefetch
+from shared.export_support import WorkPool
 from shared.export_run import checked_pages, validate_download
 from shared.export_stop import check_stop
 from shared.service_export import read_object, ApiError, InvalidDownload, run_cli, segment
@@ -313,7 +312,7 @@ def export(api, out, args):
             stats["name"] = current.get("name")
             stats["version"] = current.get("version")
             stats["editor_type"] = current.get("editorType")
-        def renders(nodes, version, fmt, workers):
+        def renders(nodes, version, fmt):
             for offset in range(0, len(nodes), 40):
                 batch = nodes[offset:offset+40]
                 images, failed, unverified = render_urls(api, key, batch, version, fmt)
@@ -333,43 +332,44 @@ def export(api, out, args):
                             result["error"] = out.resources[member]["reason"]
                     return result
 
-                with prefetch(render, batch, min(workers, len(batch))) as results:
-                    for result in results:
-                        if not result["requested_path"]:
-                            if fmt == "png":
-                                category = ("unverified_renders" if result.get("error") == "unverified" else
-                                            "failed_renders" if result.get("error") else "null_renders")
-                                stats[category] = stats.get(category, 0) + 1
-                            elif not images.get(result["node_id"]):
-                                out.gap(prefix + fmt + "/" + segment(result["node_id"]) + "." + fmt,
-                                        kind="file", scope=key, reason=result.get("error", "Null render"))
-                        yield result
+                for result in pool.ordered(render, batch):
+                    if not result["requested_path"]:
+                        if fmt == "png":
+                            category = ("unverified_renders" if result.get("error") == "unverified" else
+                                        "failed_renders" if result.get("error") else "null_renders")
+                            stats[category] = stats.get(category, 0) + 1
+                        elif not images.get(result["node_id"]):
+                            out.gap(prefix + fmt + "/" + segment(result["node_id"]) + "." + fmt,
+                                    kind="file", scope=key, reason=result.get("error", "Null render"))
+                    yield result
 
         if current and not args.quick:
             thumbnail = current.get("thumbnailUrl")
             nodes = list(render_targets(current["document"]))
             current.clear()
             if thumbnail:
-                out.file(prefix+"thumbnail", lambda target:api.external_download(thumbnail, target),
+                out.file(prefix+"thumbnail", lambda target:api.external_download(thumbnail, target), direct=True,
                          scope=key, recoverable=(500, 502, 503, 504))
             stats["render_targets"] = len(nodes)
-            for fmt in ("png", "svg", "pdf"):
-                rows("renders" if fmt == "png" else fmt + "-renders", renders(nodes, stats["version"], fmt, asset_workers))
+            def render_format(fmt):
+                rows("renders" if fmt == "png" else fmt + "-renders", renders(nodes, stats["version"], fmt))
+            # With only two workers keep both available for the same asset batch.
+            for _ in pool.ordered(render_format, ("png", "svg", "pdf"), window=3 if args.workers >= 3 else 1):
+                pass
             nodes.clear()
 
         def fill(item):
             ref, url = item
             member = prefix+"fills/"+segment(ref) if url else None
             if member:
-                out.file(member, lambda t: api.external_download(url, t), scope=key, recoverable=(500, 502, 503, 504))
+                out.file(member, lambda t: api.external_download(url, t), scope=key, direct=True, recoverable=(500, 502, 503, 504))
                 if out.resources[member]["status"] != "saved":
                     return dict(image_ref=ref, requested_path=None, error=out.resources[member]["reason"])
             return dict(image_ref=ref, requested_path=member)
 
         def fills():
             images = api.get(path+"/images")["meta"]["images"]
-            with prefetch(fill, images.items(), min(asset_workers, len(images)) or 1) as results:
-                yield from results
+            yield from pool.ordered(fill, images.items())
         if not args.quick:
             rows("fills", fills())
         comment_ids = []
@@ -380,14 +380,19 @@ def export(api, out, args):
         rows("comments", comments())
 
         def reactions():
-            for cid in comment_ids:
+            def fetch(cid):
                 feed = pages(api, path+"/comments/"+cid+"/reactions", "reactions")
                 for reaction in out.optional_rows(prefix+"reactions.jsonl#"+cid, feed, scope=key):
                     yield dict(reaction, comment_id=cid)
+            for batch in pool.ordered(lambda cid: list(fetch(cid)), comment_ids):
+                yield from batch
         if prefix+"comments.jsonl" in out.paths:
             rows("reactions", reactions())
-        for name in ("meta","components","component_sets","styles","variables/local","variables/published","dev_resources"):
+        def metadata(name):
             one(name, lambda:api.get(path+"/"+name))
+        for _ in pool.ordered(metadata, ("meta", "components", "component_sets", "styles", "variables/local",
+                                         "variables/published", "dev_resources")):
+            pass
         def version(item):
             result = {"version": item}
             if args.quick:
@@ -416,12 +421,8 @@ def export(api, out, args):
 
         def versions():
             listing = pages(api, path+"/versions", "versions", {"page_size":50})
-            if args.quick or asset_workers == 1:
-                yield from map(version, listing)
-            else:
-                # A completed result holds an entire design: bound the lookahead.
-                with ThreadPoolExecutor(max_workers=2) as pool:
-                    yield from bounded_map(pool, version, listing, 2)
+            # A completed result holds an entire design: bound the lookahead.
+            yield from pool.ordered(version, listing, window=1 if args.quick else min(2, args.workers))
         rows("history", versions())
         return branches
 
@@ -429,12 +430,10 @@ def export(api, out, args):
     while batch := sorted(set(keys)-seen_files):
         keys = []
         seen_files.update(batch)
-        # Share the same request budget between files and independent CDN assets.
-        asset_workers = max(1, args.workers // len(batch))
         if out.progress:
             out.progress.phase("designs", len(batch))
-        with prefetch(one_file, batch, args.workers) as result:
-            for branches in result:
+        with WorkPool(args.workers) as pool:
+            for branches in pool.ordered(one_file, batch):
                 keys.extend(branches)
                 if out.progress:
                     out.progress.advance(steps=1)

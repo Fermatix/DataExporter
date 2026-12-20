@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import json
 import os
 from pathlib import Path
@@ -19,9 +20,9 @@ from mm_client import Client, ExportError, is_unsupported, site_url
 from mm_inventory import Inventory, RESERVED, id_component, is_unavailable
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from shared.export_support import DEFAULT_WORKERS, Report, archive_binary, archive_options, archive_path, csv_formatter, prefetch, worker_count
+from shared.export_support import DEFAULT_WORKERS, Report, StagedMembers, archive_binary, archive_options, archive_path, csv_formatter, prefetch, worker_count
 from shared.http_support import AdaptiveLimit
-from shared.export_run import export_run, retry_export, RetryGaps
+from shared.export_run import archive_only, export_run, retry_export, RetryGaps
 from shared.export_index import IdSet, Index
 from shared.export_guard import selection, check_selection
 from shared.export_verify import verify_replacement
@@ -81,64 +82,72 @@ def add_post_outputs(archive: ZipFile, directory: Path, prefix: str = "") -> Non
         (directory / name).unlink()
 
 
-def write_refs(pending, refs, post_id=None):
-    for ref in refs:
-        metadata = {f.get("id"): f for f in ref["metadata"].get("files") or [] if isinstance(f, dict)}
-        for file_id in ref["file_ids"]:
-            json_line(pending, {"file_id": file_id, "post_id": post_id, "channel_id": ref["channel_id"],
-                                "origin": ref["origin_kind"], "origin_id": ref["origin_id"],
-                                "metadata": metadata.get(file_id, {})})
+class AttachmentQueue:
+    """Download each ID once; publish every reference in discovery order."""
 
+    def __init__(self, client, archive, directory, manifest, groups, pool, workers):
+        self.client, self.archive, self.directory = client, archive, directory
+        self.manifest, self.groups, self.pool = manifest, groups, pool
+        self.paths, self.denied = Index(), Index()
+        self.pending = deque()
+        self.active = set()
+        self.window = workers * 2 if pool else 1
+        self.sequence = 0
 
-def archive_files(client, archive, directory, pending, manifest, groups, workers):
-    paths, denied = Index(), Index()
-    progress = getattr(client, "progress", None)
-    scheduled = IdSet()
+    def download(self, key, local):
+        with archive_only():
+            return self.client.download(key, local)
 
-    def jobs():
-        for number, line in enumerate(pending):
-            row = json.loads(line)
-            key = row["file_id"]
-            local = None
-            if key not in scheduled:
-                scheduled.add(key)
-                local = directory / f"download-{number}"
-            yield row, local
+    def add(self, refs, post_id):
+        for ref in refs:
+            metadata = {f.get("id"): f for f in ref["metadata"].get("files") or [] if isinstance(f, dict)}
+            for key in ref["file_ids"]:
+                row = dict(file_id=key, post_id=post_id, channel_id=ref["channel_id"],
+                           origin=ref["origin_kind"], origin_id=ref["origin_id"],
+                           metadata=dict(metadata.get(key, {})))
+                local = job = None
+                if key not in self.active and key not in self.paths and key not in self.denied:
+                    self.active.add(key)
+                    self.sequence += 1
+                    local = self.directory / f"download-{self.sequence}"
+                    if self.pool:
+                        job = self.pool.submit(self.download, key, local)
+                self.pending.append((row, local, job))
+                if len(self.pending) >= self.window:
+                    self.publish()
 
-    def download(job):
-        row, local = job
-        error = None
+    def publish(self):
+        row, local, job = self.pending.popleft()
+        key = row["file_id"]
         if local is not None:
+            self.active.remove(key)
             try:
-                row["metadata"].update(client.download(row["file_id"], local))
+                row["metadata"].update(job.result() if job else self.download(key, local))
             except ExportError as exc:
-                if not (is_unavailable(exc) or is_unsupported(exc)):  # 501: file serving disabled
+                if not (is_unavailable(exc) or is_unsupported(exc)):
                     raise
-                error = str(exc)
-        return row, local, error
-
-    with prefetch(download, jobs(), workers) as results:
-        for row, local, error in results:
-            key = row["file_id"]
-            if error:
-                denied[key] = error
-            elif local is not None:
-                leaf = filename(row["metadata"].get("name") or "attachment")
-                paths[key] = f"files/{id_component(key)}/{leaf}"
-                archive_binary(archive, local, paths[key], getattr(client, "checkpoint", None))
-                local.unlink()
-                if row["channel_id"] in groups:
-                    groups[row["channel_id"]]["files_saved_first_here"] += 1
-            if key in denied:
-                row.update(status="unavailable", reason=denied[key])
+                self.denied[key] = str(exc)
             else:
-                row.update(status="saved", archive_path=paths[key])
-            row.update(source="mattermost", name=row["metadata"].get("name"),
-                       size=archive.getinfo(paths[key]).file_size if key in paths else None)
-            json_line(manifest, row)
-            if progress:
-                progress.advance(objects=int(local is not None and not error), steps=1)
-    return paths, denied
+                leaf = filename(row["metadata"].get("name") or "attachment")
+                self.paths[key] = f"files/{id_component(key)}/{leaf}"
+                archive_binary(self.archive, local, self.paths[key], getattr(self.client, "checkpoint", None))
+                local.unlink(missing_ok=True)
+                self.groups[row["channel_id"]]["files_saved_first_here"] += 1
+                if progress := getattr(self.client, "progress", None):
+                    progress.advance(objects=1)
+        if key in self.denied:
+            row.update(status="unavailable", reason=self.denied[key])
+        else:
+            path = self.paths[key]
+            row.update(status="saved", archive_path=path)
+        row.update(source="mattermost", name=row["metadata"].get("name"),
+                   size=self.archive.getinfo(row["archive_path"]).file_size if "archive_path" in row else None)
+        json_line(self.manifest, row)
+
+    def finish(self):
+        while self.pending:
+            self.publish()
+        return self.paths, self.denied
 
 
 def spool_channel(client, directory, channel, full, include_deleted, *, fresh=False):
@@ -252,16 +261,24 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
         channels_iter = inventory.channels() if inventory else client.channels()
         def fetch(channel):
             if full and replacing:
-                return refresh_channel(client, directory, channel, include_deleted)
-            return spool_channel(client, directory, channel, full, include_deleted)
+                result = refresh_channel(client, directory, channel, include_deleted)
+            else:
+                result = spool_channel(client, directory, channel, full, include_deleted)
+            if not inventory or workers == 1:
+                return result, None
+            # Keep each worker's ZIP writes and coverage private until its turn.
+            local = Inventory(client, StagedMembers())
+            refs = local.channel(channel)
+            return result, (local.archive, local.coverage["objects"], refs)
 
         with (ThreadPoolExecutor(max_workers=workers) if inventory and workers > 1 else nullcontext()) as post_pool, \
              calls_path.open("w", encoding="utf-8", newline="\n") as calls, \
              channels_path.open("w", encoding="utf-8", newline="\n") as channels, \
-             (directory / "references").open("w+", encoding="utf-8", newline="\n") as pending, \
+             manifest_path.open("w", encoding="utf-8", newline="\n") as manifest, \
              (directory / "posts.jsonl").open("w", encoding="utf-8", newline="") as all_raw, \
              post_table(directory, formatter) as all_csv, prefetch(fetch, channels_iter, workers) as results:
-            for channel, spool, state, check, deleted_error in results:
+            files = AttachmentQueue(client, archive, directory, manifest, r["groups"], post_pool, workers)
+            for (channel, spool, state, check, deleted_error), staged in results:
                 channel_id = channel["id"]
                 if channel_id in r["groups"]:
                     raise ExportError(f"Duplicate channel ID: {channel_id!r}")
@@ -280,9 +297,15 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
                 json_line(channels, channel)
                 def save_refs(refs, post_id=None):
                     stats["file_references"] += sum(len(ref["file_ids"]) for ref in refs)
-                    write_refs(pending, refs, post_id)
+                    files.add(refs, post_id)
 
-                if inventory:
+                if staged:
+                    members, entries, refs = staged
+                    members.copy_to(archive)
+                    for entry in entries:
+                        inventory.coverage["objects"].append(entry)
+                    save_refs(refs)
+                elif inventory:
                     save_refs(inventory.channel(channel))
                 with post_table(channel_dir, formatter) as table, spool.open(encoding="utf-8") as incoming:
                     rows = (inventory.post_rows(channel_id, incoming, post_pool, workers) if inventory else
@@ -326,20 +349,14 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
                     raise RetryGaps
                 for channel in inventory.admin_channels.values():
                     json_line(channels, dict(channel, export_status="directory_only"))
-                pending.seek(0)
-                progress = getattr(client, "progress", None)
-                if progress:
-                    references = sum(g["file_references"] for g in r["groups"].values())
-                    progress.phase("file references", references)
-                with manifest_path.open("w", encoding="utf-8", newline="\n") as manifest:
-                    paths, denied = archive_files(client, archive, directory, pending, manifest, r["groups"], workers)
-                    for info in archive.infolist():
-                        if info.filename.startswith("emoji/") and info.filename != "emoji/emoji.jsonl":
-                            leaf = info.filename.split("/")[-1]
-                            key = leaf.rsplit(".", 1)[0]
-                            json_line(manifest, dict(source="mattermost", file_id=key, origin_kind="emoji",
-                                                     origin_id=key, name=leaf, size=info.file_size,
-                                                     status="saved", archive_path=info.filename))
+                paths, denied = files.finish()
+                for info in archive.infolist():
+                    if info.filename.startswith("emoji/") and info.filename != "emoji/emoji.jsonl":
+                        leaf = info.filename.split("/")[-1]
+                        key = leaf.rsplit(".", 1)[0]
+                        json_line(manifest, dict(source="mattermost", file_id=key, origin_kind="emoji",
+                                                 origin_id=key, name=leaf, size=info.file_size,
+                                                 status="saved", archive_path=info.filename))
         call_count = write_index(archive, calls_path, paths, denied)
         archive.write(channels_path, "channels.jsonl")
         add_post_outputs(archive, directory)

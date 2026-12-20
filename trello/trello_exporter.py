@@ -9,14 +9,14 @@ import ssl
 import sys
 import tempfile
 from http.client import HTTPException
-from itertools import chain
+from itertools import chain, zip_longest
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from shared.export_support import bounded_map
 from shared.export_index import GroupedRows, IdSet
-from shared.export_run import checked_pages, validate_download
+from shared.export_run import archive_only, checked_pages, validate_download
 from shared.service_export import read_object, ApiError, run_cli, segment
 
 
@@ -123,7 +123,7 @@ def resources(api, out, scope, base, endpoints):
         save(out, scope, name, objects(api, f"{base}/{name}", params), extra=True)
 
 
-def optional_file(out, scope, path, writer, expected=None):
+def optional_file(out, scope, path, writer, expected=None, *, direct=False):
     # Validate/fetch before registering a ZIP member: a skipped file is never a
     # zero-byte success. Renaming inside the shared staging directory is cheap.
     with tempfile.TemporaryDirectory(dir=out.tmp) as tmp:
@@ -132,7 +132,7 @@ def optional_file(out, scope, path, writer, expected=None):
             def validate(target, size):
                 if type(expected) is int and expected >= 0 and size != expected:
                     raise ValueError("Trello attachment size mismatch")
-            with validate_download(validate):
+            with archive_only(direct), validate_download(validate):
                 size = writer(staged)
         except ApiError as exc:
             if not (optional_status(exc.status) or exc.status in (403, 404)):
@@ -155,7 +155,10 @@ def optional_file(out, scope, path, writer, expected=None):
             return
 
         def publish(target):
-            staged.replace(target)
+            if out.checkpoint and (prior := out.checkpoint.deferred.pop(str(staged), None)):
+                out.checkpoint.deferred[str(target)] = prior
+            else:
+                staged.replace(target)
             return size
 
         out.file(path, publish, scope=scope)
@@ -195,7 +198,7 @@ def attachment_files(api, out, scope, card_id, attachments):
             continue
         route = f"1/cards/{part(card_id)}/attachments/{part(aid)}/download/{quoted}"
         target = f"{scope}/{segment(aid)}/{segment(filename)}"
-        optional_file(out, scope, target, lambda dest: api.download(route, dest), att.get("bytes"))
+        optional_file(out, scope, target, lambda dest: api.download(route, dest), att.get("bytes"), direct=True)
 
 
 def combine(base, detail):
@@ -231,7 +234,7 @@ def actions(api, out, store, scope, base, cid=None):
         store.add(member, item, item["id"], merge=combine)
 
 
-def export_board(api, out, board_id, store, listings):
+def export_board(api, out, board_id):
     scope = f"boards/{segment(board_id)}"
     base = f"1/boards/{part(board_id)}"
     save(out, scope, "board", map(board_record, single(api, base, {
@@ -247,6 +250,13 @@ def export_board(api, out, board_id, store, listings):
     labels = save(out, scope, "labels", objects(api, base + "/labels", {**ALL, "limit": 1000}), extra=True)
     if labels == 1000:
         out.note(f"{scope}: labels reached Trello's 1000-label limit; there is no documented cursor.")
+    out.groups[scope] = {"board_id": board_id}
+
+
+def discover_cards(api, out, board_id, store, listings):
+    scope = f"boards/{segment(board_id)}"
+    base = f"1/boards/{part(board_id)}"
+    # Board history must precede card history when merging the same action ID.
     actions(api, out, store, scope, base)
     member = scope + "/cards.jsonl"
     listing = pages(api, base + "/cards/all", {**ALL, "sort": "-id"}, limit=100)
@@ -254,7 +264,6 @@ def export_board(api, out, board_id, store, listings):
         return {"board": first["board"], "card": combine(first["card"], second["card"]), "overlap": True}
     for row in out.optional_rows(member + "#list", listing, scope=scope):
         listings.add("cards", {"board": board_id, "card": row}, row["id"], merge=overlap)
-    out.groups[scope] = {"board_id": board_id}
 
 
 def export_card(api, out, listing, boards, files, store):
@@ -348,21 +357,35 @@ def export_workspaces(api, out, args, store):
     # Finish discovery before dispatching each unique card once. Keep listings
     # on disk, separate from the store the card workers populate concurrently.
     with closing(GroupedRows()) as listings, ThreadPoolExecutor(max_workers=args.workers) as pool:
-        def board(bid):
-            export_board(api, out, bid, store, listings)
+        def discover(bid):
+            discover_cards(api, out, bid, store, listings)
 
-        def card(item):
-            return export_card(api, out, item, boards, not args.quick, store)
+        def jobs():
+            # Alternate batches of independent metadata and unique cards so
+            # neither queue waits for all the other boards to finish.
+            for bid, listing in zip_longest(sorted(boards), listings.rows("cards")):
+                if bid is not None:
+                    yield bid, None
+                if listing is not None:
+                    yield None, listing
+
+        def process(job):
+            bid, listing = job
+            if bid is not None:
+                return export_board(api, out, bid)
+            return export_card(api, out, listing, boards, not args.quick, store)
 
         if out.progress:
             out.progress.phase("boards", len(boards))
-        for _ in bounded_map(pool, board, sorted(boards), args.workers):
+        for _ in bounded_map(pool, discover, sorted(boards), args.workers):
             if out.progress:
                 out.progress.advance(steps=1)
         if out.progress:
-            out.progress.phase("cards", listings.count("cards"))
-        for member, row in bounded_map(pool, card, listings.rows("cards"), args.workers):
-            store.add(member, row, row["id"])
+            out.progress.phase("board details and cards", len(boards) + listings.count("cards"))
+        for result in bounded_map(pool, process, jobs(), args.workers):
+            if result is not None:
+                member, row = result
+                store.add(member, row, row["id"])
             if out.progress:
                 out.progress.advance(steps=1)
 

@@ -303,14 +303,15 @@ class Inventory:
         return refs
 
     def post_rows(self, channel_id, lines, pool, workers):
-        # ZipFile permits a single open writer. Stage reactions while streaming edits.
         self.channel_prefix = f"channels/{id_component(channel_id)}/"
-        with SpooledTemporaryFile(max_size=1 << 20) as self.reactions:
-            with self.archive.open(self.channel_prefix + "history.jsonl", "w", force_zip64=True) as self.history:
-                yield from self._post_rows(lines, pool, workers)
-            self.reactions.seek(0)
-            with self.archive.open(self.channel_prefix + "reactions.jsonl", "w", force_zip64=True) as out:
-                shutil.copyfileobj(self.reactions, out)
+        # Leave the ZIP writer free to drain completed attachments between posts.
+        with (SpooledTemporaryFile(max_size=1 << 20) as self.reactions,
+              SpooledTemporaryFile(max_size=1 << 20) as self.history):
+            yield from self._post_rows(lines, pool, workers)
+            for name, stream in (("history", self.history), ("reactions", self.reactions)):
+                stream.seek(0)
+                with self.archive.open(self.channel_prefix + name + ".jsonl", "w", force_zip64=True) as out:
+                    shutil.copyfileobj(stream, out)
 
     def _post_rows(self, lines, pool, workers):
         """Queue bounded work ahead of the serial ZIP writer, including behind a slow post."""

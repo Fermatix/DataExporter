@@ -39,6 +39,21 @@ _SYNC_BYTES = 16 * 1024 * 1024
 
 
 _validation = ContextVar("download_validation", default=None)
+_archive_only = ContextVar("archive_only", default=False)
+
+
+@contextmanager
+def archive_only(enabled=True):
+    """The consumer only needs the size until packing, never the staged bytes."""
+    token = _archive_only.set(enabled)
+    try:
+        yield
+    finally:
+        _archive_only.reset(token)
+
+
+class RetryPrior(Exception):
+    """A previous ZIP failed its CRC while streaming; rebuild with normal downloads."""
 
 
 @contextmanager
@@ -148,9 +163,15 @@ def checked_pages(*errors):
 def retry_export(client, operation):
     checkpoint = client.checkpoint
     checkpoint.retry_pages = True
+    checkpoint.stream_prior = True
     while True:
         try:
             return operation()
+        except RetryPrior:
+            if not checkpoint.stream_prior:
+                raise
+            checkpoint.stream_prior = False
+            print("Previous file failed validation. Retrying with staged downloads.", file=sys.stderr)
         except RetryPages:
             if not checkpoint.retry_pages:
                 raise
@@ -188,6 +209,7 @@ class Download:
         self.revalidate = False
         self.conditional = False
         self.member = None
+        self.deferred = False
 
     def restore(self, row):
         size, total, etag, source, checksum, complete, revalidate = row
@@ -251,7 +273,11 @@ class Download:
             if get("ETag") != self.etag:
                 raise _RestartDownload
             if self.member:
-                self._copy_previous()
+                if (self.checkpoint.stream_prior and _archive_only.get() and self.total >= _SYNC_BYTES
+                        and self.checkpoint.prior.getinfo(self.member).compress_type == ZIP_STORED):
+                    self.deferred = True
+                else:
+                    self._copy_previous()
             with self.checkpoint.lock:
                 self.checkpoint.hits += 1
             return self.total
@@ -357,7 +383,7 @@ def download_file(client, key, target, fetch, expected=None, *, replace=False):
                     transfer.reset()
                     fetch(transfer)
             try:
-                if path.stat().st_size != transfer.total:
+                if not transfer.deferred and path.stat().st_size != transfer.total:
                     raise ValueError("Downloaded file size mismatch.")
                 if check := _validation.get():
                     check(path, transfer.total)
@@ -370,6 +396,9 @@ def download_file(client, key, target, fetch, expected=None, *, replace=False):
                 cached = False
                 transfer.reset()
                 continue
+            if transfer.deferred:
+                checkpoint.deferred[str(target)] = (transfer.member, key, transfer.source, transfer.etag)
+                return transfer.total
             if cached:
                 with checkpoint.lock:
                     checkpoint.hits += 1
@@ -399,6 +428,8 @@ class Checkpoint:
         self.saved = 0
         self.invalid = False
         self.prior = None
+        self.stream_prior = False
+        self.deferred = Index()
         self.prior_output = self.prior_path = prior_path
         self.selection = None
         self.identity = path.name.rpartition("-")[2]
@@ -489,6 +520,7 @@ class Checkpoint:
         """Rebuild staging from good reads; invalid pages have already been evicted."""
         self.db.commit()
         self._recover_packed()
+        self.deferred = Index()
         self.object_tags = Index()
         self.previous = self.db.execute("SELECT IFNULL(MAX(rowid),0) FROM reads").fetchone()[0]
 
@@ -620,6 +652,9 @@ class Checkpoint:
             cached = self.path / key
             if not cached.exists() or not cached.samefile(local):
                 return b""
+        return self.extra(key, source, tag)
+
+    def extra(self, key, source, tag):
         if not source or not tag or len(tag) > 1024 or not _STRONG_ETAG.fullmatch(tag):
             return b""
         data = b"DEX1" + bytes.fromhex(_digest([self.identity, key, source])) + tag.encode("ascii")
