@@ -92,11 +92,16 @@ class ChannelCalls:
         return [key for key in dict.fromkeys(extra) if key not in file_ids]
 
     def rows(self):
+        unmatched = {}
         for post_id, parent, root, group, job_id, files, captions in self.replies:
             # A call can itself be a reply to an unrelated thread.
-            row = self.calls.get(parent or self.jobs.get(post_id) or root)
-            if not row:
-                continue
+            row = next((self.calls[k] for k in (parent, self.jobs.get(post_id), root) if k in self.calls), None)
+            if row is None:
+                # A bot reply proves the asset exists, not the identity or date of a missing call.
+                ref = parent or self.jobs.get(post_id)
+                row = unmatched.setdefault((ref, None if ref else post_id), {
+                    **call_row({"id": ref}, self.channel_id), "unmatched": True,
+                    "reply_root_id": root, "status": "missing_call_post"})
             jobs = row[group]
             for file_id in files or [None]:
                 item = next((j for j in jobs if (j["post_id"] == post_id or job_id and j["job_id"] == job_id)
@@ -107,7 +112,12 @@ class ChannelCalls:
                     item["post_id"] = post_id
                     item["file_id"] = file_id or item["file_id"]
             row["captions"].extend(dict(c, post_id=post_id) for c in captions)
-        for row in self.calls.values():
+        yield from self._deduplicate(self.calls.values())
+        yield from self._deduplicate(unmatched.values())
+
+    @staticmethod
+    def _deduplicate(rows):
+        for row in rows:
             unique = {}
             for caption in row["captions"]:
                 unique.setdefault(caption["file_id"], {}).update(caption)
@@ -127,5 +137,5 @@ def write_index(archive, spool, paths, denied):
                     item["status"] = ("saved" if key in paths else "unavailable" if key in denied else
                                       "not_requested" if key else "no_file")
             out.write((json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
-            count += 1
+            count += not row.get("unmatched")
     return count

@@ -102,6 +102,7 @@ class Inventory:
 
     def __init__(self, client: Client, archive: ZipFile, *, indexed=False):
         self.client = client
+        self.catalogs = None
         self.archive = archive
         self.coverage = {
             "objects": Records() if indexed else [],
@@ -144,7 +145,8 @@ class Inventory:
             yield
         except ExportError as exc:
             # Mattermost documents HTTP 500 for single optional objects such as emoji images.
-            if not (is_unavailable(exc) or is_unsupported(exc) or is_server_error(exc)):
+            optional_calls = entry["object"] == "calls_channels" and getattr(exc, "status", None) in (400, 401, 405)
+            if not (is_unavailable(exc) or is_unsupported(exc) or is_server_error(exc) or optional_calls):
                 raise
             entry.update(status="partial" if entry["count"] else "unavailable", reason=f"HTTP {exc.status}")
         else:
@@ -166,7 +168,9 @@ class Inventory:
         entry["path"] = f"inventory/{directory}/{kind}.jsonl"
         with self.archive.open(entry["path"], "w", force_zip64=True) as out:
             for row in self._observe(entry, fetch):
-                line = json.dumps(_select(row, fields), ensure_ascii=False, separators=(",", ":"))
+                if self.catalogs and kind in ("profile", "users"):
+                    self.catalogs.user(row)
+                line = json.dumps(_select(row, fields) if fields is not None else row, ensure_ascii=False, separators=(",", ":"))
                 out.write((line + "\n").encode("utf-8"))
                 if on_row is not None:
                     on_row(row)
@@ -180,6 +184,15 @@ class Inventory:
                 if kind == "joined_teams":
                     self._joined_team_ids.add(team["id"])
         self._teams_loaded = True
+
+    def supplements(self, admin):
+        # The plugin exposes channel state and live calls, not a history endpoint.
+        if hasattr(self.client, "calls_channels"):
+            self._write("calls_channels", "site", None, self.client.calls_channels, None)
+        if admin and hasattr(self.client, "admin_users"):
+            self._write("users", "site", None, self.client.admin_users, PROFILE + " roles")
+            self._write("channels", "site", None, self.client.admin_channels,
+                        "id team_id name display_name type header purpose create_at update_at delete_at creator_id")
 
     def site(self) -> None:
         self._load_teams()

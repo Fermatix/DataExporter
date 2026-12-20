@@ -16,7 +16,7 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from http_support import AdaptiveLimit, ConnectionPool, error_preview, json_body, request_settings
+from http_support import AdaptiveLimit, ConnectionPool, error_preview, json_response, request_settings
 from export_support import DEFAULT_WORKERS
 from export_stop import pause
 from export_run import checked_pages, download_file
@@ -218,9 +218,34 @@ class Client:
     def close(self):
         self.connections.close()
 
+    def _route(self, path):
+        if path == "/plugins/com.mattermost.calls/channels":
+            return self._api.removesuffix("/api/v4") + path
+        return self._api + path
+
+    def calls_channels(self):
+        path = "/plugins/com.mattermost.calls/channels"
+        try:
+            rows = self._json(path)
+        except ExportError as exc:
+            if isinstance(exc, _StatusError):
+                raise
+            if "non-JSON" in str(exc):
+                raise _StatusError(501, self._url(path)) from exc
+            raise
+        if not isinstance(rows, list) or not all(isinstance(item, dict) for item in rows):
+            raise _StatusError(501, self._url(path))
+        return rows
+
+    def admin_users(self):
+        return self._pages("/users")
+
+    def admin_channels(self):
+        return self._pages("/channels")
+
     def _url(self, path: str) -> str:
         port = f":{self._port}" if self._port else ""
-        return f"https://{self._host}{port}{self._api}{path.partition('?')[0]}"
+        return f"https://{self._host}{port}{self._route(path.partition('?')[0])}"
 
     def verify_login(self) -> str:
         """Fail fast with a clear reason when the token or site URL is wrong."""
@@ -249,7 +274,7 @@ class Client:
             limited = False
             try:
                 request_headers = headers | transfer.headers(self._url(path)) if transfer else headers
-                with self.network_slots, self.connections.request(self._api + path, request_headers) as resp:
+                with self.network_slots, self.connections.request(self._route(path), request_headers) as resp:
                     if transfer:
                         transfer.check_status(resp.status)
                     if resp.status == 200 or (transfer and resp.status in (206, 304)):
@@ -299,8 +324,7 @@ class Client:
     def _json(self, path: str):
         def read(resp: HTTPResponse):
             try:
-                body = json_body(resp, self.progress)
-                return json.loads(body), body
+                return json_response(resp, self.progress)
             except (ValueError, RecursionError):
                 raise ExportError(f"Mattermost returned a non-JSON response on GET {self._url(path)}. "
                                   "If that address shows a web page, use the site root "
@@ -310,6 +334,11 @@ class Client:
         if self.checkpoint and path != "/users/me":
             return self.checkpoint.json(path, fetch)
         return fetch()[0]
+
+    def sample_posts(self, channel_id):
+        page = self._json(f"/channels/{_id(channel_id)}/posts?page=0&per_page=25")
+        for post in _listed_posts(page):
+            yield {"attachments": (post.get("metadata") or {}).get("files") or []}
 
     @checked_pages(ExportError)
     def channels(self) -> Iterator[dict]:

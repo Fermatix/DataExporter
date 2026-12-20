@@ -70,12 +70,15 @@ def _numeric_id(value):
     return str(value)
 
 
+EXTENSION = (400, 401, 403, 404, 405, 410, 500, 501, 502, 503, 504)
 ROLE_OPTIONAL = (401, 403, 404)
 
 
 class JiraInventory:
     def __init__(self, client: JiraClient, archive: ZipFile):
         self.client = client
+        if not hasattr(client, "service_projects"):
+            client.service_projects = set()
         self.archive = archive
         self.coverage: dict[str, dict] = {}
         self.archived_keys: set[str] = set()
@@ -111,13 +114,16 @@ class JiraInventory:
         yield from _records(self.client.request(path, expect_list=True), set(), field)
 
     @checked_pages(_Incomplete)
-    def _pages(self, path, *, member="values", field="id", dc_meta=False, dc_dashboard=False, **params):
+    def _pages(self, path, *, member="values", field="id", dc_meta=False, dc_dashboard=False, payload=None, **params):
         start, expected = 0, None
         size = self.client.page_size
         seen = set()  # Retain identities across pages, not response bodies.
         while True:
             query = urlencode(dict(params, startAt=start, maxResults=size))
-            page = self.client.request(f"{path}?{query}")
+            url = f"{path}?{query}"
+            page = self.client.request(url, payload) if payload else self.client.request(url)
+            if payload and page.get("isLast") in ("true", "false"):
+                page["isLast"] = page["isLast"] == "true"
             offset, terminal = ("start", "last") if dc_meta and isinstance(page, dict) and "start" in page else ("startAt", "isLast")
             if not isinstance(page, dict) or type(page.get(offset)) is not int or page[offset] != start:
                 raise _Incomplete(f"Expected startAt={start}")
@@ -276,6 +282,95 @@ class JiraInventory:
         self._dashboards(root)
         self._boards(root)
 
+    @checked_pages(_Incomplete)
+    def _service_pages(self, route):
+        start = 0
+        while True:
+            page = self.client.request(f"/rest/servicedeskapi/{route}?start={start}&limit=50")
+            rows = page.get("values")
+            if (not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows)
+                    or page.get("start", start) != start or page.get("size", len(rows)) != len(rows)):
+                raise _Incomplete("Invalid Service Management page or offset")
+            yield from rows
+            if page.get("isLastPage") is True:
+                return
+            if not rows or page.get("isLastPage") is not False:
+                raise _Incomplete("Invalid Service Management continuation")
+            start += len(rows)
+
+    def service_site(self):
+        base = "inventory/service"
+        for resource, children in (("servicedesk", ("organization", "requesttype", "queue", "customer")),
+                                  ("organization", ("user",))):
+            ids = set()
+            def remember(row):
+                ids.add(_numeric_id(row.get("id")))
+                if row.get("projectKey"):
+                    self.client.service_projects.add(row["projectKey"])
+            self._rows(f"{base}/{resource}.jsonl", self._service_pages(resource),
+                       visit=remember, optional_status=EXTENSION)
+            for key in sorted(ids):
+                for child in children:
+                    path = f"{resource}/{key}/{child}"
+                    self._rows(f"{base}/{path}.jsonl", self._service_pages(path), optional_status=EXTENSION)
+        if not self.cloud:
+            return
+        workspaces = set()
+        self._rows(f"{base}/workspaces.jsonl", self._service_pages("assets/workspace"),
+                   visit=lambda row: workspaces.add(_segment(row["workspaceId"])), optional_status=EXTENSION)
+        for key in sorted(workspaces):
+            root = f"{base}/assets/{key}"
+            if not getattr(self.client, "cloud_id", None):
+                self.coverage[root] = dict(status="skipped", count=0,
+                                           reason="Assets requires JIRA_CLOUD_ID and API access to the workspace")
+                continue
+            path = f"/jsm/assets/workspace/{key}/v1"
+            schemas = set()
+            self._rows(root + "/schemas.jsonl", self._pages(path + "/objectschema/list"),
+                       visit=lambda row: schemas.add(_numeric_id(row["id"])), optional_status=EXTENSION)
+            for schema in sorted(schemas):
+                self._rows(f"{root}/{schema}/types.jsonl",
+                           self._array(f"{path}/objectschema/{schema}/objecttypes/flat"), optional_status=EXTENSION)
+                self._rows(f"{root}/{schema}/objects.jsonl",
+                           self._pages(path + "/object/aql", payload={"qlQuery": f"objectSchemaId = {schema}"},
+                                       includeAttributes="true"), optional_status=EXTENSION)
+
+    def service_issue(self, root, key):
+        route = f"request/{key}"
+        details = self._object(f"{root}/service/request.json", f"/rest/servicedeskapi/{route}",
+                               optional_status=EXTENSION)
+        if details is not None:
+            for part in ("sla", "approval", "status", "participant", "comment", "attachment", "transition"):
+                self._rows(f"{root}/service/{part}.jsonl", self._service_pages(f"{route}/{part}"),
+                           optional_status=EXTENSION)
+
+    @checked_pages(_Incomplete)
+    def _sprint_issues(self, sprint):
+        if not self.cloud:
+            yield from self._pages(f"/rest/agile/1.0/sprint/{sprint}/issue", member="issues", fields="key,status")
+            return
+        seen, tokens = set(), set()
+        params = dict(maxResults=self.client.page_size, fields="key,status")
+        while True:
+            page = self.client.request(f"/rest/software/1.0/sprint/{sprint}/issue?{urlencode(params)}")
+            yield from _records(page.get("issues"), seen)
+            if page.get("isLast") is True:
+                return
+            token = page.get("nextPageToken")
+            if not isinstance(token, str) or not token or token in tokens:
+                raise _Incomplete("Missing or repeated sprint issue cursor")
+            params["nextPageToken"] = token
+            tokens.add(token)
+
+    def sprint(self, sprint):
+        root = f"inventory/sprints/{sprint}"
+        if root + "/details.json" in self.coverage:
+            return
+        route = f"/rest/agile/1.0/sprint/{sprint}"
+        self._object(root + "/details.json", route, optional_status=EXTENSION)
+        self._rows(root + "/issues.jsonl", self._sprint_issues(sprint), optional_status=EXTENSION)
+        self._properties(root, route)
+
     def _dashboards(self, root):
         path = self.api + "/dashboard"
         ids = []
@@ -318,8 +413,12 @@ class JiraInventory:
                 self.coverage[sprints] = {"status": "skipped", "count": 0, "reason": f"{kind} board: no Scrum sprint catalog"}
             else:
                 # Team-managed ("simple") boards may or may not enable sprints.
+                sprint_ids = []
                 self._rows(sprints, self._pages(f"{url}/sprint"),
+                           visit=lambda row: sprint_ids.append(_numeric_id(row["id"])),
                            optional_status=(403, 404) if kind == "scrum" else (400, 403, 404))
+                for sprint in sprint_ids:
+                    self.sprint(sprint)
             if self.cloud:
                 self._rows(f"{base}/quick-filters.jsonl", self._pages(f"{url}/quickfilter"))
 
@@ -360,6 +459,8 @@ class JiraInventory:
             return
         path = f"{self.api}/project/{key}"
         data = self._object(details, path + "?expand=description,lead,issueTypes,projectKeys")
+        if data and data.get("projectTypeKey") == "service_desk":
+            self.client.service_projects.add(key)
         if data and data.get("archived") is True:
             self.coverage[details]["issue_search"] = "not verified for archived projects"
         for plural, singular in (("components", "component"), ("versions", "version")):
@@ -414,6 +515,16 @@ class JiraInventory:
         root = f"inventory/issues/{key}"
         if f"{root}/watchers.json" in self.coverage:
             return
+        project = (issue.get("fields") or {}).get("project") or {}
+        if project.get("projectTypeKey") == "service_desk" or project.get("key") in getattr(self.client, "service_projects", ()):
+            self.service_issue(root, key)
+        changes = (dict(issue=key, history_id=event.get("id"), created=event.get("created"),
+                        author=event.get("author"), change=item)
+                   for event in (issue.get("changelog") or {}).get("histories") or []
+                   for item in event.get("items") or [] if str(item.get("field")).casefold() == "sprint")
+        first = next(changes, None)
+        if first:
+            self._rows(root + "/sprint-changes.jsonl", chain((first,), changes))
         path = f"{self.api}/issue/{key}"
         for endpoint, member, counter in (("watchers", "watchers", "watchCount"), ("votes", "voters", "votes")):
             def count_users(data, entry):

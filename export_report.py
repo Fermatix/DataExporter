@@ -6,6 +6,8 @@ import re
 from export_index import Index, Records
 from export_guard import stamp
 
+EXPORTER_VERSION = "2.1.0"
+
 
 _CORE = {
     "figma": r"teams/[^/]+/folders|folders/[^/]+/(?:children|files)|files/[^/]+/document",
@@ -86,6 +88,7 @@ def finalize(report, replacing, checkpoint):
                            "Repeat the export after access or service availability is restored.")
     report["source"] = report["source"].lower()
     report["schema_version"] = 2
+    report["exporter_version"] = EXPORTER_VERSION
     report["gaps"] = gaps
     report["checks"]["core_data"] = "incomplete" if gaps.blocker else "read"
     if report.get("interrupted"):

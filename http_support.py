@@ -1,5 +1,10 @@
 """HTTP helpers for read-only exporters. One pool per authenticated API origin."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+import codecs
+import json
+import mmap
+import re
+import tempfile
 import gzip
 from http.client import IncompleteRead
 import math
@@ -87,6 +92,95 @@ class _MeteredBody:
         data = self.response.read(size)
         self.progress.advance(received=len(data))
         return data
+
+
+_SIGNED_LINK = re.compile(rb"[?&](?:x-amz-signature|x-goog-signature|signature|sign|sig|expires|token)=", re.I)
+
+
+class PackedJSON:
+    """Compressed checkpoint material for a large response; no live raw copy."""
+    def __init__(self, data):
+        self.body = zlib.compress(data, 1)
+        self.signed = bool(_SIGNED_LINK.search(data))
+
+
+def _objects(stream):
+    """Decode a top-level array of objects, retaining no full-array string."""
+    decoder = json.JSONDecoder()
+    reader = codecs.getreader("utf-8")(stream)
+    buf = reader.read(256 * 1024).lstrip()
+    pos = 1
+    space = re.compile(r"[ \t\r\n]*")
+
+    def skip():
+        nonlocal buf, pos
+        while True:
+            pos = space.match(buf, pos).end()
+            if pos < len(buf):
+                return buf[pos]
+            buf = reader.read(256 * 1024)
+            pos = 0
+            if not buf:
+                raise ValueError("Unterminated array")
+
+    rows = []
+    while True:
+        check_stop()
+        if skip() != "{":
+            raise ValueError("Expected object")
+        while True:
+            try:
+                row, pos = decoder.raw_decode(buf, pos)
+            except json.JSONDecodeError:
+                more = reader.read(max(len(buf) - pos, 256 * 1024))
+                if not more:
+                    raise
+                buf = buf[pos:] + more
+                pos = 0
+            else:
+                rows.append(row)
+                break
+        delimiter = skip()
+        pos += 1
+        if delimiter == "]":
+            if buf[pos:].strip() or reader.read().strip():
+                raise ValueError("Unexpected data after JSON")
+            return rows
+        if delimiter != ",":
+            raise ValueError("Expected array separator")
+
+
+def json_response(response, progress=None):
+    """Keep small reads cheap; spool large or gzip-expanded JSON and decode arrays by row."""
+    encoding = (response.getheader("Content-Encoding") or "identity").lower() if hasattr(response, "getheader") else "identity"
+    length = getattr(response, "length", None)
+    if (not hasattr(type(response), "readinto") or encoding not in ("gzip", "identity")
+            or (encoding == "identity" and isinstance(length, int) and length < 1024 * 1024)):
+        raw = json_body(response, progress)
+        return json.loads(raw), raw
+    source = _MeteredBody(response, progress) if progress else response
+    with ExitStack() as stack:
+        if encoding == "gzip":
+            source = stack.enter_context(gzip.GzipFile(fileobj=source))
+        tmp = stack.enter_context(tempfile.SpooledTemporaryFile(max_size=1024 * 1024))
+        try:
+            while chunk := source.read(256 * 1024):
+                check_stop()
+                tmp.write(chunk)
+        except (gzip.BadGzipFile, EOFError, zlib.error) as error:
+            raise IncompleteRead(b"") from error
+        if getattr(response, "length", None):
+            raise IncompleteRead(b"", response.length)
+        size = tmp.tell()
+        tmp.seek(0)
+        if size <= 1024 * 1024:
+            raw = tmp.read()
+            return json.loads(raw), raw
+        with mmap.mmap(tmp.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            packed = PackedJSON(data)
+            if re.match(rb"\s*\[\s*\{", data[:2048]):
+                return _objects(tmp), packed
+            return json.loads(codecs.decode(data, "utf-8")), packed
 
 
 def json_body(response, progress=None):

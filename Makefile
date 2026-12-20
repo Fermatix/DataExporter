@@ -4,14 +4,18 @@ EXPORT_DIR ?= exports
 WORKERS ?= 8
 QUICK ?= 0
 REFRESH ?= 0
+PREFLIGHT ?= 0
+export PREFLIGHT ARCHIVE
 export EXPORT_DIR WORKERS QUICK REFRESH PROJECT
 
 SERVICES := jira mattermost trello confluence youtrack figma
-.PHONY: $(SERVICES) help test
+.PHONY: $(SERVICES) help test verify
 
 help:
 	@echo "Full exports: make jira | mattermost | trello | confluence | youtrack | figma"
 	@echo "  REFRESH=1    Reuse confirmed files; keep the old ZIP if core reads fail"
+	@echo "  PREFLIGHT=1  Probe access and sample sizes without writing a ZIP"
+	@echo "make verify ARCHIVE=exports/jira.zip   Offline ZIP and JSONL check"
 	@echo "  QUICK=1      Skip file downloads; see README for each service"
 	@echo "  PROJECT=KEY  Jira: export one project"
 	@echo "  WORKERS=1..8 Maximum concurrent requests (default 8)"
@@ -23,11 +27,14 @@ help:
 
 $(SERVICES): directory = $(if $(filter mattermost,$@),Mattermost,$@)
 $(SERVICES):
-	@case "$$REFRESH:$$QUICK" in [01]:[01]) ;; *) echo "REFRESH and QUICK must be 0 or 1" >&2; exit 2;; esac
+	@case "$$REFRESH:$$QUICK:$$PREFLIGHT" in [01]:[01]:[01]) ;; *) echo "REFRESH, QUICK and PREFLIGHT must be 0 or 1" >&2; exit 2;; esac
 	@if [ -n "$$PROJECT" ] && [ "$@" != jira ]; then echo "PROJECT requires jira" >&2; exit 2; fi
 	@$(PYTHON) $(directory)/$@_exporter.py --workers "$$WORKERS" \
-		$(if $(filter 1,$(QUICK)),--quick) \
+		$(if $(filter 1,$(PREFLIGHT)),--preflight) $(if $(filter 1,$(QUICK)),--quick) \
 		$(if $(filter 1,$(REFRESH)),--overwrite) $(if $(strip $(PROJECT)),--project="$$PROJECT")
+
+verify:
+	@$(PYTHON) export_verify.py "$$ARCHIVE"
 
 test:
 	@found=0; for d in jira Mattermost . trello confluence youtrack figma; do \

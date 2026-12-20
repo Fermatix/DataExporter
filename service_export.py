@@ -21,15 +21,17 @@ from threading import Lock
 import time
 import unicodedata
 from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
+import zlib
 
+from export_catalog import Catalogs
 from export_index import Index
-from export_guard import selection, check_selection, lost_history
-from export_report import finalize, write_json
+from export_guard import selection, check_selection, lost_history, protect_refresh
+from export_report import EXPORTER_VERSION, finalize, write_json
 from export_support import DEFAULT_WORKERS, archive_binary, archive_options, archive_path, timestamp
 from export_stop import pause as wait_retry
 from export_run import checked_pages, download_file, export_run, retry_export, RetryGaps, history_reads
-from http_support import AdaptiveLimit, ConnectionPool, error_preview, json_body, request_settings
+from http_support import AdaptiveLimit, ConnectionPool, error_preview, json_response, request_settings
 
 
 class InvalidDownload(ValueError):
@@ -200,6 +202,13 @@ class _PublicHTTPS(HTTPSConnection):
         raise ValueError("External asset host has no reachable public address.")
 
 
+def read_object(api, member, path, params=None):
+    """Only opt in for a verbatim, single-object JSONL member, never list or verification reads."""
+    if member and hasattr(type(api), "_object") and api.checkpoint:
+        return api.get(path, params, member=member)
+    return api.get(path, params)
+
+
 class Api:
     def __init__(self, base_url, headers, workers=DEFAULT_WORKERS):
         self.base_url = base_url.rstrip("/")
@@ -285,7 +294,7 @@ class Api:
                 self.denied[key] = (exc.status, str(exc))
             raise
 
-    def _request(self, url, transfer, headers, external=False):
+    def _request(self, url, transfer, headers, external=False, *, validator=None):
         retries = 0 if self.checkpoint and self.checkpoint.retrying else self.retries
         for attempt in range(retries + 1):
             current, public = url, external
@@ -299,7 +308,16 @@ class Api:
                             if self.blocked_until.get(bucket, 0) > time.monotonic():
                                 raise http_error(429, current)
                     with self.slots:
-                        with self._response(u, public, headers, transfer) as resp:
+                        request_headers = headers
+                        if validator and current == url and validator.get("previous"):
+                            request_headers = {**(headers or {}), "If-None-Match": validator["previous"]}
+                        with self._response(u, public, request_headers, transfer) as resp:
+                            if validator is not None and current == url:
+                                validator["etag"] = resp.getheader("ETag")
+                                if resp.status == 304 and validator.get("previous"):
+                                    return None
+                            if resp.status in (301,302,303,307,308) and validator is not None:
+                                validator.clear()
                             if transfer:
                                 transfer.check_status(resp.status)
                             if resp.status in (301,302,303,307,308):
@@ -346,8 +364,15 @@ class Api:
                             if resp.status != 200:
                                 raise http_error(resp.status, current, error_preview(resp, 300))
                             try:
-                                body = json_body(resp, self.progress)
-                                return json.loads(body), body
+                                data, body = json_response(resp, self.progress)
+                                # Preserve a header-only continuation on replay as well.
+                                link = resp.getheader("Link")
+                                if link and isinstance(data, dict) and "results" in data:
+                                    match = re.search(r'<([^>]+)>\s*;[^,]*?\brel\s*=\s*"?next\b', link, re.I)
+                                    if match and not data.get("_links", {}).get("next"):
+                                        data.setdefault("_links", {})["next"] = match[1]
+                                        body = json.dumps(data, separators=(",", ":")).encode()
+                                return data, body
                             except ValueError:
                                 u2 = urlsplit(current)
                                 raise ValueError("Expected JSON but received another kind of response on GET "
@@ -364,9 +389,38 @@ class Api:
             else:
                 wait_retry(pause)
 
-    def get(self, path, params=None, *, headers=None):
+    def _object(self, member, url, headers):
+        checkpoint = self.checkpoint
+        request = ["object", url, headers]
+        prior = checkpoint.previous_file(request, member)
+        validator = {"previous": prior[1]} if prior and prior[0] == member else {}
+        response = self._request(url, None, headers, validator=validator)
+        if response is None:
+            etag = validator.get("etag") or prior[1]
+            if etag == prior[1]:
+                try:
+                    raw = checkpoint.prior.read(member)
+                    result = json.loads(raw)
+                except (BadZipFile, EOFError, KeyError, ValueError, zlib.error):
+                    pass
+                else:
+                    if isinstance(result, dict):
+                        checkpoint.accept_object(member, request, etag, raw)
+                        with checkpoint.lock:
+                            checkpoint.hits += 1
+                        return result, raw
+            validator.clear()
+            response = self._request(url, None, headers, validator=validator)
+        value, raw = response
+        if isinstance(value, dict):
+            checkpoint.accept_object(member, request, validator.get("etag"), raw)
+        return value, raw
+
+    def get(self, path, params=None, *, headers=None, member=None):
         url = self._local(path, params)
         def read():
+            if member and self.checkpoint and not temporary:
+                return self._object(member, url, headers)
             return self._read(url, None, headers)
         # Render URLs and fill links are generated on demand, even without signed query parameters.
         parts = urlsplit(url)
@@ -416,6 +470,7 @@ class Archive:
         self.tmp = Path(tmp)
         self.progress = progress
         self.service = service
+        self.catalogs = Catalogs(service)
         self.small = _SmallRows(self.tmp / "small-jsonl")
         self.workers = workers
         self.started = timestamp()
@@ -469,6 +524,7 @@ class Archive:
             small = bytearray()
             try:
                 for row in iterable:
+                    self.catalogs.observe(path, row)
                     if self.progress:
                         self.progress.advance(objects=1)
                     document = self.service == "figma" and isinstance(row, dict) and "document" in row
@@ -574,15 +630,17 @@ class Archive:
         finalize(report, overwrite and os.path.lexists(output), self.checkpoint)
         self.small.flush()
         if overwrite and output.is_file() and self.service in ("confluence", "youtrack"):
-            loss = lost_history(output, report["gaps"], self._records, self.paths)
+            loss = lost_history(output, self._records, self.paths)
             if loss:
+                if self.checkpoint:
+                    self.checkpoint.discard_json()
                 if allow_retry:
                     raise RetryGaps
-                raise RuntimeError(f"Missing previously saved history: {loss}. Previous ZIP preserved.")
+                raise RuntimeError(f"Missing or shortened previously saved history: {loss}. Previous ZIP preserved.")
         zpath = self.tmp / "result.zip"
         if self.progress:
             self.progress.phase("packing", len(self.paths))
-        with ExitStack() as stack, ZipFile(zpath, "x", ZIP_DEFLATED) as z:
+        with ExitStack() as stack, ZipFile(zpath, "x", ZIP_DEFLATED, compresslevel=2) as z:
             packed = stack.enter_context(self.small.path.open("rb")) if self.small.offset else None
             for name, local in self.paths.items(ordered=True):
                 if self.progress:
@@ -600,15 +658,22 @@ class Archive:
                     continue
                 if self.resources[name]["kind"] == "file":
                     archive_binary(z, local, name, self.checkpoint)
+                    self.catalogs.file(name, self.resources[name]["scope"])
                 else:
                     z.write(local, name)
                 local.unlink()
+            if self.checkpoint:
+                self.checkpoint.tag_objects(z)
+            if overwrite:
+                protect_refresh(output, z, self.service, self.checkpoint)
+            self.catalogs.write(z, report)
             write_json(z, report)
             with z.open("report.txt", "w", force_zip64=True) as summary:
                 def line(text):
                     summary.write((text + "\n").encode())
                 line(f"{self.service} ({self.mode})")
                 line(f"Outcome: {report['outcome']}")
+                line(f"DataExporter {EXPORTER_VERSION}")
                 line(f"Saved: {report['counts']}")
                 line(f"Resources: {dict(counts)}")
                 line("Groups:")
@@ -654,7 +719,7 @@ def run_cli(service, export_fn, argv=None, configure=None, prepare=None):
         return value.strip()
     try:
         args.output = archive_path(args, service)
-        if not args.overwrite and os.path.lexists(args.output):
+        if not args.preflight and not args.overwrite and os.path.lexists(args.output):
             raise ValueError("Archive already exists; use --overwrite or REFRESH=1.")
         base = fixed.get(service) or args.url or setting("URL", "HTTPS server URL")
         entered, base = base, site_url(service, base)
@@ -677,8 +742,11 @@ def run_cli(service, export_fn, argv=None, configure=None, prepare=None):
             verify_login(service, api)
             if prepare:
                 prepare(args)
+            if args.preflight:
+                from export_preview import preview
+                return preview(service, api, args, ApiError)
             args.output.parent.mkdir(parents=True, exist_ok=True)
-            settings = {k: v for k, v in vars(args).items() if k not in ("workers", "output", "overwrite")}
+            settings = {k: v for k, v in vars(args).items() if k not in ("workers", "output", "overwrite", "preflight")}
             def attempt():
                 with tempfile.TemporaryDirectory(dir=api.checkpoint.work, prefix=".export-") as tmp:
                     out = Archive(tmp, service, args.workers, api.progress, api.checkpoint)

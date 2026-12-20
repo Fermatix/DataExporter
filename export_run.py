@@ -21,8 +21,10 @@ import struct
 from contextvars import ContextVar
 from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED, ZIP_STORED
 
+from http_support import PackedJSON, _SIGNED_LINK
+from export_index import Index
 from export_stop import check_stop, interruptible
-from export_guard import check_selection
+from export_guard import check_selection, output_lock
 
 
 def _digest(value):
@@ -31,7 +33,7 @@ def _digest(value):
 
 _CACHE_TTL = 24 * 3600
 _STRONG_ETAG = re.compile(r'"[!#-~]*"')
-_SIGNED_LINK = re.compile(rb"[?&](?:x-amz-signature|x-goog-signature|signature|sign|sig|expires|token)=", re.I)
+
 _CHUNK = 64 * 1024
 _SYNC_BYTES = 16 * 1024 * 1024
 
@@ -392,11 +394,12 @@ class Checkpoint:
         self.lock = Lock()
         self.thread = local()
         self.active_files = {}
+        self.object_tags = Index()
         self.hits = self.resumed_bytes = 0
         self.saved = 0
         self.invalid = False
         self.prior = None
-        self.prior_path = prior_path
+        self.prior_output = self.prior_path = prior_path
         self.selection = None
         self.identity = path.name.rpartition("-")[2]
         self.retrying = False
@@ -486,6 +489,7 @@ class Checkpoint:
         """Rebuild staging from good reads; invalid pages have already been evicted."""
         self.db.commit()
         self._recover_packed()
+        self.object_tags = Index()
         self.previous = self.db.execute("SELECT IFNULL(MAX(rowid),0) FROM reads").fetchone()[0]
 
     def json(self, key, read, *, temporary=False):
@@ -512,11 +516,15 @@ class Checkpoint:
                 return result
         result, raw = read()
         # Short-lived download links can expire well before the checkpoint does.
-        if not temporary and (b"?" not in raw or not _SIGNED_LINK.search(raw)):
-            self._record(key, zlib.compress(raw, 1))
+        if isinstance(raw, PackedJSON):
+            signed, data = raw.signed, raw.body
+        else:
+            signed = b"?" in raw and _SIGNED_LINK.search(raw)
+            data = zlib.compress(raw, 1)
+        if not temporary and not signed:
+            self._record(key, data)
         elif not self.retrying:
             # Generated links must never be reused after a process restart.
-            data = zlib.compress(raw, 1)
             with self.lock:
                 self.db.execute("INSERT OR REPLACE INTO volatile VALUES (?,?)", (key, data))
         return result
@@ -583,6 +591,23 @@ class Checkpoint:
                 return None
             return self.db.execute("SELECT member,etag,size FROM prior WHERE identity=?",
                                    (_digest([self.identity, key, source]),)).fetchone()
+
+    def accept_object(self, member, request, tag, body):
+        if not tag or len(tag) > 1024 or not _STRONG_ETAG.fullmatch(tag):
+            return
+        signed = body.signed if isinstance(body, PackedJSON) else _SIGNED_LINK.search(body)
+        if signed:
+            return
+        identity = _digest([self.identity, request, member])
+        self.object_tags[member] = [identity, tag]
+
+    def tag_objects(self, archive):
+        # Only the central directory needs the validator; the JSONL stays portable.
+        for member, (key, tag) in self.object_tags.items():
+            info = archive.NameToInfo.get(member)
+            if info and info.file_size:
+                data = b"DEX1" + bytes.fromhex(key) + tag.encode("ascii")
+                info.extra += struct.pack("<HH", 0xDAE1, len(data)) + data
 
     def validator(self, local):
         with self.lock:
@@ -672,11 +697,12 @@ class Checkpoint:
 
 @contextmanager
 def export_run(client, service, output, scope, *, selection=None, quick=False):
-    if selection is not None:
-        check_selection(output, service, "quick" if quick else "full", selection)
-    with interruptible(), _run_state(client, service, output, scope):
-        client.checkpoint.selection = selection
-        yield
+    with output_lock(output):
+        if selection is not None:
+            check_selection(output, service, "quick" if quick else "full", selection)
+        with interruptible(), _run_state(client, service, output, scope):
+            client.checkpoint.selection = selection
+            yield
 
 
 @contextmanager

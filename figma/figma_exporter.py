@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from export_support import prefetch
 from export_run import checked_pages, validate_download
 from export_stop import check_stop
-from service_export import ApiError, InvalidDownload, run_cli, segment
+from service_export import read_object, ApiError, InvalidDownload, run_cli, segment
 
 
 def valid_key(raw):
@@ -172,14 +172,35 @@ def _png(api, url, target):
     return size
 
 
-def render_urls(api, key, nodes, version):
+def _render(api, url, target, fmt):
+    if fmt == "png":
+        return _png(api, url, target)
+
+    def validate(path, size):
+        with path.open("rb") as src:
+            head = src.read(8192)
+            if fmt == "pdf":
+                src.seek(max(0, size - 1024))
+                if head.startswith(b"%PDF-") and b"%%EOF" in src.read():
+                    return
+            elif re.match(br"^\s*(?:<\?xml[^>]*>\s*)?<svg[\s>]", head.removeprefix(b"\xef\xbb\xbf")):
+                return
+        raise InvalidDownload(f"Invalid {fmt.upper()} response")
+
+    with validate_download(validate):
+        size = api.external_download(url, target)
+    validate(target, size)
+    return size
+
+
+def render_urls(api, key, nodes, version, fmt="png"):
     """Split the batch breadth first. Stop probing a likely outage after 13 failures."""
     pending = deque([[n["id"] for n in nodes]])
     images, failed = {}, set()
     failures = 0
     while pending and (images or failures < 13):
         ids = pending.popleft()
-        params = {"format": "png", "scale": 1, "ids": ",".join(ids)}
+        params = {"format": fmt, "scale": 1, "ids": ",".join(ids)}
         if version:
             params["version"] = version
         try:
@@ -274,12 +295,12 @@ def export(api, out, args):
         def document():
             params = {"geometry":"paths","plugin_data":"shared","branch_data":"true"}
             try:
-                data = api.get(path, params)
+                data = read_object(api, prefix + "document.jsonl", path, params)
             except ApiError as exc:
                 if exc.status not in (400,413):
                     raise
                 del params["geometry"]
-                data = api.get(path, params)
+                data = read_object(api, prefix + "document.jsonl", path, params)
                 out.note(f"{key}: full geometry rejected (HTTP {exc.status}); saved document without vector paths.")
             if not isinstance(data.get("document"),dict):
                 raise ValueError("Figma returned no document.")
@@ -291,6 +312,38 @@ def export(api, out, args):
             stats["name"] = current.get("name")
             stats["version"] = current.get("version")
             stats["editor_type"] = current.get("editorType")
+        def renders(nodes, version, directory, fmt, workers):
+            for offset in range(0, len(nodes), 40):
+                batch = nodes[offset:offset+40]
+                images, failed, unverified = render_urls(api, key, batch, version, fmt)
+                if unverified:
+                    out.note(f"{key}: stopped splitting after HTTP 500; {len(unverified)} {fmt} nodes unverified.")
+                def render(node):
+                    node_id = node["id"]
+                    result = {**node, "node_id": node_id, "version": version, "format": fmt, "requested_path": None}
+                    if node_id in failed or node_id in unverified:
+                        result["error"] = "HTTP 500" if node_id in failed else "unverified"
+                    elif url := images.get(node_id):
+                        member = prefix + directory + fmt + "/" + segment(node_id) + "." + fmt
+                        out.file(member, lambda t: _render(api, url, t, fmt), scope=key, recoverable=(500, 502, 503, 504))
+                        if out.resources[member]["status"] == "saved":
+                            result["requested_path"] = member
+                        else:
+                            result["error"] = out.resources[member]["reason"]
+                    return result
+
+                with prefetch(render, batch, min(workers, len(batch))) as results:
+                    for result in results:
+                        if not result["requested_path"]:
+                            if fmt == "png" and not directory:
+                                category = ("unverified_renders" if result.get("error") == "unverified" else
+                                            "failed_renders" if result.get("error") else "null_renders")
+                                stats[category] = stats.get(category, 0) + 1
+                            elif not images.get(result["node_id"]):
+                                out.gap(prefix + directory + fmt + "/" + segment(result["node_id"]) + "." + fmt,
+                                        kind="file", scope=key, reason=result.get("error", "Null render"))
+                        yield result
+
         if current and not args.quick:
             thumbnail = current.get("thumbnailUrl")
             nodes = list(render_targets(current["document"]))
@@ -298,36 +351,8 @@ def export(api, out, args):
             if thumbnail:
                 out.file(prefix+"thumbnail", lambda target:api.external_download(thumbnail, target), scope=key)
             stats["render_targets"] = len(nodes)
-            def renders():
-                for offset in range(0,len(nodes),40):
-                    batch = nodes[offset:offset+40]
-                    images, failed, unverified = render_urls(api, key, batch, stats["version"])
-                    if unverified:
-                        out.note(f"{key}: stopped splitting after repeated HTTP 500; {len(unverified)} nodes unverified.")
-                        stats["unverified_renders"] = stats.get("unverified_renders", 0) + len(unverified)
-                    if failed:
-                        out.note(f"{key}: {len(failed)} nodes still failed to render after HTTP 500.")
-                        stats["failed_renders"] = stats.get("failed_renders", 0) + len(failed)
-                    def png(n):
-                        node_id = n["id"]
-                        if node_id in failed or node_id in unverified:
-                            return dict(node_id=node_id, name=n["name"], type=n["type"],
-                                        requested_path=None, error="HTTP 500" if node_id in failed else "unverified")
-                        url = images.get(node_id)
-                        member = prefix+"png/"+segment(node_id)+".png" if url else None
-                        if member:
-                            out.file(member, lambda t: _png(api, url, t), scope=key)
-                            if out.resources[member]["status"] != "saved":
-                                return dict(node_id=node_id, name=n["name"], type=n["type"],
-                                            requested_path=None, error=out.resources[member]["reason"])
-                        return dict(node_id=node_id, name=n["name"], type=n["type"], requested_path=member)
-
-                    with prefetch(png, batch, min(asset_workers, len(batch))) as results:
-                        for result in results:
-                            if result["requested_path"] is None and not result.get("error"):
-                                stats["null_renders"] += 1
-                            yield result
-            rows("renders", renders())
+            for fmt in ("png", "svg", "pdf"):
+                rows("renders" if fmt == "png" else fmt + "-renders", renders(nodes, stats["version"], "", fmt, asset_workers))
             nodes.clear()
 
         def fill(item):
@@ -335,6 +360,8 @@ def export(api, out, args):
             member = prefix+"fills/"+segment(ref) if url else None
             if member:
                 out.file(member, lambda t: api.external_download(url, t), scope=key)
+                if out.resources[member]["status"] != "saved":
+                    return dict(image_ref=ref, requested_path=None, error=out.resources[member]["reason"])
             return dict(image_ref=ref, requested_path=member)
 
         def fills():
@@ -352,27 +379,35 @@ def export(api, out, args):
         for name in ("meta","components","component_sets","styles","variables/local","variables/published","dev_resources"):
             one(name, lambda:api.get(path+"/"+name))
         def versions():
-            for item in pages(api,path+"/versions","versions",{"page_size":50}):
+            def version(item):
                 ver = item["id"]
                 if not args.quick:
                     member = "versions/"+segment(ver)
                     def historical():
                         query = {"version":ver, "geometry":"paths", "plugin_data":"shared"}
                         try:
-                            data = api.get(path, query)
+                            data = read_object(api, prefix + member + ".jsonl", path, query)
                         except ApiError as exc:
                             if exc.status not in (400, 413):
                                 raise
                             del query["geometry"]
-                            data = api.get(path, query)
+                            data = read_object(api, prefix + member + ".jsonl", path, query)
                             out.note(f"{key}: version {ver} retried without vector paths after HTTP {exc.status}.")
                         if data.get("version") != ver or not isinstance(data.get("document"), dict):
                             out.gap(prefix+member+".jsonl", kind="jsonl", scope=key,
                                     reason=f"Response missing document or does not match requested version {ver}")
                             return
                         yield data
+                        if ver != stats.get("version"):
+                            targets = list(render_targets(data["document"]))
+                            del data
+                            rows(member+"/renders", renders(targets, ver, member+"/", "png", 1))
                     rows(member, historical())
-                yield item
+                return item
+
+            listing = pages(api, path+"/versions", "versions", {"page_size":50})
+            with prefetch(version, listing, asset_workers) as results:
+                yield from results
         rows("versions", versions())
         return branches
 

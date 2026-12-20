@@ -1,6 +1,8 @@
 """Reporting and bounded I/O concurrency shared by both command-line exporters."""
 from __future__ import annotations
 
+from collections import deque
+from contextvars import copy_context
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 import csv
@@ -12,9 +14,11 @@ from shutil import copyfileobj
 import sys
 from zipfile import ZIP_STORED, ZipInfo
 
+from export_catalog import Catalogs
 from export_run import check_space
 from export_stop import check_stop
-from export_report import finalize, write_json
+from export_report import EXPORTER_VERSION, finalize, write_json
+from export_guard import protect_refresh
 
 
 DEFAULT_WORKERS = 8
@@ -65,6 +69,7 @@ def worker_count(value):
 
 
 def archive_options(parser, quick_help):
+    parser.add_argument("--preflight", action="store_true", help="Probe read access and sample sizes without writing a ZIP")
     parser.add_argument("--quick", action="store_true", help=quick_help + " (default: full export)")
     parser.add_argument("--output", type=Path, help="ZIP path (default directory: EXPORT_DIR or exports/)")
     parser.add_argument("--workers", type=worker_count, default=DEFAULT_WORKERS,
@@ -79,6 +84,26 @@ def archive_path(args, name):
         return args.output
     suffix = "-quick" if args.quick else ""
     return Path(os.environ.get("EXPORT_DIR") or "exports") / f"{name}{suffix}.zip"
+
+
+def bounded_map(pool, fn, items, window):
+    """Share a child pool without unbounded futures or losing read tracking."""
+    if pool is None:
+        yield from map(fn, items)
+        return
+    pending = deque()
+    try:
+        for item in items:
+            pending.append(pool.submit(copy_context().run, fn, item))
+            if len(pending) >= window:
+                yield pending.popleft().result()
+        while pending:
+            yield pending.popleft().result()
+    finally:
+        if pending:
+            for task in pending:
+                task.cancel()
+            wait(pending)
 
 
 def independent_reads(function, take, workers):
@@ -140,6 +165,7 @@ def prefetch(function, items, workers):
 
 class Report:
     def __init__(self, source, full, workers, scope):
+        self.catalogs = Catalogs(source)
         self.data = {"source": source, "mode": "full" if full else "quick",
                      "workers": workers, "scope": scope, "started_utc": timestamp(),
                      "counts": {}, "groups": {}, "checks": {}, "not_verified": []}
@@ -181,8 +207,12 @@ class Report:
         }
         d["findings"] = {key: n for key, n in discrepancies.items() if n}
         finalize(d, replacing, checkpoint)
+        if replacing and checkpoint and not d.get("interrupted"):
+            checkpoint.close_archive()
+            protect_refresh(checkpoint.prior_output, archive, d["source"], checkpoint)
+        self.catalogs.write(archive, d)
         write_json(archive, d)
-        lines = [f'{d["source"]} export ({d["mode"]})', f'Outcome: {d["outcome"]}', f'Scope: {d["scope"]}',
+        lines = [f'{d["source"]} export ({d["mode"]})', f'DataExporter {EXPORTER_VERSION}', f'Outcome: {d["outcome"]}', f'Scope: {d["scope"]}',
                  f'{d["started_utc"]} — {d["finished_utc"]}']
         if d.get("interrupted"):
             stop = d["interrupted"]

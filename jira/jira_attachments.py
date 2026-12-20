@@ -7,6 +7,7 @@ https://docs.atlassian.com/software/jira/docs/api/REST/9.12.0/#api/2/attachment
 
 from __future__ import annotations
 
+from export_support import bounded_map
 from contextlib import ExitStack
 from http.client import HTTPException
 from pathlib import Path
@@ -180,6 +181,7 @@ def save_attachments(client: JiraClient, issue: dict[str, Any], staging: Path, s
                 directory.mkdir(mode=0o700, exist_ok=True)
                 if directory.is_symlink() or not directory.is_dir():
                     raise ExportError("Небезопасный каталог для вложений.")
+            jobs = []
             for item in items:
                 if not isinstance(item, dict):
                     raise ExportError("Некорректные метаданные вложения Jira.")
@@ -193,6 +195,10 @@ def save_attachments(client: JiraClient, issue: dict[str, Any], staging: Path, s
                 url = (f"{client.api_url}/rest/api/3/attachment/content/{identifier}?redirect=false"
                        if cloud else _download_url(client.url, item, identifier))
                 path = directory / _member_name(identifier, item.get("filename"))
+                jobs.append((item, identifier, size, url, path))
+
+            def download(job):
+                item, identifier, size, url, path = job
                 gap = None
                 try:
                     download_file(client, (identifier, size), path,
@@ -206,12 +212,16 @@ def save_attachments(client: JiraClient, issue: dict[str, Any], staging: Path, s
                     if login_wall:
                         gap["note"] = ("Download redirected to a login page or denied. On Jira Server / Data Center "
                                        "attachments need Jira 8.17+ for Personal Access Tokens; SSO may intercept /secure/attachment.")
+                return item, path, gap
+
+            pool = getattr(client, "attachment_pool", None)
+            for item, path, gap in bounded_map(pool if len(jobs) > 1 else None, download, jobs,
+                                               getattr(client.network_slots, "maximum", 1)):
                 if gap:
-                    path.unlink(missing_ok=True)  # No empty placeholder for a skipped download.
                     skipped.append(gap)
                     item.pop("archivePath", None)
-                    continue
-                saved.append((item, path.relative_to(staging).as_posix()))
+                else:
+                    saved.append((item, path.relative_to(staging).as_posix()))
             for item, relative in saved:
                 item["archivePath"] = relative
             fields["attachment"] = items

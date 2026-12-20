@@ -11,7 +11,7 @@ from urllib.parse import quote, unquote, urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from export_index import IdSet
 from export_run import checked_pages, validate_download
-from service_export import ApiError, run_cli, segment
+from service_export import read_object, ApiError, run_cli, segment
 if __package__:
     from .yt_schema import Catalog
 else:
@@ -22,7 +22,7 @@ BUNDLES = "admin/customFieldSettings/bundles/"
 CUSTOM_FIELDS = "admin/customFieldSettings/customFields"
 PROJECTS = "admin/projects"
 ROOTS = (
-    "issues", "articles", PROJECTS, "agiles", "users", "users/me", "groups", "roles", "assignedRoles",
+    "issues", "articles", "workItems", PROJECTS, "agiles", "users", "users/me", "groups", "roles", "assignedRoles",
     "permissions", "admin/organizations", "issueLinkTypes", "savedQueries", "tags",
     CUSTOM_FIELDS, "admin/customFieldSettings/types",
     *(BUNDLES + name for name in ("build", "enum", "ownedField", "state", "user", "version")),
@@ -35,7 +35,7 @@ CHILDREN = {
     "issues": ("attachments", "comments", "customFields", "links", "sprints", "tags",
                "timeTracking", "timeTracking/workItems", "vcsChanges"),
     "articles": ("attachments", "comments", "childArticles", "tags"),
-    PROJECTS: ("customFields", "team", "team/groups", "team/ownUsers", "team/users",
+    PROJECTS: ("articles", "issues", "customFields", "team", "team/groups", "team/ownUsers", "team/users",
                "timeTrackingSettings", "timeTrackingSettings/workItemTypes"),
     "agiles": ("sprints",), "groups": ("ownUsers", "subGroups", "users"),
     "users": ("tags", "savedQueries", "profiles/general", "profiles/notifications",
@@ -172,7 +172,7 @@ class Export:
             return
         fields, collection = self.catalog.response(template)
         if template in {"issues/{id}/links/{issueLinkId}/issues", "articles/{id}/childArticles",
-                        "issues/{id}/sprints"}:
+                        "issues/{id}/sprints", "admin/projects/{id}/issues", "admin/projects/{id}/articles"}:
             # Membership edges have full records in their own inventories.
             fields = "id,$type"
 
@@ -180,7 +180,7 @@ class Export:
             if collection:
                 records = pages(self.api, path, fields, self.out.note)
             else:
-                record = self.api.get("api/" + path, {"fields": fields})
+                record = read_object(self.api, member + ".jsonl", "api/" + path, {"fields": fields})
                 if not isinstance(record, dict):
                     raise ValueError(f"Expected an object from {path}")
                 records = (record,)
@@ -237,6 +237,7 @@ class Export:
         try:
             external, source = download_source(self.api.base_url, url)
         except ValueError as exc:
+            no_url.add(key)
             self.out.note(f"{prefix}: {exc}")
             return
 
@@ -269,6 +270,8 @@ class Export:
         template = root + "/{id}"
         saved, no_url, attempted = set(), set(), {}
 
+        if root == PROJECTS:
+            self.read(template, path, directory + "/settings")
         if root == "articles":
             self.article_revisions(path, directory)
             content = row.get("content")
@@ -306,7 +309,7 @@ class Export:
         for missing in sorted(no_url - saved):
             member = f"{directory}/files/{segment(missing)}"
             if missing not in attempted:
-                self.out.gap(member, kind="file", scope=directory, reason="No download URL in attachment metadata")
+                self.out.gap(member, kind="file", scope=directory, reason="No usable download URL in attachment metadata")
                 self.out.note(f"{member}: no download URL in attachment metadata")
         if root == "issues":
             self.activities(template + "/activitiesPage", path + "/activitiesPage",
@@ -368,10 +371,13 @@ def export_fn(api, out, args):
             out.progress.phase("collections", len(ROOTS) + 1)
         for root in ROOTS:
             visit = (lambda row, r=root: submit(r, row)) if root in CHILDREN else None
-            export.read(root, root, root, visit)
+            export.read(root, root, "inventory/users" if root == "users" else root, visit)
             if out.progress:
                 out.progress.advance(steps=1)
         export.activities("activitiesPage", "activitiesPage", "articles/activities", ARTICLE_CATEGORIES)
+        # The site-wide cursor can include events for issues missed by the per-issue traversal.
+        if not args.quick:
+            export.activities("activitiesPage", "activitiesPage", "issues/activities", ISSUE_CATEGORIES)
         for future in pending:
             future.result()
         if out.progress:

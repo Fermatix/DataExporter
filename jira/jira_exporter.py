@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 from contextlib import closing, contextmanager
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import hashlib
 from datetime import datetime, timezone
@@ -38,7 +39,7 @@ from jira_errors import ExportError, JiraHTTPError
 from jira_inventory import JiraInventory
 
 from export_support import DEFAULT_WORKERS, Report, archive_binary, archive_options, archive_path, csv_formatter, prefetch, worker_count
-from http_support import AdaptiveLimit, ConnectionPool, json_body, request_settings
+from http_support import AdaptiveLimit, ConnectionPool, json_response, request_settings
 from export_stop import active_connection, pause
 from export_run import checked_pages, export_run, retry_export
 
@@ -183,6 +184,7 @@ class JiraClient:
         self.page_size = page_size
         self.network_slots = AdaptiveLimit(DEFAULT_WORKERS)
         self.progress = self.checkpoint = None
+        self.service_projects = set()
         self.parallel_projects = False
         self.search_checks = {}
         if not token:
@@ -244,8 +246,7 @@ class JiraClient:
             )
             try:
                 with self.network_slots, self.opener.open(req, timeout=self.timeout) as response:
-                    body = json_body(response, self.progress)
-                result = json.loads(body)
+                    result, body = json_response(response, self.progress)
                 if not isinstance(result, list if expect_list else dict):
                     raise ExportError("Jira вернула неожиданный формат JSON.")
                 return result, body
@@ -618,6 +619,35 @@ def issue_project(issue: dict[str, Any]) -> str:
     return key
 
 
+class IssueInventory:
+    """Collect small detail members in RAM. Spill a large issue to one flat stream."""
+    def __init__(self):
+        self.data = tempfile.SpooledTemporaryFile(max_size=128 * 1024)
+        self.members = []
+
+    @contextmanager
+    def open(self, name, mode, *, force_zip64):
+        start = self.data.tell()
+        yield self.data
+        self.members.append((name, start, self.data.tell() - start))
+
+    def writestr(self, name, data):
+        with self.open(name, "w", force_zip64=True) as out:
+            out.write(data)
+
+    def publish(self, archive):
+        with self.data:
+            for name, start, size in self.members:
+                self.data.seek(start)
+                with archive.open(name, "w", force_zip64=True) as out:
+                    while size:
+                        chunk = self.data.read(min(size, 256 * 1024))
+                        if not chunk:
+                            raise ExportError("Truncated issue inventory")
+                        out.write(chunk)
+                        size -= len(chunk)
+
+
 def prepare_issue(client, issue, staging, histories=None):
     # Search pages retain their issue dicts until the last row is yielded. Keep
     # large comments, histories and worklogs owned only by the bounded worker queue.
@@ -628,10 +658,14 @@ def prepare_issue(client, issue, staging, histories=None):
         skipped = []
         enrich_issue(client, issue, skipped, histories)
         save_attachments(client, issue, local, skipped)
-        with ZipFile(local / "inventory.zip", "x") as spool:
-            inventory = JiraInventory(client, spool)
+        spool = IssueInventory()
+        inventory = JiraInventory(client, spool)
+        try:
             inventory.issue(issue)
-        return issue, local, skipped, inventory.coverage
+        except BaseException:
+            spool.data.close()
+            raise
+        return issue, local, skipped, inventory.coverage, spool
     except ExportError as exc:
         raise ExportError(f"Задача {issue.get('key', '?')}: {exc}") from None
 
@@ -660,6 +694,16 @@ def quick_project_reads(groups, staging, workers):
         yield read_groups()
 
 
+@contextmanager
+def attachment_workers(client, workers):
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        client.attachment_pool = pool if workers > 1 else None
+        try:
+            yield
+        finally:
+            client.attachment_pool = None
+
+
 def write_archive(client, jql, project, dest, staging, fields, extra_fields, delimiter, full, workers, replacing=False):
     client.network_slots = AdaptiveLimit(workers)
     client.search_checks.clear()
@@ -682,10 +726,12 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
     stems: dict[str, str] = {}
     used: set[str] = set()
     count = 0
-    with ZipFile(dest, "w", compression=ZIP_DEFLATED) as archive:
+    with (ZipFile(dest, "w", compression=ZIP_DEFLATED, compresslevel=2) as archive,
+          attachment_workers(client, workers)):
         inventory = JiraInventory(client, archive) if full else None
         if inventory and jql is None:
             inventory.site()
+            inventory.service_site()
             def include_archived(live):
                 seen_projects = set()
                 for key, issues in live:
@@ -745,9 +791,9 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
                             issues = with_histories(client, issues)
                             prepare = lambda pair: prepare_issue(client, pair[0], staging, pair[1])
                         else:
-                            prepare = lambda issue: (issue, None, [], {})
+                            prepare = lambda issue: (issue, None, [], {}, None)
                         with prefetch(prepare, issues, workers if full else 1) as prepared:
-                            for issue, local, skipped, coverage in prepared:
+                            for issue, local, skipped, coverage, spool in prepared:
                                 if skipped:
                                     r["unavailable"][issue.get("key") or issue["id"]] = skipped
                                 identity = issue.get("id") or issue.get("key")
@@ -759,10 +805,7 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
                                     query_counts[query] = query_counts.get(query, 0) + 1
                                 if inventory:
                                     details.update(coverage)
-                                    with ZipFile(local / "inventory.zip") as spool:
-                                        for info in spool.infolist():
-                                            with spool.open(info) as src, archive.open(info.filename, "w", force_zip64=True) as out:
-                                                shutil.copyfileobj(src, out)
+                                    spool.publish(archive)
                                 f = issue.get("fields") or {}
                                 if full:
                                     for item in f.get("attachment") or []:
@@ -782,6 +825,7 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
                                         ("histories", issue.get("changelog"), "histories")):
                                     if isinstance(collection, dict) and isinstance(collection.get(member), list):
                                         stats[column] += len(collection[member])
+                                report.catalogs.observe("issues.jsonl", issue)
                                 row = issue_row(issue, client.url, extra_fields)
                                 line = json_line(issue)
                                 csv_line = formatter.writerow(row)
@@ -994,6 +1038,9 @@ def main(argv: list[str] | None = None) -> int:
                             args.cloud_id, timeout, retries)
         with closing(client):
             print(f"Вход в Jira выполнен: {client.verify_login()}", file=sys.stderr)
+            if args.preflight:
+                from export_preview import preview
+                return preview("jira", client, args, ExportError, jql)
             if os.path.lexists(output) and not args.overwrite:
                 raise ExportError(f"Файл уже существует: {output}. Используйте REFRESH=1 или --overwrite.")
             scope = (client.url, client.api_url, client.authorization, client.jira_type, jql, client.page_size,

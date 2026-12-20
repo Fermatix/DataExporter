@@ -10,4 +10,8 @@ Full mode downloads visible comment, worklog and change-history pages and attach
 
 The full report compares saved issue IDs with a second search and attachment sizes with Jira metadata. Access denials and unsupported collections are listed in `report.json`. Jira may hide objects without reporting them. Full mode also tries an issue search for each archived project it discovers. Jira can exclude archived issues even when both searches agree. Neither mode is a snapshot or a backup of Jira configuration, app data or Assets.
 
+Full exports save sprint details, issue membership and properties under `inventory/sprints/`. Changes to the Sprint field appear under `inventory/issues/<key>/sprint-changes.jsonl`. For service projects, `service/` under each issue includes available request details, SLAs, approvals, participants, comments, attachment metadata, status history and transitions.
+
+An unfiltered full run discovers service desks, queues, customers, organizations and request types under `inventory/service/`. For Cloud Assets use `JIRA_CLOUD_ID` and credentials with workspace access to include schemas, object types and objects with attributes. AQL uses read-only POST searches. Unsupported or denied resources appear in the report.
+
 An unfiltered full export also requests the available Jira audit records under `inventory/site/audit.jsonl`; this can require administrator access. The issue changelog and audit records do not contain historical knowledge-base page bodies. For a Jira Service Management portal linked to Confluence Cloud, also run `make confluence` against its Confluence site.

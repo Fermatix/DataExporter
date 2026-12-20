@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from export_support import independent_reads
 from export_index import IdSet
 from export_run import checked_pages, validate_download
-from service_export import ApiError, run_cli, segment
+from service_export import read_object, ApiError, run_cli, segment
 
 
 ME = "1/members/me"
@@ -39,8 +39,8 @@ def objects(api, path, params=None):
     yield from data
 
 
-def single(api, path, params=None):
-    data = api.get(path, params)
+def single(api, path, params=None, *, member=None):
+    data = read_object(api, member, path, params)
     if not isinstance(data, dict):
         raise ValueError(f"Expected a Trello object at {path}")
     yield data
@@ -161,9 +161,22 @@ def optional_file(out, scope, path, writer, expected=None):
 
 def attachment_files(api, out, scope, card_id, attachments):
     for att in attachments:
-        if att.get("isUpload") is not True:
-            continue
         aid = att["id"]
+        if att.get("isUpload") is not True:
+            link = att.get("url")
+            target = f"{scope}/attachments/{segment(aid)}/external"
+            if not isinstance(link, str) or not link.lower().startswith("https://"):
+                out.gap(target, kind="file", scope=scope, reason="External attachment needs a public HTTPS URL")
+                continue
+            def external(dest):
+                size = api.external_download(link, dest)
+                with dest.open("rb") as stream:
+                    head = stream.read(1024).lstrip().lower()
+                if not size or head.startswith((b"<!doctype html", b"<html")):
+                    raise ValueError("External link returned a web page")
+                return size
+            optional_file(out, scope, target, external, att.get("bytes"))
+            continue
         # fileName is stable after display-name edits. Older records only have a URL.
         filename = att.get("fileName")
         if not filename:
@@ -174,7 +187,9 @@ def attachment_files(api, out, scope, card_id, attachments):
         try:
             quoted = part(filename)
         except ValueError:
-            out.note(f"{scope}/attachments/{aid}: missing or unsafe download filename.")
+            out.gap(f"{scope}/attachments/{segment(aid)}", kind="file", scope=scope,
+                    reason="Missing or unsafe download filename")
+            out.note(f"{scope}: missing or unsafe download filename for attachment {segment(aid)}")
             continue
         route = f"1/cards/{part(card_id)}/attachments/{part(aid)}/download/{quoted}"
         target = f"{scope}/attachments/{segment(aid)}/{segment(filename)}"
@@ -186,13 +201,13 @@ def export_board(api, out, board_id, remember_action):
     base = f"1/boards/{part(board_id)}"
     save(out, scope, "board", single(api, base, {
         **ALL, "myPrefs": "true", "tags": "true", "pluginData": "true", "lists": "none",
-    }), extra=True)
+    }, member=scope + "/board.jsonl"), extra=True)
     resources(api, out, scope, base, [
         ("lists", INVENTORY), ("members", ALL),
         ("memberships", {"filter": "all", "member": "true", "member_fields": "all",
                          "orgMemberType": "true"}),
         ("customFields", None), ("checklists", {**ALL, "checkItems": "all", "checkItem_fields": "all"}),
-        ("boardPlugins", None),
+        ("boardPlugins", None), ("plugins", None),
     ])
     labels = save(out, scope, "labels", objects(api, base + "/labels", {**ALL, "limit": 1000}), extra=True)
     if labels == 1000:
@@ -216,12 +231,14 @@ def export_card(api, out, board_id, cid, files, remember_action):
               "memberVoted_fields": "all", "pluginData": "true", "stickers": "true",
               "sticker_fields": "all", "checkItemStates": "true", "customFieldItems": "true"}
     records = []
-    save(out, card_scope, "card", single(api, card_base, detail), records.append, extra=True)
+    save(out, card_scope, "card", single(api, card_base, detail, member=card_scope + "/card.jsonl"), records.append, extra=True)
     if not records:
         resources(api, out, card_scope, card_base, [
             ("checkItemStates", ALL), ("customFieldItems", None), ("membersVoted", ALL),
             ("pluginData", None), ("stickers", ALL),
         ])
+    if records and "pluginData" not in records[0]:
+        resources(api, out, card_scope, card_base, [("pluginData", None)])
     if records and isinstance(records[0].get("attachments"), list):
         attachments = records[0]["attachments"]
     else:

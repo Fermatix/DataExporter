@@ -143,6 +143,8 @@ def archive_files(client, archive, directory, pending, manifest, groups, workers
                 row.update(status="unavailable", reason=denied[key])
             else:
                 row.update(status="saved", archive_path=paths[key])
+            row.update(source="mattermost", name=row["metadata"].get("name"),
+                       size=archive.getinfo(paths[key]).file_size if key in paths else None)
             json_line(manifest, row)
             if progress:
                 progress.advance(objects=int(local is not None and not error), steps=1)
@@ -243,10 +245,11 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
     r = report.data
     client.network_slots = AdaptiveLimit(workers)
 
-    with ZipFile(target, "x", ZIP_DEFLATED) as archive:
+    with ZipFile(target, "x", ZIP_DEFLATED, compresslevel=2) as archive:
         inventory = Inventory(client, archive, indexed=True) if full else None
         include_deleted = False
         if inventory:
+            inventory.catalogs = report.catalogs
             try:
                 include_deleted = client.can_read_deleted_posts()
                 r["checks"]["deleted_posts"] = ("Requested for each channel (system_admin)."
@@ -256,6 +259,7 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
                     raise
                 r["checks"]["deleted_posts"] = f"Not requested: could not read account role ({exc})."
             inventory.site()
+            inventory.supplements(include_deleted)
         channels_iter = inventory.channels() if inventory else client.channels()
         def fetch(channel):
             if full and replacing:
@@ -293,6 +297,7 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
                         metadata = post.get("metadata") or {}
                         file_ids = list(dict.fromkeys([*(post.get("file_ids") or []),
                             *(f["id"] for f in metadata.get("files") or [] if isinstance(f, dict) and f.get("id"))]))
+                        report.catalogs.user(post.get("user_id"))
                         call_files = call_index.observe(post, file_ids)
                         row = {key: post.get(key) for key in COLUMNS}
                         row.update(channel_id=channel_id, file_ids=json.dumps(file_ids))
@@ -314,6 +319,8 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
                         else:
                             stats["file_references"] += len(file_ids) + len(call_files)
                 for call in call_index.rows():
+                    if call.get("unmatched"):
+                        stats["unmatched_call_assets"] = stats.get("unmatched_call_assets", 0) + 1
                     json_line(calls, call)
                 spool.replace(channel_dir / "posts.jsonl")
                 add_post_outputs(archive, channel_dir, f"channels/{id_component(channel_id)}/")
@@ -333,6 +340,12 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
                     progress.phase("file references", references + extra_file_refs)
                 with manifest_path.open("w", encoding="utf-8", newline="\n") as manifest:
                     paths, denied = archive_files(client, archive, directory, pending, manifest, r["groups"], workers)
+                    for info in archive.infolist():
+                        if info.filename.startswith("inventory/emoji/"):
+                            key, leaf = info.filename.split("/")[-2:]
+                            json_line(manifest, dict(source="mattermost", file_id=key, origin_kind="emoji",
+                                                     origin_id=key, name=leaf, size=info.file_size,
+                                                     status="saved", archive_path=info.filename))
         call_count = write_index(archive, calls_path, paths, denied)
         archive.write(channels_path, "channels.jsonl")
         add_post_outputs(archive, directory)
@@ -413,6 +426,9 @@ def main(argv: list[str] | None = None) -> int:
             raise ExportError("A Mattermost token is required.")
         with closing(Client(url, token.strip())) as client:
             print(f"Signed in to Mattermost as @{client.verify_login()}.", file=sys.stderr)
+            if args.preflight:
+                from export_preview import preview
+                return preview("mattermost", client, args, ExportError)
             if not args.overwrite and os.path.lexists(output):
                 raise ExportError(f"Output exists: {output}. Use REFRESH=1 or --overwrite.")
             selected = selection(url, getattr(client, "account_id", None))

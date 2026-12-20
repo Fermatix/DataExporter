@@ -2,16 +2,22 @@
 """Read visible Confluence Cloud data using the v2 and supported v1 REST APIs."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from html.parser import HTMLParser
+from hashlib import sha256
+from http.client import HTTPException
 from pathlib import Path
+import socket
+import ssl
 import sys
 from urllib.parse import parse_qs, quote, urlsplit
 
 # The root Makefile executes this file directly.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from export_support import independent_reads
+from export_support import independent_reads, bounded_map
 from export_run import validate_download
-from service_export import ApiError, run_cli, segment
+from service_export import read_object, ApiError, InvalidDownload, run_cli, segment
 from confluence.confluence_reads import Jobs, pages
 
 
@@ -28,6 +34,25 @@ def component(value):
     return quote(str(value), safe="")
 
 
+class Images(HTMLParser):
+    """Only embedded image sources; ordinary hyperlinks are never fetched."""
+    def __init__(self):
+        super().__init__()
+        self.in_image = False
+        self.links = {}
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "ac:image":
+            self.in_image = True
+        key = "src" if tag == "img" else "ri:value" if tag == "ri:url" and self.in_image else None
+        if key and (url := dict(attrs).get(key)):
+            self.links[url] = None
+
+    def handle_endtag(self, tag):
+        if tag == "ac:image":
+            self.in_image = False
+
+
 class Export:
     def __init__(self, api, out, args, jobs):
         self.api, self.out, self.args, self.jobs = api, out, args, jobs
@@ -36,6 +61,7 @@ class Export:
         self.v2 = self.context + "api/v2/"
         self.roles = False
         self.unknown_types = set()
+        self.revision_pool = None
 
     def many(self, name, path, params=None, *, visit=None, scope=None, offset=False):
         def read():
@@ -50,7 +76,7 @@ class Export:
 
         def read():
             nonlocal value
-            value = self.api.get(path, params)
+            value = read_object(self.api, name + ".jsonl", path, params)
             if not isinstance(value, dict):
                 raise ValueError(f"{path}: expected an object")
             if expected_id is not None and str(value.get("id")) != str(expected_id):
@@ -112,6 +138,11 @@ class Export:
         ]:
             self.many("inventory/" + kind, self.v2 + kind, params,
                       visit=None if kind in ("labels", "tasks") else self.discover(kind))
+        if not self.args.quick:
+            for kind in ("pages", "blogposts"):
+                for status in (("archived", "trashed", "deleted") if kind == "pages" else ("trashed", "deleted")):
+                    self.many(f"inventory/{kind}-{status}", self.v2 + kind, {**STORAGE, "status": status},
+                              visit=self.discover(kind))
         for status in ("current", "archived"):
             self.many("inventory/spaces-" + status, self.v2 + "spaces", {**SPACE, "status": status},
                       visit=self.discover("spaces"))
@@ -226,6 +257,54 @@ class Export:
             # Keep bytes still obtainable from the live link without labelling them as revision N.
             self.out.file(f"{name}/files/current-observed/{filename}", lambda t: self.file_link(link, t), scope=scope)
 
+    def embedded(self, detail, name, scope):
+        if self.args.quick:
+            return
+        storage = ((detail.get("body") or {}).get("storage") or {}).get("value")
+        if not isinstance(storage, str):
+            return
+        parser = Images()
+        parser.feed(storage)
+        parser.close()
+        if not parser.links:
+            return
+
+        def records():
+            for link in parser.links:
+                path = name + "/embedded/" + sha256(link.encode()).hexdigest()
+                def fetch(target):
+                    try:
+                        url = urlsplit(link)
+                        # Never let page markup choose arbitrary authenticated API paths.
+                        if (not url.netloc or url.netloc.lower() == urlsplit(self.api.base_url).netloc.lower()):
+                            if not url.path.startswith(("/wiki/download/", "/download/")):
+                                raise InvalidDownload("Unsupported local image URL")
+                            size = self.file_link(link, target)
+                        else:
+                            size = self.api.external_download(link, target)
+                        with target.open("rb") as stream:
+                            if not size or stream.read(1024).lstrip().lower().startswith((b"<!doctype html", b"<html")):
+                                raise InvalidDownload("Expected an image, received an empty response or HTML")
+                        return size
+                    except (ValueError, socket.gaierror, ssl.SSLError, ConnectionError, TimeoutError, HTTPException) as exc:
+                        raise InvalidDownload("Invalid or inaccessible embedded image") from exc
+                self.out.file(path, fetch, scope=scope, recoverable=(401, 500, 502, 503, 504))
+                yield {"url": link, "archive_path": path if self.out.resources[path]["status"] == "saved" else None}
+        self.out.rows(name + "/embedded.jsonl", records(), scope=scope)
+
+    def draft(self, name, route, scope, key):
+        def read():
+            try:
+                data = self.api.get(route, {**STORAGE, "get-draft": "true", "status": "draft"})
+            except ApiError as exc:
+                if exc.status == 404:
+                    return
+                raise
+            if data.get("status") == "draft" and str(data.get("id")) == str(key):
+                self.embedded(data, name + "/draft", scope)
+                yield data
+        self.out.rows(name + "/draft.jsonl", read(), scope=scope)
+
     def content(self, kind, row, name, route, scope):
         custom = kind == "custom-content"
         attachment = kind == "attachments"
@@ -258,6 +337,9 @@ class Export:
                 self.out.gap(name + "/detail.jsonl", kind="jsonl", scope=scope,
                              reason="Missing storage body")
         record = {**row, **(detail or {})}
+        self.embedded(record, name, scope)
+        if not self.args.quick and kind in ("pages", "blogposts") and row.get("status") not in ("trashed", "deleted"):
+            self.draft(name, route, scope, row["id"])
         prop = self.v2 + "comments/" + component(row["id"]) if kind in COMMENTS else route
         self.many(name + "/properties", prop + "/properties", scope=scope)
         self.one(name + "/operations", route + "/operations", scope=scope)
@@ -327,11 +409,16 @@ class Export:
                         raise
                     self.out.note(f"{scope}: version listing rejected bodies; retrying metadata and individual revisions.")
                     yield from pages(self.api, route + "/versions", {})
-            for item in listing():
+            def unique():
+                for item in listing():
+                    number = item["number"]
+                    if number not in seen:
+                        seen.add(number)
+                        yield item
+
+            def read_version(item):
                 number = item["number"]
-                if number in seen:
-                    continue
-                seen.add(number)
+                saved = 0
                 stem = name + "/versions/" + segment(number)
                 self.one(stem + "/detail", route + "/versions/" + component(number), scope=scope,
                          expected_version=number)
@@ -341,20 +428,26 @@ class Export:
                 else:
                     entity = item.get(key) or {}
                     if matches(entity, number):
-                        bodies += 1
+                        self.embedded(entity, stem, scope)
+                        saved = 1
                     else:
                         # Never label a mismatched inline body as the requested revision.
                         if isinstance(entity, dict) and "body" in entity:
                             item = {**item, key: {k: v for k, v in entity.items() if k != "body"}}
                         member = stem + "/content.jsonl"
                         def historical_body():
-                            content = self.api.get(route, {**params, "version": number, "include-version": "true"})
+                            content = read_object(self.api, member, route, {**params, "version": number, "include-version": "true"})
                             if not matches(content, number):
                                 self.out.gap(member, kind="jsonl", scope=scope,
                                              reason=f"No matching object, revision {number} and {fmt} body in response")
                                 return
+                            self.embedded(content, stem, scope)
                             yield content
-                        bodies += self.out.rows(member, historical_body(), scope=scope)
+                        saved = self.out.rows(member, historical_body(), scope=scope)
+                return item, saved
+
+            for item, saved in bounded_map(self.revision_pool, read_version, unique(), self.out.workers):
+                bodies += saved
                 yield item
 
         member = name + "/versions.jsonl"
@@ -383,14 +476,15 @@ class Export:
 
 
 def export_fn(api, out, args):
-    out.note("Visible live data only. Private drafts, trash, deleted data, hidden content and "
-             "app internals are not inventoried. Search indexing and concurrent edits can leave gaps.")
+    out.note("Drafts require discoverable page/blog IDs. Purged content or app internals may be inaccessible. Search indexing and concurrent edits can leave gaps.")
     if args.quick:
         out.note("Attachment binaries and space icons skipped by request.")
     if out.progress:
         out.progress.phase("known content")
-    with closing(Jobs(out.tmp / "confluence-jobs.sqlite", out.progress)) as jobs:
+    with (closing(Jobs(out.tmp / "confluence-jobs.sqlite", out.progress)) as jobs,
+          ThreadPoolExecutor(max_workers=args.workers) as pool):
         export = Export(api, out, args, jobs)
+        export.revision_pool = pool if args.workers > 1 else None
         export.inventory()
         for _ in independent_reads(export.process, jobs.take, args.workers):
             if out.progress:
