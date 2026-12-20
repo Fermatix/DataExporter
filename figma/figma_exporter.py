@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import re
@@ -11,7 +12,7 @@ from urllib.parse import urlsplit
 import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from export_support import prefetch
+from export_support import bounded_map, prefetch
 from export_run import checked_pages, validate_download
 from export_stop import check_stop
 from service_export import read_object, ApiError, InvalidDownload, run_cli, segment
@@ -312,7 +313,7 @@ def export(api, out, args):
             stats["name"] = current.get("name")
             stats["version"] = current.get("version")
             stats["editor_type"] = current.get("editorType")
-        def renders(nodes, version, directory, fmt, workers):
+        def renders(nodes, version, fmt, workers):
             for offset in range(0, len(nodes), 40):
                 batch = nodes[offset:offset+40]
                 images, failed, unverified = render_urls(api, key, batch, version, fmt)
@@ -324,7 +325,7 @@ def export(api, out, args):
                     if node_id in failed or node_id in unverified:
                         result["error"] = "HTTP 500" if node_id in failed else "unverified"
                     elif url := images.get(node_id):
-                        member = prefix + directory + fmt + "/" + segment(node_id) + "." + fmt
+                        member = prefix + fmt + "/" + segment(node_id) + "." + fmt
                         out.file(member, lambda t: _render(api, url, t, fmt), scope=key, recoverable=(500, 502, 503, 504))
                         if out.resources[member]["status"] == "saved":
                             result["requested_path"] = member
@@ -335,12 +336,12 @@ def export(api, out, args):
                 with prefetch(render, batch, min(workers, len(batch))) as results:
                     for result in results:
                         if not result["requested_path"]:
-                            if fmt == "png" and not directory:
+                            if fmt == "png":
                                 category = ("unverified_renders" if result.get("error") == "unverified" else
                                             "failed_renders" if result.get("error") else "null_renders")
                                 stats[category] = stats.get(category, 0) + 1
                             elif not images.get(result["node_id"]):
-                                out.gap(prefix + directory + fmt + "/" + segment(result["node_id"]) + "." + fmt,
+                                out.gap(prefix + fmt + "/" + segment(result["node_id"]) + "." + fmt,
                                         kind="file", scope=key, reason=result.get("error", "Null render"))
                         yield result
 
@@ -352,7 +353,7 @@ def export(api, out, args):
                 out.file(prefix+"thumbnail", lambda target:api.external_download(thumbnail, target), scope=key)
             stats["render_targets"] = len(nodes)
             for fmt in ("png", "svg", "pdf"):
-                rows("renders" if fmt == "png" else fmt + "-renders", renders(nodes, stats["version"], "", fmt, asset_workers))
+                rows("renders" if fmt == "png" else fmt + "-renders", renders(nodes, stats["version"], fmt, asset_workers))
             nodes.clear()
 
         def fill(item):
@@ -370,45 +371,56 @@ def export(api, out, args):
                 yield from results
         if not args.quick:
             rows("fills", fills())
+        comment_ids = []
         def comments():
             for comment in records(api.get(path+"/comments"),"comments"):
-                cid = valid_key(comment["id"])
-                rows("reactions/"+segment(cid), pages(api, path+"/comments/"+cid+"/reactions","reactions"))
+                comment_ids.append(valid_key(comment["id"]))
                 yield comment
         rows("comments", comments())
+
+        def reactions():
+            for cid in comment_ids:
+                feed = pages(api, path+"/comments/"+cid+"/reactions", "reactions")
+                for reaction in out.optional_rows(prefix+"reactions.jsonl#"+cid, feed, scope=key):
+                    yield dict(reaction, comment_id=cid)
+        if prefix+"comments.jsonl" in out.paths:
+            rows("reactions", reactions())
         for name in ("meta","components","component_sets","styles","variables/local","variables/published","dev_resources"):
             one(name, lambda:api.get(path+"/"+name))
-        def versions():
-            def version(item):
-                ver = item["id"]
-                if not args.quick:
-                    member = "versions/"+segment(ver)
-                    def historical():
-                        query = {"version":ver, "geometry":"paths", "plugin_data":"shared"}
-                        try:
-                            data = read_object(api, prefix + member + ".jsonl", path, query)
-                        except ApiError as exc:
-                            if exc.status not in (400, 413):
-                                raise
-                            del query["geometry"]
-                            data = read_object(api, prefix + member + ".jsonl", path, query)
-                            out.note(f"{key}: version {ver} retried without vector paths after HTTP {exc.status}.")
-                        if data.get("version") != ver or not isinstance(data.get("document"), dict):
-                            out.gap(prefix+member+".jsonl", kind="jsonl", scope=key,
-                                    reason=f"Response missing document or does not match requested version {ver}")
-                            return
-                        yield data
-                        if ver != stats.get("version"):
-                            targets = list(render_targets(data["document"]))
-                            del data
-                            rows(member+"/renders", renders(targets, ver, member+"/", "png", 1))
-                    rows(member, historical())
-                return item
+        def version(item):
+            result = {"version": item}
+            if args.quick:
+                return result
+            ver = item["id"]
+            member = prefix + "history.jsonl#" + segment(ver)
+            query = {"version": ver, "geometry": "paths", "plugin_data": "shared"}
+            def historical():
+                try:
+                    data = api.get(path, query)
+                except ApiError as exc:
+                    if exc.status not in (400, 413):
+                        raise
+                    del query["geometry"]
+                    data = api.get(path, query)
+                    out.note(f"{key}: version {ver} retried without vector paths after HTTP {exc.status}.")
+                if data.get("version") != ver or not isinstance(data.get("document"), dict):
+                    out.gap(member, kind="jsonl", scope=key,
+                            reason=f"Response missing document or does not match requested version {ver}")
+                else:
+                    yield data
+            for data in out.optional_rows(member, historical(), scope=key):
+                result["file"] = data
+            return result
 
+        def versions():
             listing = pages(api, path+"/versions", "versions", {"page_size":50})
-            with prefetch(version, listing, asset_workers) as results:
-                yield from results
-        rows("versions", versions())
+            if args.quick or asset_workers == 1:
+                yield from map(version, listing)
+            else:
+                # A completed result holds an entire design: bound the lookahead.
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    yield from bounded_map(pool, version, listing, 2)
+        rows("history", versions())
         return branches
 
     seen_files = set()

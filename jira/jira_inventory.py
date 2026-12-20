@@ -97,8 +97,8 @@ class JiraInventory:
             entry.update(status="partial", reason=str(exc))
         except JiraHTTPError as exc:
             segments = name.split("/")
-            archived_project = (len(segments) >= 3 and segments[:2] == ["inventory", "projects"]
-                                and segments[2] in self.archived_keys)
+            archived_project = (len(segments) >= 3 and segments[0] == "projects"
+                                and segments[1] in self.archived_keys)
             optional = exc.status in optional_status or (archived_project and exc.status == 400)
             status = ("partial" if entry["count"] else "skipped") if optional else "error"
             entry.update(status=status, http_status=exc.status, reason=f"HTTP {exc.status}: {exc}")
@@ -184,6 +184,8 @@ class JiraInventory:
                     for row in chain((first,), rows):
                         if visit:
                             visit(row)
+                        if name in ("site/filters.jsonl", "site/dashboards.jsonl"):
+                            row = {k: v for k, v in row.items() if k != "favourite"}
                         out.write(_bytes(row) + b"\n")
                         entry["count"] += 1
         return entry
@@ -193,6 +195,10 @@ class JiraInventory:
             data = self.client.request(path)
             if not isinstance(data, dict):
                 raise _Incomplete("Expected a JSON object")
+            if name.startswith(("filters/", "dashboards/")):
+                data = {k: v for k, v in data.items() if k != "favourite"}
+            if name.endswith(("/votes.json", "/watchers.json")):
+                data = {k: v for k, v in data.items() if k not in ("isWatching", "hasVoted")}
             self.archive.writestr(name, _bytes(data))
             entry["count"] = 1
             if check:
@@ -220,11 +226,11 @@ class JiraInventory:
 
     def site(self):
         """Site directories and boards; no issue search, including archived projects."""
-        root = "inventory/site"
-        projects = f"{root}/projects.jsonl"
+        root = "site"
+        projects = "projects.jsonl"
         if projects in self.coverage:
             return
-        archived = f"{root}/archived-projects.jsonl"
+        archived = "archived-projects.jsonl"
         def remember_archived(row):
             key = row.get("key")
             if isinstance(key, str) and key:
@@ -274,11 +280,7 @@ class JiraInventory:
         filters = f"{root}/filters.jsonl"
         if self.cloud:
             self._rows(filters, self._pages(self.api + "/filter/search",
-                       expand="jql,description,owner,favourite,sharePermissions,editPermissions"))
-        else:
-            entry = self._rows(filters, self._array(self.api + "/filter/favourite"))
-            if entry["status"] == "complete":
-                entry.update(status="partial", reason="DC lists favourite filters only; no catalog of all visible filters")
+                       expand="jql,description,owner,sharePermissions,editPermissions"))
         self._dashboards(root)
         self._boards(root)
 
@@ -299,7 +301,7 @@ class JiraInventory:
             start += len(rows)
 
     def service_site(self):
-        base = "inventory/service"
+        base = "service"
         for resource, children in (("servicedesk", ("organization", "requesttype", "queue", "customer")),
                                   ("organization", ("user",))):
             ids = set()
@@ -363,7 +365,7 @@ class JiraInventory:
             tokens.add(token)
 
     def sprint(self, sprint):
-        root = f"inventory/sprints/{sprint}"
+        root = f"sprints/{sprint}"
         if root + "/details.json" in self.coverage:
             return
         route = f"/rest/agile/1.0/sprint/{sprint}"
@@ -376,12 +378,12 @@ class JiraInventory:
         ids = []
         if self.cloud:
             rows = self._pages(path + "/search",
-                               expand="description,owner,viewUrl,favourite,favouritedCount,sharePermissions,editPermissions")
+                               expand="description,owner,viewUrl,favouritedCount,sharePermissions,editPermissions")
         else:
             rows = self._pages(path, member="dashboards", dc_dashboard=True)
         self._rows(f"{root}/dashboards.jsonl", rows, visit=lambda d: ids.append(_numeric_id(d["id"])))
         for id_ in ids:
-            base = f"inventory/dashboards/{id_}"
+            base = f"dashboards/{id_}"
             self._object(f"{base}/details.json", f"{path}/{id_}")
             if self.cloud:
                 self._rows(f"{base}/gadgets.jsonl", self._wrapped(f"{path}/{id_}/gadget", "gadgets"))
@@ -394,7 +396,7 @@ class JiraInventory:
             refs.append((_numeric_id(board["id"]), board.get("type")))
         self._rows(f"{root}/boards.jsonl", self._pages(path, **params), visit=remember)
         for board, kind in refs:
-            base = f"inventory/boards/{board}"
+            base = f"boards/{board}"
             config = f"{base}/configuration.json"
             if config in self.coverage:
                 continue
@@ -404,7 +406,7 @@ class JiraInventory:
             ref = data.get("filter") if data else None
             if isinstance(ref, dict) and re.fullmatch(r"[0-9]{1,20}", str(ref.get("id"))):
                 fid = ref["id"]
-                name = f"inventory/filters/{fid}.json"
+                name = f"filters/{fid}.json"
                 if name not in self.coverage:
                     # Jira documents HTTP 400 when the filter is missing or not visible to the caller.
                     self._object(name, f"{self.api}/filter/{fid}", optional_status=(400, 403, 404))
@@ -450,10 +452,10 @@ class JiraInventory:
                                  dc_meta=not self.cloud, field="fieldId")
             self._rows(f"{root}/create-fields/{type_id}.jsonl", fields, optional_status=optional)
 
-    def project(self, key):
+    def project(self, key, directory=None):
         """Project metadata and boards returned by Jira for this project only."""
         key = _segment(key)
-        root = f"inventory/projects/{key}"
+        root = f"projects/{directory or key}"
         details = f"{root}/details.json"
         if details in self.coverage:
             return
@@ -512,7 +514,7 @@ class JiraInventory:
     def issue(self, issue):
         """Read supplemental data for one issue; never mutates the search result."""
         key = _segment(issue.get("key") or issue.get("id"))
-        root = f"inventory/issues/{key}"
+        root = f"issues/{key}"
         if f"{root}/watchers.json" in self.coverage:
             return
         project = (issue.get("fields") or {}).get("project") or {}

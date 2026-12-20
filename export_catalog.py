@@ -12,7 +12,7 @@ class Catalogs:
         self.files = Index()
         self.lock = RLock()
 
-    def user(self, row):
+    def user(self, row, *, profile=False):
         if not isinstance(row, dict):
             row = {"id": row}
         uid = row.get("accountId") or row.get("id") or row.get("key") or row.get("name")
@@ -26,20 +26,30 @@ class Catalogs:
                       email=row.get("emailAddress") or row.get("email"))
         with self.lock:
             old = self.users.get(str(uid))
+            if profile:
+                # The caller selects public profile fields. Preserve false and zero values.
+                values.update(row)
+                values["id"] = str(uid)
             if old:
-                values.update({k: v for k, v in old.items() if v})
+                # Incidental author references fill gaps but never displace directory data.
+                base, preferred = (values, old) if not profile and self.source in ("mattermost", "youtrack") else (old, values)
+                values = {**base, **{k: v for k, v in preferred.items() if v is not None and v != ""}}
             if old != values:
                 self.users[str(uid)] = values
 
     def observe(self, path, row):
         if not isinstance(row, dict):
             return
-        if self.source == "youtrack" and path in ("inventory/users.jsonl", "users/me.jsonl"):
-            self.user(row)
-        if self.source == "trello" and (path.endswith("/members.jsonl") or path == "member/profile.jsonl"):
+        if self.source == "youtrack" and path == "users.jsonl":
+            self.user(row, profile=True)
+        if self.source == "youtrack" and isinstance(row.get("activity"), dict):
+            self.user(row["activity"].get("author"))
+        if self.source == "figma" and isinstance(row.get("version"), dict):
+            self.user(row["version"].get("user"))
+        if self.source == "trello" and path.endswith("/members.jsonl"):
             self.user(row)
         if self.source == "confluence":
-            if path.endswith("/members.jsonl") or path == "site/user/current.jsonl":
+            if path.endswith("/members.jsonl"):
                 self.user(row)
             for field in ("authorId", "ownerId", "lastOwnerId"):
                 self.user(row.get(field))

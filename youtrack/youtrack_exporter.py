@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+from contextlib import closing
 import sys
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from export_index import IdSet
+from export_index import GroupedRows, IdSet, Index
 from export_run import checked_pages, validate_download
 from service_export import read_object, ApiError, run_cli, segment
 if __package__:
@@ -22,7 +23,7 @@ BUNDLES = "admin/customFieldSettings/bundles/"
 CUSTOM_FIELDS = "admin/customFieldSettings/customFields"
 PROJECTS = "admin/projects"
 ROOTS = (
-    "issues", "articles", "workItems", PROJECTS, "agiles", "users", "users/me", "groups", "roles", "assignedRoles",
+    PROJECTS, "issues", "articles", "workItems", "agiles", "users", "groups", "roles", "assignedRoles",
     "permissions", "admin/organizations", "issueLinkTypes", "savedQueries", "tags",
     CUSTOM_FIELDS, "admin/customFieldSettings/types",
     *(BUNDLES + name for name in ("build", "enum", "ownedField", "state", "user", "version")),
@@ -38,8 +39,6 @@ CHILDREN = {
     PROJECTS: ("articles", "issues", "customFields", "team", "team/groups", "team/ownUsers", "team/users",
                "timeTrackingSettings", "timeTrackingSettings/workItemTypes"),
     "agiles": ("sprints",), "groups": ("ownUsers", "subGroups", "users"),
-    "users": ("tags", "savedQueries", "profiles/general", "profiles/notifications",
-              "profiles/timetracking"),
     CUSTOM_FIELDS: ("fieldDefaults", "instances"),
     **{BUNDLES + n: ("values",) for n in ("build", "enum", "ownedField", "state", "version")},
     BUNDLES + "user": ("aggregatedUsers", "individuals", "groups"),
@@ -162,6 +161,8 @@ def download_source(base_url, url):
 class Export:
     def __init__(self, api, out, catalog, quick=False):
         self.quick = quick
+        self.issue_projects = Index()
+        self.events = None
         self.api, self.out, self.catalog = api, out, catalog
 
     def available(self, template):
@@ -188,7 +189,11 @@ class Export:
                 if visit is not None:
                     visit(record)
                 yield record
-        self.out.rows(member + ".jsonl", rows(), scope=path)
+        if template == "users":
+            for user in self.out.optional_rows("users.jsonl#directory", rows(), scope=path):
+                self.out.catalogs.observe("users.jsonl", user)
+        else:
+            self.out.rows(member + ".jsonl", rows(), scope=path)
 
     def activities(self, template, path, member, categories):
         if self.available(template):
@@ -197,7 +202,7 @@ class Export:
                           scope=path)
 
     def article_revisions(self, path, directory):
-        member = directory + "/revisions.jsonl"
+        member = directory + "/history.jsonl"
         def events():
             seen = IdSet()
             try:
@@ -266,7 +271,7 @@ class Export:
     def details(self, root, row):
         key = identifier(row)
         path = root + "/" + quote(key, safe="")
-        directory = root + "/" + segment(key)
+        directory = ("projects" if root == PROJECTS else root) + "/" + segment(key)
         template = root + "/{id}"
         saved, no_url, attempted = set(), set(), {}
 
@@ -290,13 +295,22 @@ class Export:
             if not self.quick:
                 self.attachment(item, directory, saved, no_url, attempted)
 
+        comments = []
         def comment(item):
-            cid = identifier(item)
+            comments.append(identifier(item))
             for att in item.get("attachments") or ():
                 binary(att)
-            self.read(template + "/comments/{" + ("issue" if root == "issues" else "article")
-                      + "CommentId}/reactions", path + "/comments/" + quote(cid, safe="") + "/reactions",
-                      directory + "/comments/" + segment(cid) + "/reactions")
+
+        def reactions():
+            template_path = template + "/comments/{" + ("issue" if root == "issues" else "article") + "CommentId}/reactions"
+            if not self.available(template_path):
+                return
+            fields, _ = self.catalog.response(template_path)
+            for cid in comments:
+                route = path + "/comments/" + quote(cid, safe="") + "/reactions"
+                feed = pages(self.api, route, fields, self.out.note)
+                for reaction in self.out.optional_rows(directory + "/reactions.jsonl#" + segment(cid), feed, scope=route):
+                    yield dict(reaction, comment_id=cid)
 
         def link(item):
             lid = identifier(item)
@@ -305,15 +319,24 @@ class Export:
 
         for child in CHILDREN[root]:
             handler = {"attachments": binary, "comments": comment, "links": link}.get(child)
+            if root == PROJECTS and child == "issues":
+                def handler(issue):
+                    self.issue_projects[identifier(issue)] = key
             self.read(template + "/" + child, path + "/" + child, directory + "/" + child, handler)
+        if root in ("issues", "articles"):
+            self.out.rows(directory + "/reactions.jsonl", reactions(), scope=path)
         for missing in sorted(no_url - saved):
             member = f"{directory}/files/{segment(missing)}"
             if missing not in attempted:
                 self.out.gap(member, kind="file", scope=directory, reason="No usable download URL in attachment metadata")
                 self.out.note(f"{member}: no download URL in attachment metadata")
-        if root == "issues":
-            self.activities(template + "/activitiesPage", path + "/activitiesPage",
-                            directory + "/activities", ISSUE_CATEGORIES)
+        if root == "issues" and self.available(template + "/activitiesPage"):
+            project = (row.get("project") or {}).get("id") or self.issue_projects.get(key)
+            parent = "projects/" + segment(project) if project else "issues/unassigned"
+            member = parent + "/history.jsonl"
+            feed = history(self.api, path + "/activitiesPage", self.catalog.fields("ActivityItem"), ISSUE_CATEGORIES)
+            for event in self.out.optional_rows(member + "#" + segment(key), feed, scope=path):
+                self.events.add(member, {"issue_id": key, "activity": event})
 
 
 def export_fn(api, out, args):
@@ -334,7 +357,7 @@ def export_fn(api, out, args):
         "article_history": "per-article activitiesPage; server-supplied title/body changes",
         "revision_categories": ARTICLE_REVISION_CATEGORIES,
     }
-    out.note("Article revisions.jsonl contains visible creation and title/body change events. "
+    out.note("Article history.jsonl contains visible creation and title/body change events. "
              "The UI history route is installation-dependent; check each resource outcome.")
     out.groups["youtrack_api"] = {"version": schema.get("info", {}).get("version"),
                                   "issue_activity_categories": ISSUE_CATEGORIES,
@@ -344,7 +367,7 @@ def export_fn(api, out, args):
         out.note("Endpoints absent from this installation's OpenAPI: " + ", ".join(missing))
     for root in ("articles", PROJECTS):
         if root in missing:
-            out.gap(root + ".jsonl", kind="jsonl", scope=root,
+            out.gap(("projects" if root == PROJECTS else root) + ".jsonl", kind="jsonl", scope=root,
                     reason="Collection not advertised by this installation")
     if not export.available("issues"):
         raise ValueError("The configured site does not advertise the YouTrack issues REST endpoint")
@@ -355,7 +378,8 @@ def export_fn(api, out, args):
     # worker waits on another worker. Bound outstanding jobs and live records.
     workers = max(1, args.workers)
     pending = set()
-    with ThreadPoolExecutor(max_workers=max(1, workers - 1)) as pool:
+    with closing(GroupedRows()) as events, ThreadPoolExecutor(max_workers=max(1, workers - 1)) as pool:
+        export.events = events
         def submit(root, row):
             if workers == 1:
                 export.details(root, row)
@@ -371,7 +395,12 @@ def export_fn(api, out, args):
             out.progress.phase("collections", len(ROOTS) + 1)
         for root in ROOTS:
             visit = (lambda row, r=root: submit(r, row)) if root in CHILDREN else None
-            export.read(root, root, "inventory/users" if root == "users" else root, visit)
+            export.read(root, root, "projects" if root == PROJECTS else root, visit)
+            if root == PROJECTS:
+                # The issue list may lack project.id; its project membership is the fallback.
+                for future in pending:
+                    future.result()
+                pending.clear()
             if out.progress:
                 out.progress.advance(steps=1)
         export.activities("activitiesPage", "activitiesPage", "articles/activities", ARTICLE_CATEGORIES)
@@ -380,6 +409,10 @@ def export_fn(api, out, args):
             export.activities("activitiesPage", "activitiesPage", "issues/activities", ISSUE_CATEGORIES)
         for future in pending:
             future.result()
+        for member in events.buckets():
+            if member.startswith("issues/unassigned/"):
+                out.note("Some issues lack a visible project. Their events are in " + member)
+            out.rows(member, events.rows(member), scope=member.rsplit("/", 1)[0])
         if out.progress:
             out.progress.advance(steps=1)
 

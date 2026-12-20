@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,7 +16,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from mm_calls import ChannelCalls, write_index
 from mm_client import Client, ExportError, is_unsupported, site_url
-from mm_inventory import Inventory, is_unavailable
+from mm_inventory import Inventory, RESERVED, id_component, is_unavailable
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from export_support import DEFAULT_WORKERS, Report, archive_binary, archive_options, archive_path, csv_formatter, prefetch, worker_count
@@ -29,16 +28,6 @@ from export_guard import selection, check_selection
 
 COLUMNS = ("id", "channel_id", "user_id", "root_id", "type", "create_at",
            "update_at", "edit_at", "delete_at", "message", "file_ids")
-RESERVED = {"con", "prn", "aux", "nul", "conin$", "conout$",
-            *(prefix + i for prefix in ("com", "lpt") for i in "123456789¹²³")}
-
-
-def id_component(value: str) -> str:
-    # Preserve ordinary Mattermost IDs. The ~ namespace also avoids collisions
-    # on case-insensitive filesystems for nonstandard IDs.
-    if re.fullmatch(r"[a-z0-9_-]{1,80}", value) and value not in RESERVED:
-        return value
-    return "~" + hashlib.sha256(value.encode()).hexdigest()
 
 
 def filename(name: str) -> str:
@@ -240,7 +229,6 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
     calls_path = directory / "calls.jsonl"
     paths: dict[str, str] = {}
     denied = {}
-    extra_file_refs = 0
     report = Report("Mattermost", full, workers, "Channels returned for the authenticated account")
     r = report.data
     client.network_slots = AdaptiveLimit(workers)
@@ -283,6 +271,9 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
                     stats["deleted_posts_access_error"] = deleted_error
                 r["groups"][channel_id] = stats
                 call_index = ChannelCalls(channel_id)
+                if inventory:
+                    extra = inventory.admin_channels.pop(channel_id, {})
+                    channel = {**extra, **channel, "export_status": state}
                 json_line(channels, channel)
                 def save_refs(refs, post_id=None):
                     stats["file_references"] += sum(len(ref["file_ids"]) for ref in refs)
@@ -291,7 +282,7 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
                 if inventory:
                     save_refs(inventory.channel(channel))
                 with post_table(channel_dir, formatter) as table, spool.open(encoding="utf-8") as incoming:
-                    rows = (inventory.post_rows(incoming, post_pool, workers) if inventory else
+                    rows = (inventory.post_rows(channel_id, incoming, post_pool, workers) if inventory else
                             ((line, json.loads(line), ()) for line in incoming))
                     for line, post, revision_refs in rows:
                         metadata = post.get("metadata") or {}
@@ -330,19 +321,19 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
                         any(e.get("reason") in ("HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504")
                             for e in inventory.coverage["objects"])):
                     raise RetryGaps
-                for ref in inventory.remaining_file_refs():
-                    extra_file_refs += len(ref["file_ids"])
-                    write_refs(pending, [ref])
+                for channel in inventory.admin_channels.values():
+                    json_line(channels, dict(channel, export_status="directory_only"))
                 pending.seek(0)
                 progress = getattr(client, "progress", None)
                 if progress:
                     references = sum(g["file_references"] for g in r["groups"].values())
-                    progress.phase("file references", references + extra_file_refs)
+                    progress.phase("file references", references)
                 with manifest_path.open("w", encoding="utf-8", newline="\n") as manifest:
                     paths, denied = archive_files(client, archive, directory, pending, manifest, r["groups"], workers)
                     for info in archive.infolist():
-                        if info.filename.startswith("inventory/emoji/"):
-                            key, leaf = info.filename.split("/")[-2:]
+                        if info.filename.startswith("emoji/") and info.filename != "emoji/emoji.jsonl":
+                            leaf = info.filename.split("/")[-1]
+                            key = leaf.rsplit(".", 1)[0]
                             json_line(manifest, dict(source="mattermost", file_id=key, origin_kind="emoji",
                                                      origin_id=key, name=leaf, size=info.file_size,
                                                      status="saved", archive_path=info.filename))
@@ -358,9 +349,7 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
         r["counts"].update(calls=call_count, channels_discovered=len(groups), channels_read=sum(g["status"] == "read" for g in groups),
                            files=len(paths), file_bytes=sum(archive.getinfo(name).file_size for name in paths.values()))
         if full:
-            r["counts"]["file_references"] += extra_file_refs
-            r["counts"]["file_references_outside_channel_list"] = extra_file_refs
-            images = [item for item in archive.infolist() if item.filename.startswith("inventory/emoji/")]
+            images = [item for item in archive.infolist() if item.filename.startswith("emoji/") and item.filename != "emoji/emoji.jsonl"]
             r["counts"].update(emoji_images=len(images), emoji_image_bytes=sum(i.file_size for i in images))
             r["checks"]["files"] = f"{len(paths)} unique attachment sizes matched server metadata."
             r["checks"]["post_ids"] = (f'{sum(g["id_recheck"]["status"] == "matched" for g in groups)} of '

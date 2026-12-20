@@ -6,7 +6,60 @@ import zlib
 from zipfile import ZipFile, BadZipFile
 
 from export_guard import binary_key, stamp
-from export_index import IdSet
+from export_index import IdSet, Index
+
+
+class HistoryLinks:
+    """Track parent IDs independently of member order; spill large channels to disk."""
+    def __init__(self, source, mode):
+        self.source = source
+        self.full = mode == "full"
+        self.links = Index()
+
+    def observe(self, name, row):
+        parts = name.split("/")
+        if self.source == "confluence":
+            if parts[-1] in ("history.jsonl", "comments.jsonl", "comments-history.jsonl"):
+                for image in row.get("embedded") or []:
+                    if image.get("archive_path"):
+                        yield image["archive_path"]
+            if parts[-1] == "embedded.jsonl" and row.get("archive_path"):
+                yield row["archive_path"]
+        if len(parts) != 3:
+            return
+        kind, parent, filename = parts
+        if self.source == "figma" and kind == "files" and filename == "history.jsonl":
+            if "file" in row and (row["file"].get("version") != row["version"]["id"]
+                                  or not isinstance(row["file"].get("document"), dict)):
+                raise ValueError(f"{name}: mismatched historical document")
+        if not self.full:
+            return
+        if self.source == "jira" and kind == "projects":
+            bit = {"issues.jsonl": 1, "history.jsonl": 2, "issue-details.jsonl": 4}.get(filename)
+            if bit:
+                key = json.dumps([parent, row.get("id"), row.get("key")])
+                previous = self.links.get(key, 0)
+                if previous & bit or not (row.get("id") or row.get("key")):
+                    raise ValueError(f"{name}: duplicate or missing issue identity")
+                self.links[key] = previous | bit
+        if self.source == "mattermost" and kind == "channels":
+            if filename in ("history.jsonl", "reactions.jsonl"):
+                self.links.setdefault(json.dumps([parent, row["post_id"]]), False)
+            elif filename == "posts.jsonl":
+                self.links[json.dumps([parent, row["id"]])] = True
+
+    def check(self, totals):
+        if self.full and self.source == "jira":
+            for name in totals:
+                if name.startswith("projects/") and name.endswith("/issues.jsonl"):
+                    for child in ("history.jsonl", "issue-details.jsonl"):
+                        if name.rsplit("/", 1)[0] + "/" + child not in totals:
+                            raise ValueError(f"{name}: missing {child}")
+        for key, state in self.links.items():
+            if self.source == "jira" and state != 7:
+                raise ValueError(f"Unmatched issue, history or details: {key}")
+            if self.source == "mattermost" and not state:
+                raise ValueError(f"Reference to missing post: {key}")
 
 
 def verify(path):
@@ -15,6 +68,7 @@ def verify(path):
             raise ValueError("Duplicate archive member")
         report = json.loads(archive.read("report.json"))
         source, mode = report["source"].lower(), report["mode"]
+        links = HistoryLinks(source, mode) if report.get("schema_version", 0) >= 3 else None
         if "selection" in report and archive.comment != stamp(source, mode, report["selection"]):
             raise ValueError("Selection metadata mismatch")
         for name in ("report.txt", "users.jsonl", "files.jsonl"):
@@ -49,6 +103,9 @@ def verify(path):
                     totals[name] += 1
                     if not isinstance(data, dict):
                         continue
+                    if links:
+                        for target in links.observe(name, data):
+                            archive.getinfo(target)
                     if name == "files.jsonl" and data.get("status") == "saved":
                         asset = archive.getinfo(data["archive_path"])
                         if asset.filename == "files.jsonl":
@@ -68,6 +125,8 @@ def verify(path):
                     if source == "figma" and name.endswith(("renders.jsonl", "/fills.jsonl")):
                         if data.get("requested_path") and not data.get("error"):
                             archive.getinfo(data["requested_path"])
+        if links:
+            links.check(totals)
         for name, info in report.get("resources", {}).items():
             if info.get("status") in ("read", "partial") and info.get("kind") == "jsonl":
                 if totals.get(name) != info["count"]:

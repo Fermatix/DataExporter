@@ -13,7 +13,7 @@ from tempfile import SpooledTemporaryFile
 from typing import TypedDict
 from zipfile import ZipFile
 
-from export_index import IdSet, Records
+from export_index import IdSet, Index, Records
 
 if __package__:
     from .mm_client import Client, ExportError, is_unavailable, is_unsupported, is_server_error
@@ -32,14 +32,6 @@ BOOKMARK = ("id channel_id owner_id file_id display_name type emoji sort_order "
 REACTION = "post_id user_id emoji_name create_at update_at delete_at"
 POST_REF = "id channel_id"
 REVISION = "id original_id channel_id user_id root_id type message create_at update_at edit_at delete_at file_ids"
-DRAFT = "channel_id user_id root_id type message create_at update_at file_ids"
-SCHEDULED = DRAFT + " id scheduled_at processed_at error_code repeat_type repeat_timezone"
-PREFERENCE_NAMES = {
-    "display_settings": {"use_military_time", "collapse_previews", "message_display", "collapse_consecutive_messages",
-                         "colorize_usernames", "channel_display_mode", "name_format", "wysiwyg_editor", "sync_theme_with_os"},
-    "sidebar_settings": {"show_unread_section", "limit_visible_dms_gms"},
-    "notifications": {"email_interval"},
-}
 FILE_INFO = ("id name extension size mime_type width height has_preview_image mini_preview "
              "user_id post_id create_at update_at delete_at")
 
@@ -85,12 +77,16 @@ def _file_ref(channel_id, kind, origin_id, ids, infos) -> FileRef | None:
     return None
 
 
-def _component(key: str) -> str:
-    # Prefix avoids Windows device names; hash unusual IDs to avoid ZIP path
-    # traversal, collisions on case-insensitive filesystems, and overlong names.
-    if re.fullmatch(r"[a-z0-9_-]{1,80}", key):
-        return "id-" + key
-    return "sha256-" + hashlib.sha256(key.encode()).hexdigest()
+RESERVED = {"con", "prn", "aux", "nul", "conin$", "conout$",
+            *(prefix + i for prefix in ("com", "lpt") for i in "123456789¹²³")}
+
+
+def id_component(value: str) -> str:
+    # Preserve ordinary Mattermost IDs. The ~ namespace also avoids collisions
+    # on case-insensitive filesystems for nonstandard IDs.
+    if re.fullmatch(r"[a-z0-9_-]{1,80}", value) and value not in RESERVED:
+        return value
+    return "~" + hashlib.sha256(value.encode()).hexdigest()
 
 
 class Inventory:
@@ -103,33 +99,27 @@ class Inventory:
     def __init__(self, client: Client, archive: ZipFile, *, indexed=False):
         self.client = client
         self.catalogs = None
+        self.admin_channels = Index()
         self.archive = archive
         self.coverage = {
             "objects": Records() if indexed else [],
             "limits": [
-                "Discovery reflects this account's visible teams and channels; no joins or admin enumeration.",
+                "Discovery reflects this account's visible teams and channels; admin directories do not grant post access.",
                 "Joined channels request include_deleted; older servers may ignore it. Public discovery lists active channels.",
                 "Pages are read over time, not from a snapshot. See the core report for deleted-post request scope.",
                 "Profiles cover encountered post authors. Reaction lists are requested for posts marked has_reactions "
                 "or with inline reactions. Mattermost omits the false flag; unmarked posts are not probed.",
                 "Edit history is requested only for edit_at > 0 and may be restricted to the author.",
-                "Pinned and personally flagged posts are references. Bookmark URLs are saved without following them.",
+                "Pinned posts are references. Bookmark URLs are saved without following them.",
                 "Directories contain selected metadata only. Emoji images are fetched by ID from this server.",
-                "Only synced drafts and scheduled posts returned for joined teams are covered; device-only drafts "
-                "are inaccessible. Direct conversations are stored under the first team that returns them.",
-                "Personal file references without a channel visit are counted separately from visited channels. "
-                "Preferences include selected display, sidebar and email settings; other keys and arbitrary props are omitted.",
             ],
             "reactions_marked_empty": 0,
-            "personal_file_refs_without_channel_visit": 0,
-            "preferences_omitted": 0,
         }
         self.positions = {}
         self._teams: dict[str, dict] = {}
         self._joined_team_ids: set[str] = set()
         self._teams_loaded = False
         self._profiles = IdSet()
-        self._personal_files: dict[str, list[FileRef]] = {}
 
     def _entry(self, kind, scope, key):
         entry = {"object": kind, "scope": scope, "id": key, "status": "in_progress", "count": 0, "reason": None}
@@ -164,16 +154,44 @@ class Inventory:
 
     def _write(self, kind, scope, key, fetch, fields, on_row=None):
         entry = self._entry(kind, scope, key)
-        directory = "site" if scope == "site" else f"{scope}/{_component(key)}"
-        entry["path"] = f"inventory/{directory}/{kind}.jsonl"
+        prefix = "" if scope == "site" else f"{scope}s/{id_component(key)}/"
+        if kind == "emoji":
+            prefix = "emoji/"
+        entry["path"] = prefix + kind + ".jsonl"
+        if kind in ("profile", "users", "channels"):
+            entry["path"] = "channels.jsonl" if kind == "channels" else "users.jsonl"
+            for row in self._observe(entry, fetch):
+                selected = _select(row, fields)
+                if kind == "channels":
+                    self.admin_channels[selected["id"]] = selected
+                elif self.catalogs:
+                    self.catalogs.user(selected, profile=True)
+            return
+        if scope == "post":
+            history = kind == "edit_history"
+            target = "history" if history else "reactions"
+            entry["path"] = self.channel_prefix + target + ".jsonl"
+            revisions = []
+            for row in self._observe(entry, fetch):
+                selected = _select(row, fields)
+                if history:
+                    revisions.append(selected)
+                else:
+                    self._line(self.reactions, dict(selected, post_id=key))
+                if on_row:
+                    on_row(row)
+            if history and (revisions or entry["status"] == "ok"):
+                self._line(self.history, {"post_id": key, "edit_history": revisions})
+            return
         with self.archive.open(entry["path"], "w", force_zip64=True) as out:
             for row in self._observe(entry, fetch):
-                if self.catalogs and kind in ("profile", "users"):
-                    self.catalogs.user(row)
-                line = json.dumps(_select(row, fields) if fields is not None else row, ensure_ascii=False, separators=(",", ":"))
-                out.write((line + "\n").encode("utf-8"))
+                self._line(out, _select(row, fields) if fields is not None else row)
                 if on_row is not None:
                     on_row(row)
+
+    @staticmethod
+    def _line(out, data):
+        out.write((json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
 
     def _load_teams(self):
         if self._teams_loaded:
@@ -209,51 +227,12 @@ class Inventory:
             entry = self._entry("image", "emoji", key)
             with self._optional(entry), SpooledTemporaryFile(max_size=1 << 20) as image:
                 suffix = self.client.emoji_image(key, image)
-                path = f"inventory/emoji/{_component(key)}/image.{suffix}"
+                path = f"emoji/{id_component(key)}.{suffix}"
                 with self.archive.open(path, "w", force_zip64=True) as out:
                     shutil.copyfileobj(image, out)
                 entry.update(count=1, path=path)
-        self._write("flagged", "site", None, self.client.flagged, POST_REF)
-        self._personal_inventory()
         for key in self._teams:
             self._write("members", "team", key, lambda: self.client.team_members(key), MEMBER)
-
-    def _personal_inventory(self):
-        def preferences():
-            for row in self.client.preferences():
-                if row.get("name") in PREFERENCE_NAMES.get(row.get("category"), ()):
-                    yield row
-                else:
-                    self.coverage["preferences_omitted"] += 1
-
-        self._write("preferences", "site", None, preferences, "user_id category name value")
-
-        def unique(rows, kind, seen):
-            for row in rows:
-                channel = row["channel_id"]
-                # Drafts have no ID; there is one per (user, channel, thread).
-                origin = row["id"] if kind == "scheduled_post" else channel + ":" + row.get("root_id", "")
-                if origin in seen:
-                    continue
-                seen.add(origin)
-                files = (row.get("metadata") or {}).get("files") or []
-                ref = _file_ref(channel, kind, origin, row.get("file_ids") or [], files)
-                if ref:
-                    self._personal_files.setdefault(channel, []).append(ref)
-                    self.coverage["personal_file_refs_without_channel_visit"] += len(ref["file_ids"])
-                    row = dict(row, file_ids=ref["file_ids"])
-                yield row
-
-        drafts, scheduled = set(), set()
-        for key in sorted(self._joined_team_ids):
-            self._write("drafts", "team", key, lambda: unique(self.client.drafts(key), "draft", drafts), DRAFT)
-            self._write("scheduled_posts", "team", key,
-                        lambda: unique(self.client.scheduled_posts(key), "scheduled_post", scheduled), SCHEDULED)
-
-    def remaining_file_refs(self) -> Iterator[FileRef]:
-        """After channel iteration, yield personal attachments from unvisited channels."""
-        for refs in self._personal_files.values():
-            yield from refs
 
     def channels(self) -> Iterator[dict]:
         self._load_teams()
@@ -280,8 +259,7 @@ class Inventory:
 
     def channel(self, channel: dict) -> list[FileRef]:
         key = channel["id"]
-        refs = self._personal_files.pop(key, [])
-        self.coverage["personal_file_refs_without_channel_visit"] -= sum(len(ref["file_ids"]) for ref in refs)
+        refs = []
 
         def bookmark(row):
             ref = _file_ref(key, "bookmark", row["id"], [row["file_id"]] if row.get("file_id") else [],
@@ -318,18 +296,28 @@ class Inventory:
             requests.append(("edit_history", "post", key, lambda: self.client.edit_history(key), REVISION, revision))
         return requests, refs
 
-    def post(self, post: dict) -> list[FileRef]:
+    def _post(self, post: dict) -> list[FileRef]:
         requests, refs = self._plan_post(post)
         for args in requests:
             self._write(*args)
         return refs
 
-    def post_rows(self, lines, pool, workers):
+    def post_rows(self, channel_id, lines, pool, workers):
+        # ZipFile permits a single open writer. Stage reactions while streaming edits.
+        self.channel_prefix = f"channels/{id_component(channel_id)}/"
+        with SpooledTemporaryFile(max_size=1 << 20) as self.reactions:
+            with self.archive.open(self.channel_prefix + "history.jsonl", "w", force_zip64=True) as self.history:
+                yield from self._post_rows(lines, pool, workers)
+            self.reactions.seek(0)
+            with self.archive.open(self.channel_prefix + "reactions.jsonl", "w", force_zip64=True) as out:
+                shutil.copyfileobj(self.reactions, out)
+
+    def _post_rows(self, lines, pool, workers):
         """Queue bounded work ahead of the serial ZIP writer, including behind a slow post."""
         if pool is None:
             for line in lines:
                 post = json.loads(line)
-                yield line, post, self.post(post)
+                yield line, post, self._post(post)
             return
 
         empty = object()

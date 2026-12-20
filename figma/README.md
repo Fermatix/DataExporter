@@ -9,7 +9,12 @@ FIGMA_FILES="https://www.figma.com/design/FILEKEY/Name" make figma
 FIGMA_TEAMS="TEAM_ID" make figma EXPORT_DIR=exports/team
 ```
 
-Open `exports/figma.zip`. Each file has JSONL for the complete current REST document (including vector paths and shared plugin data), available versions and historical documents, comments/reactions, library metadata, variables and dev resources. PNGs at 1x cover top-level objects, nested frames/components/sections/slides and nodes with export settings. Full mode also renders current targets in SVG and PDF (`svg-renders.jsonl`, `pdf-renders.jsonl`) and retrieves PNGs for prior document versions under `versions/<id>/png/`. If the version matches the current document, use its existing `png/` directory. More versions mean more render requests and potentially longer rate-limit waits. Image fills are separate original binary assets. See `report.json` for permissions, rate limits and file counts.
+Open `exports/figma.zip` and check `report.json` for gaps. Under `files/<key>/`:
+
+- `document.jsonl` contains the current REST document, with vector paths and shared plugin data when available. Library metadata, variables and dev resources have separate files.
+- `history.jsonl` contains one record per version: `version` is the listing metadata and `file` is the matching REST document when accessible in full mode. Check the report for any failed revision reads.
+- `comments.jsonl` and `reactions.jsonl` join on the comment's `id` and each reaction's `comment_id`.
+- `png/`, `svg/` and `pdf/` contain only current renders. The corresponding manifests are `renders.jsonl`, `svg-renders.jsonl` and `pdf-renders.jsonl`. Targets include top-level objects, nested frames, components, sections, slides and nodes with export settings. `fills/` stores original image assets separately.
 
 The personal access token needs these scopes: `file_content:read`, `file_metadata:read`, `file_comments:read`, `file_versions:read`, `library_content:read`, `folders:read`, `file_dev_resources:read`, `current_user:read` (for the start-up login check) and, on Enterprise plans, `file_variables:read`. A missing scope can block refresh if it prevents file discovery or reading a selected document. On HTTP 429 the exporter reduces concurrency and respects `Retry-After`.
 

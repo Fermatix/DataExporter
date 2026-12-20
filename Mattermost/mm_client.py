@@ -94,10 +94,6 @@ def site_url(url: str) -> str:
     return url.strip().rstrip("/")
 
 
-class _ScheduledPostsDisabled(_StatusError):
-    pass
-
-
 def is_unavailable(exc: BaseException) -> bool:
     """Only explicit HTTP denial or absence, never auth, retries or I/O errors."""
     return isinstance(exc, _StatusError) and exc.status in (403, 404)
@@ -105,7 +101,7 @@ def is_unavailable(exc: BaseException) -> bool:
 
 def is_unsupported(exc: BaseException) -> bool:
     """Some optional features (e.g. custom emoji) explicitly return HTTP 501."""
-    return isinstance(exc, _ScheduledPostsDisabled) or isinstance(exc, _StatusError) and exc.status == 501
+    return isinstance(exc, _StatusError) and exc.status == 501
 
 
 _T = TypeVar("_T")
@@ -207,7 +203,6 @@ class Client:
         prefix = parts.path.rstrip("/")
         self._api = prefix if prefix.endswith("/api/v4") else prefix + "/api/v4"
         self._token = token
-        self._own_id: str | None = None
         self.denied = Index()
         self.retry_after = 0
         self.network_slots = AdaptiveLimit(DEFAULT_WORKERS)
@@ -285,15 +280,6 @@ class Client:
                     if resp.status in (301, 302, 303, 307, 308):
                         raise ExportError(_redirect_message(self._url(path)))
                     body = error_preview(resp, 8192) if 400 <= resp.status < 500 else b""
-                    if resp.status == 400 and path.startswith("/posts/scheduled/team/"):
-                        try:
-                            error = json.loads(body)
-                        except (ValueError, RecursionError):
-                            error = None
-                        if isinstance(error, dict) and error.get("id") in (
-                            "api.scheduled_posts.feature_disabled", "api.scheduled_posts.license_error"
-                        ):
-                            raise _ScheduledPostsDisabled(400)
                     if self.checkpoint and resp.status in (403, 404, 501):
                         self.denied[path] = resp.status
                     retry_after = resp.getheader("Retry-After")
@@ -445,52 +431,6 @@ class Client:
                 raise ExportError("Pinned post belongs to another channel.")
             yield post
 
-    @checked_pages(ExportError)
-    def flagged(self) -> Iterator[dict]:
-        seen = IdSet()
-        for page in count():
-            data = self._json(f"/users/me/posts/flagged?page={page}&per_page=200")
-            rows = list(_listed_posts(data))
-            if not rows:
-                return
-            previous = len(seen)
-            yield from _records(rows, seen)
-            if len(seen) == previous:
-                raise ExportError("Flagged post pagination made no progress.")
-
-    def _own_rows(self, data: object) -> Iterator[dict]:
-        if data is None:  # An empty Go slice can encode as null.
-            return
-        if not isinstance(data, list):
-            raise ExportError("Expected a list of personal Mattermost records.")
-        for row in data:
-            if self._own_id is None:
-                me = self._json("/users/me")
-                self._own_id = _id(me.get("id") if isinstance(me, dict) else None)
-            if not isinstance(row, dict) or row.get("user_id") != self._own_id:
-                raise ExportError("Personal Mattermost record does not match the authenticated account.")
-            yield row
-
-    def preferences(self) -> Iterator[dict]:
-        yield from self._own_rows(self._json("/users/me/preferences"))
-
-    def drafts(self, team_id: str) -> Iterator[dict]:
-        for row in self._own_rows(self._json(f"/users/me/teams/{_id(team_id)}/drafts")):
-            _id(row.get("channel_id"))
-            if row.get("root_id", "") != "":
-                _id(row["root_id"])
-            yield row
-
-    def scheduled_posts(self, team_id: str) -> Iterator[dict]:
-        data = self._json(f"/posts/scheduled/team/{_id(team_id)}?includeDirectChannels=true")
-        if not isinstance(data, dict) or not {team_id, "directChannels"} <= data.keys():
-            raise ExportError("Invalid Mattermost scheduled post groups.")
-        for group in (team_id, "directChannels"):
-            for row in self._own_rows(data[group]):
-                _id(row.get("id"))
-                _id(row.get("channel_id"))
-                yield row
-
     def user(self, user_id: str) -> dict:
         data = self._json(f"/users/{_id(user_id)}")
         if not isinstance(data, dict) or data.get("id") != user_id:
@@ -513,7 +453,7 @@ class Client:
         if not isinstance(me, dict) or not isinstance(me.get("roles"), str):
             raise ExportError("Invalid Mattermost account roles.")
         if "id" in me:
-            self._own_id = _id(me["id"])
+            _id(me["id"])
         return "system_admin" in me["roles"].split()
 
     @checked_pages(ExportError)

@@ -117,3 +117,35 @@ class Records:
 
     def __iter__(self):
         return self.rows.values()
+
+
+class GroupedRows:
+    """Collect rows from parallel readers, then stream one JSONL per parent."""
+    def __init__(self):
+        self.db = sqlite3.connect("", check_same_thread=False)
+        self.lock = RLock()
+        self.db.execute("PRAGMA journal_mode=OFF")
+        self.db.execute("PRAGMA cache_size=-2048")
+        self.db.execute("CREATE TABLE records (bucket TEXT, id TEXT, data TEXT, UNIQUE(bucket,id))")
+        self.db.execute("CREATE INDEX bucket_order ON records(bucket)")
+
+    def add(self, bucket, row, key=None, *, merge=None):
+        with self.lock:
+            if key is not None and merge:
+                old = self.db.execute("SELECT data FROM records WHERE bucket=? AND id=?", (bucket, key)).fetchone()
+                if old:
+                    row = merge(json.loads(old[0]), row)
+            self.db.execute("INSERT INTO records VALUES (?,?,?) ON CONFLICT(bucket,id) DO UPDATE SET data=excluded.data",
+                            (bucket, key, json.dumps(row, ensure_ascii=False, separators=(",", ":"), allow_nan=False)))
+
+    def rows(self, bucket):
+        # Called only by the coordinator after workers have joined.
+        for data, in self.db.execute("SELECT data FROM records WHERE bucket=? ORDER BY rowid", (bucket,)):
+            yield json.loads(data)
+
+    def buckets(self):
+        for name, in self.db.execute("SELECT DISTINCT bucket FROM records ORDER BY bucket"):
+            yield name
+
+    def close(self):
+        self.db.close()

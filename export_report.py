@@ -6,14 +6,14 @@ import re
 from export_index import Index, Records
 from export_guard import stamp
 
-EXPORTER_VERSION = "2.1.0"
+EXPORTER_VERSION = "3.0.0"
 
 
 _CORE = {
     "figma": r"teams/[^/]+/folders|folders/[^/]+/(?:children|files)|files/[^/]+/document",
-    "confluence": r"inventory/(?:spaces-current|spaces-archived|pages|blogposts)|spaces/[^/]+/(?:pages|blogposts)|(?:pages|blogposts)/[^/]+/detail",
-    "trello": r"member/(?:boards|organizations)|workspaces/[^/]+/boards|boards/[^/]+/(?:board|cards|cards/[^/]+/card)",
-    "youtrack": r"issues|admin/projects|articles|articles/[^/]+/observation",
+    "confluence": r"(?:spaces-current|spaces-archived|pages|blogposts)|spaces/[^/]+/(?:pages|blogposts)|(?:pages|blogposts)/[^/]+/detail",
+    "trello": r"(?:boards|workspaces)(?:\.jsonl#list)?|workspaces/[^/]+/boards|boards/[^/]+/(?:board|cards|cards\.jsonl#(?:list|[^/]+/detail))",
+    "youtrack": r"issues|projects|articles|articles/[^/]+/observation",
 }
 
 
@@ -87,7 +87,7 @@ def finalize(report, replacing, checkpoint):
         raise RuntimeError(f"Incomplete core data ({gaps.blocker}). Previous ZIP preserved. "
                            "Repeat the export after access or service availability is restored.")
     report["source"] = report["source"].lower()
-    report["schema_version"] = 2
+    report["schema_version"] = 3
     report["exporter_version"] = EXPORTER_VERSION
     report["gaps"] = gaps
     report["checks"]["core_data"] = "incomplete" if gaps.blocker else "read"

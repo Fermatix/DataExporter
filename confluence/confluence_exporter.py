@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 # The root Makefile executes this file directly.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from export_index import GroupedRows, Index
 from export_support import independent_reads, bounded_map
 from export_run import validate_download
 from service_export import read_object, ApiError, InvalidDownload, run_cli, segment
@@ -59,6 +60,7 @@ class Export:
         self.context = "" if urlsplit(api.base_url).path.rstrip("/").endswith("/wiki") else "wiki/"
         self.v1 = self.context + "rest/api/"
         self.v2 = self.context + "api/v2/"
+        self.owners, self.inferred, self.parents = Index(), Index(), Index()
         self.roles = False
         self.unknown_types = set()
         self.revision_pool = None
@@ -66,12 +68,15 @@ class Export:
     def many(self, name, path, params=None, *, visit=None, scope=None, offset=False):
         def read():
             for item in pages(self.api, path, params, offset=offset):
+                nested = item.get("content")
+                if item.get("status") == "draft" or (isinstance(nested, dict) and nested.get("status") == "draft"):
+                    continue
                 if visit:
                     visit(item)
                 yield item
         return self.out.rows(name + ".jsonl", read(), scope=scope)
 
-    def one(self, name, path, params=None, *, scope=None, expected_id=None, expected_version=None):
+    def one(self, name, path, params=None, *, scope=None, expected_id=None):
         value = None
 
         def read():
@@ -83,10 +88,8 @@ class Export:
                 self.out.gap(name + ".jsonl", kind="jsonl", scope=scope, reason="Unexpected content ID")
                 value = None
                 return
-            if expected_version is not None and (type(value.get("number")) is not int or
-                                                 value["number"] != expected_version):
-                self.out.gap(name + ".jsonl", kind="jsonl", scope=scope,
-                             reason=f"Missing or mismatched version metadata for revision {expected_version}")
+            if expected_id is not None and value.get("status") == "draft":
+                self.out.gap(name + ".jsonl", kind="jsonl", scope=scope, reason="Only draft content returned")
                 value = None
                 return
             yield value
@@ -133,36 +136,36 @@ class Export:
     def inventory(self):
         for kind, params in [
             ("pages", STORAGE), ("blogposts", STORAGE), ("attachments", {}),
-            *((c, STORAGE) for c in COMMENTS),
             ("tasks", {**STORAGE, "include-blank-tasks": "true"}), ("labels", {}),
         ]:
-            self.many("inventory/" + kind, self.v2 + kind, params,
+            self.many(kind, self.v2 + kind, params,
                       visit=None if kind in ("labels", "tasks") else self.discover(kind))
         if not self.args.quick:
             for kind in ("pages", "blogposts"):
                 for status in (("archived", "trashed", "deleted") if kind == "pages" else ("trashed", "deleted")):
-                    self.many(f"inventory/{kind}-{status}", self.v2 + kind, {**STORAGE, "status": status},
+                    self.many(f"{kind}-{status}", self.v2 + kind, {**STORAGE, "status": status},
                               visit=self.discover(kind))
         for status in ("current", "archived"):
-            self.many("inventory/spaces-" + status, self.v2 + "spaces", {**SPACE, "status": status},
+            self.many("spaces-" + status, self.v2 + "spaces", {**SPACE, "status": status},
                       visit=self.discover("spaces"))
-        self.many("inventory/other-content", self.v1 + "search", {
+        self.many("other-content", self.v1 + "search", {
             "cql": "type NOT IN (page, blogpost, attachment, comment)",
             "includeArchivedSpaces": "true",
         }, visit=self.search_result)
         for key in dict.fromkeys(self.args.custom_content_type):
-            self.many("inventory/custom/" + segment(key), self.v2 + "custom-content", {"type": key},
+            self.many("custom/" + segment(key), self.v2 + "custom-content", {"type": key},
                       visit=self.discover("custom-content"))
+        for kind in COMMENTS:
+            self.comment_list(kind, self.v2 + kind)
         self.many("site/groups", self.v1 + "group", offset=True, visit=self.discover("groups"))
         self.many("site/audit", self.v1 + "audit", offset=True)
-        for path in ("settings/systemInfo", "settings/lookandfeel", "user/current", "audit/retention"):
+        for path in ("settings/systemInfo", "settings/lookandfeel", "audit/retention"):
             data = self.one("site/" + path, self.v1 + path)
             if path == "settings/systemInfo":
                 self.out.groups["knowledge_base_source"] = {
                     "source_url": self.api.base_url, "api": "Confluence Cloud v2/v1",
                     **{k: (data or {}).get(k) for k in ("cloudId", "commitHash", "edition")},
                 }
-        self.array("site/content-states", self.v1 + "content-states")
         self.templates("site")
         mode = self.one("site/space-role-mode", self.v2 + "space-role-mode")
         self.roles = bool(mode and mode.get("mode") in ("ROLES", "ROLES_TRANSITION"))
@@ -257,7 +260,7 @@ class Export:
             # Keep bytes still obtainable from the live link without labelling them as revision N.
             self.out.file(f"{name}/files/current-observed/{filename}", lambda t: self.file_link(link, t), scope=scope)
 
-    def embedded(self, detail, name, scope):
+    def embedded(self, detail, name, scope, *, inline=False):
         if self.args.quick:
             return
         storage = ((detail.get("body") or {}).get("storage") or {}).get("value")
@@ -290,20 +293,115 @@ class Export:
                         raise InvalidDownload("Invalid or inaccessible embedded image") from exc
                 self.out.file(path, fetch, scope=scope, recoverable=(401, 500, 502, 503, 504))
                 yield {"url": link, "archive_path": path if self.out.resources[path]["status"] == "saved" else None}
+        if inline:
+            return list(records())
         self.out.rows(name + "/embedded.jsonl", records(), scope=scope)
 
-    def draft(self, name, route, scope, key):
-        def read():
-            try:
-                data = self.api.get(route, {**STORAGE, "get-draft": "true", "status": "draft"})
-            except ApiError as exc:
-                if exc.status == 404:
-                    return
-                raise
-            if data.get("status") == "draft" and str(data.get("id")) == str(key):
-                self.embedded(data, name + "/draft", scope)
-                yield data
-        self.out.rows(name + "/draft.jsonl", read(), scope=scope)
+    def comment_list(self, kind, route, *, owner=None, parent=None):
+        label = (owner or (parent[0] if parent else "site")) + "#" + kind
+        for row in self.out.optional_rows(label, pages(self.api, route, STORAGE), scope=label.partition("#")[0]):
+            if row.get("status") == "draft":
+                continue
+            key = kind + "/" + segment(row["id"])
+            self.jobs.add(kind, row)
+            self.comment_rows.add(key, {"listed": row}, "listed:" + label)
+            self.comment_links(kind, row, owner, parent)
+
+    def comment_links(self, kind, row, owner=None, parent=None):
+        key = kind + "/" + segment(row["id"])
+        if owner:
+            self.owners[key] = owner
+        for field, root in (("attachmentId", "attachments"), ("customContentId", "custom-content"),
+                            ("blogPostId", "blogposts"), ("pageId", "pages")):
+            if row.get(field):
+                self.inferred[key] = root + "/" + segment(row[field])
+                break
+        if row.get("parentCommentId"):
+            parent = (kind + "/" + segment(row["parentCommentId"]), row["parentCommentId"])
+        if parent:
+            self.parents[key] = parent
+        self.out.catalogs.observe(key, row)
+
+    def comment(self, kind, row, name, route):
+        def read(field, path, params=None):
+            def single():
+                yield self.api.get(path, params)
+            return next(self.out.optional_rows(name + "#" + field, single(), scope=name), None)
+
+        detail = read("detail", route, STORAGE)
+        if detail and str(detail.get("id", row["id"])) != str(row["id"]):
+            self.out.gap(name + "#detail", kind="jsonl", scope=name, reason="Unexpected comment ID")
+            detail = None
+        if detail and detail.get("status") == "draft":
+            detail = None
+        record = {**row, **(detail or {})}
+        self.comment_links(kind, record)
+        props = self.v2 + "comments/" + component(row["id"]) + "/properties"
+        def many(field, path):
+            return list(self.out.optional_rows(name + "#" + field, pages(self.api, path), scope=name))
+
+        comment = dict(detail=detail, properties=many("properties", props),
+                       operations=read("operations", route + "/operations"),
+                       likes={"users": many("likes/users", route + "/likes/users"),
+                              "count": read("likes/count", route + "/likes/count")})
+        self.comment_list(kind, route + "/children", parent=(name, row["id"]))
+        if embedded := self.embedded(record, name, name, inline=True):
+            comment["embedded"] = embedded
+        self.comment_rows.add(name, comment)
+        self.history(kind, record, name, route, name, "storage")
+
+    def publish_comments(self):
+        # A reply may be seen by the site-wide cursor before its parent is read.
+        def resolve(key):
+            chain = set()
+            while key and key not in chain:
+                chain.add(key)
+                if key in self.owners:
+                    return self.owners[key]
+                if key in self.inferred:
+                    return self.inferred[key]
+                key = self.parents[key][0] if key in self.parents else None
+            return "unassigned-comments"
+
+        def relocate(parent, item):
+            # The owner is now known. Only move the staged file index, never its bytes.
+            for image in item.get("embedded", ()):
+                old = image.get("archive_path")
+                if old:
+                    new = parent + "/embedded/comments/" + sha256(old.encode()).hexdigest()
+                    self.out.paths[new] = self.out.paths.pop(old)
+                    self.out.resources[new] = dict(self.out.resources.pop(old), scope=parent)
+                    image["archive_path"] = new
+            return item
+
+        def comments(parent):
+            for key in owners.rows(parent):
+                listed, extras = [], {}
+                for item in self.comment_rows.rows(key):
+                    if "listed" in item:
+                        if item["listed"] not in listed:
+                            listed.append(item["listed"])
+                    else:
+                        extras.update(item)
+                row = dict(extras, comment_id=listed[0]["id"], comment_type=key.split("/")[0])
+                if key in self.parents:
+                    row["parent_comment_id"] = self.parents[key][1]
+                for item in listed:
+                    if item != extras.get("detail"):
+                        row.setdefault("listings", []).append(item)
+                yield relocate(parent, row)
+
+        def revisions(parent):
+            for key in owners.rows(parent):
+                for item in self.comment_versions.rows(key):
+                    yield relocate(parent, item)
+
+        with closing(GroupedRows()) as owners:
+            for key in self.comment_rows.buckets():
+                owners.add(resolve(key), key)
+            for parent in owners.buckets():
+                self.out.rows(parent + "/comments.jsonl", comments(parent), scope=parent)
+                self.out.rows(parent + "/comments-history.jsonl", revisions(parent), scope=parent)
 
     def content(self, kind, row, name, route, scope):
         custom = kind == "custom-content"
@@ -311,8 +409,7 @@ class Export:
         params = dict(STORAGE) if kind in TEXT or custom else {}
         if kind in ("pages", "blogposts") and row.get("status"):
             params["status"] = row["status"]
-        if kind not in COMMENTS:
-            params["include-collaborators"] = "true"
+        params["include-collaborators"] = "true"
 
         # App content can use a raw body instead of Confluence storage.
         if custom:
@@ -338,10 +435,7 @@ class Export:
                              reason="Missing storage body")
         record = {**row, **(detail or {})}
         self.embedded(record, name, scope)
-        if not self.args.quick and kind in ("pages", "blogposts") and row.get("status") not in ("trashed", "deleted"):
-            self.draft(name, route, scope, row["id"])
-        prop = self.v2 + "comments/" + component(row["id"]) if kind in COMMENTS else route
-        self.many(name + "/properties", prop + "/properties", scope=scope)
+        self.many(name + "/properties", route + "/properties", scope=scope)
         self.one(name + "/operations", route + "/operations", scope=scope)
         if kind in ("pages", "blogposts", "attachments", "custom-content"):
             self.many(name + "/labels", route + "/labels", scope=scope)
@@ -366,14 +460,11 @@ class Export:
                 self.many(name + "/" + path, route + "/" + path, scope=scope)
         if custom:
             self.many(name + "/children", route + "/children", scope=scope, visit=self.discover(kind))
-        if kind in COMMENTS:
-            self.many(name + "/children", route + "/children", STORAGE, scope=scope,
-                      visit=self.discover(kind))
         if kind in ("pages", "blogposts", "attachments", "custom-content"):
             for c in COMMENTS if kind in ("pages", "blogposts") else COMMENTS[:1]:
-                self.many(name + "/" + c, route + "/" + c, STORAGE, scope=scope, visit=self.discover(c))
+                self.comment_list(c, route + "/" + c, owner=name)
         if kind in ("pages", "blogposts"):
-            with self.out.history(name + "/versions.jsonl"):
+            with self.out.history(name + "/history.jsonl"):
                 self.history(kind, record, name, route, scope, params.get("body-format"))
         elif kind in TEXT or custom or attachment:
             self.history(kind, record, name, route, scope, params.get("body-format"))
@@ -390,7 +481,7 @@ class Export:
         bodies = 0
 
         def matches(entity, number):
-            if not isinstance(entity, dict) or str(entity.get("id")) != str(row["id"]):
+            if not isinstance(entity, dict) or entity.get("status") == "draft" or str(entity.get("id")) != str(row["id"]):
                 return False
             version = entity.get("version")
             if not isinstance(version, dict) or type(version.get("number")) is not int or version["number"] != number:
@@ -412,54 +503,80 @@ class Export:
             def unique():
                 for item in listing():
                     number = item["number"]
+                    nested = item.get(key)
+                    if item.get("status") == "draft" or (isinstance(nested, dict) and nested.get("status") == "draft"):
+                        continue
                     if number not in seen:
                         seen.add(number)
                         yield item
 
             def read_version(item):
                 number = item["number"]
-                saved = 0
+                label = member + "#" + segment(number)
                 stem = name + "/versions/" + segment(number)
-                self.one(stem + "/detail", route + "/versions/" + component(number), scope=scope,
-                         expected_version=number)
+                def read(part, url, query=None):
+                    def single():
+                        yield self.api.get(url, query)
+                    return next(self.out.optional_rows(label + "/" + part, single(), scope=scope), None)
+
+                detail = read("detail", route + "/versions/" + component(number))
+                result = {"version": item}
+                if detail is not None:
+                    if (type(detail.get("number")) is int and detail["number"] == number
+                            and detail.get("status") != "draft"):
+                        result["detail"] = detail
+                    else:
+                        self.out.gap(label + "/detail", kind="jsonl", scope=scope,
+                                     reason=f"Mismatched version metadata for revision {number}")
                 if attachment:
                     if number != current:
                         self.attachment_file(row, name, scope, number, False)
-                else:
-                    entity = item.get(key) or {}
-                    if matches(entity, number):
-                        self.embedded(entity, stem, scope)
-                        saved = 1
-                    else:
-                        # Never label a mismatched inline body as the requested revision.
-                        if isinstance(entity, dict) and "body" in entity:
-                            item = {**item, key: {k: v for k, v in entity.items() if k != "body"}}
-                        member = stem + "/content.jsonl"
-                        def historical_body():
-                            content = read_object(self.api, member, route, {**params, "version": number, "include-version": "true"})
-                            if not matches(content, number):
-                                self.out.gap(member, kind="jsonl", scope=scope,
-                                             reason=f"No matching object, revision {number} and {fmt} body in response")
-                                return
-                            self.embedded(content, stem, scope)
-                            yield content
-                        saved = self.out.rows(member, historical_body(), scope=scope)
-                return item, saved
+                    return result, 0
+
+                entity = item.get(key)
+                # The detail endpoint can repeat the listing body or supply it on its own.
+                nested = result.get("detail", {}).get(key)
+                if isinstance(nested, dict) and "body" in nested:
+                    if not matches(nested, number):
+                        self.out.gap(label + "/detail", kind="jsonl", scope=scope,
+                                     reason="Discarded unverified body from version metadata")
+                    result["detail"] = {**detail, key: {k: v for k, v in nested.items() if k != "body"}}
+                if not matches(entity, number):
+                    # Reject inline text belonging to a different object or version.
+                    if isinstance(entity, dict) and "body" in entity:
+                        result["version"] = {**item, key: {k: v for k, v in entity.items() if k != "body"}}
+                    entity = nested if matches(nested, number) else read(
+                        "content", route, {**params, "version": number, "include-version": "true"})
+                    if not matches(entity, number):
+                        if entity is not None:
+                            self.out.gap(label + "/content", kind="jsonl", scope=scope,
+                                         reason=f"No matching object, revision {number} and {fmt} body in response")
+                        return result, 0
+                    result["content"] = entity
+                if embedded := self.embedded(entity, stem, scope, inline=True):
+                    result["embedded"] = embedded
+                return result, 1
 
             for item, saved in bounded_map(self.revision_pool, read_version, unique(), self.out.workers):
                 bodies += saved
+                self.out.catalogs.observe(member, item["version"])
                 yield item
 
-        member = name + "/versions.jsonl"
-        self.out.rows(member, rows(), scope=scope)
+        member = name + "/history.jsonl"
+        if kind in COMMENTS:
+            for item in self.out.optional_rows(member, rows(), scope=scope):
+                self.comment_versions.add(name, dict(item, comment_type=kind, comment_id=row["id"]))
+        else:
+            self.out.rows(member, rows(), scope=scope)
+        complete = member not in self.out.resources or self.out.resources[member]["status"] == "read"
         latest = max(seen | ({current} if type(current) is int else set()), default=0)
-        if latest and len(seen) < latest and self.out.resources[member]["status"] == "read":
+        if latest and len(seen) < latest and complete:
             self.out.gap(member, kind="jsonl", scope=scope,
                          reason=f"Only {len(seen)} distinct revisions visible in range 1..{latest}; revisions may be purged or hidden")
         self.out.groups[scope] = {"current_version": current, "visible_versions": len(seen)}
         if not attachment:
             self.out.groups[scope]["version_bodies_saved"] = bodies
-            if bodies < len(seen) and self.out.resources[member]["status"] == "read":
+            if bodies < len(seen) and complete and len(seen) >= latest:
                 self.out.gap(member, kind="jsonl", scope=scope, reason="Missing one or more revision bodies")
 
     def process(self, job):
@@ -469,6 +586,8 @@ class Export:
         if kind == "groups":
             self.many(name + "/members", self.v1 + "group/" + component(row["id"]) + "/membersByGroupId",
                       offset=True, scope=name)
+        elif kind in COMMENTS:
+            self.comment(kind, row, name, route)
         elif kind == "spaces":
             self.space(row, name, route, name)
         else:
@@ -476,19 +595,22 @@ class Export:
 
 
 def export_fn(api, out, args):
-    out.note("Drafts require discoverable page/blog IDs. Purged content or app internals may be inaccessible. Search indexing and concurrent edits can leave gaps.")
+    out.note("Drafts are excluded. Purged content or app internals may be inaccessible. Search indexing and concurrent edits can leave gaps.")
     if args.quick:
         out.note("Attachment binaries and space icons skipped by request.")
     if out.progress:
         out.progress.phase("known content")
     with (closing(Jobs(out.tmp / "confluence-jobs.sqlite", out.progress)) as jobs,
+          closing(GroupedRows()) as comments, closing(GroupedRows()) as revisions,
           ThreadPoolExecutor(max_workers=args.workers) as pool):
         export = Export(api, out, args, jobs)
+        export.comment_rows, export.comment_versions = comments, revisions
         export.revision_pool = pool if args.workers > 1 else None
         export.inventory()
         for _ in independent_reads(export.process, jobs.take, args.workers):
             if out.progress:
                 out.progress.advance(steps=1)
+        export.publish_comments()
 
 
 def configure(parser):

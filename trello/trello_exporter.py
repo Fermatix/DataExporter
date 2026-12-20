@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from contextlib import closing
 import socket
 import ssl
 import sys
@@ -14,7 +15,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from export_support import independent_reads
-from export_index import IdSet
+from export_index import GroupedRows, IdSet
 from export_run import checked_pages, validate_download
 from service_export import read_object, ApiError, run_cli, segment
 
@@ -164,7 +165,7 @@ def attachment_files(api, out, scope, card_id, attachments):
         aid = att["id"]
         if att.get("isUpload") is not True:
             link = att.get("url")
-            target = f"{scope}/attachments/{segment(aid)}/external"
+            target = f"{scope}/{segment(aid)}/external"
             if not isinstance(link, str) or not link.lower().startswith("https://"):
                 out.gap(target, kind="file", scope=scope, reason="External attachment needs a public HTTPS URL")
                 continue
@@ -187,21 +188,54 @@ def attachment_files(api, out, scope, card_id, attachments):
         try:
             quoted = part(filename)
         except ValueError:
-            out.gap(f"{scope}/attachments/{segment(aid)}", kind="file", scope=scope,
+            out.gap(f"{scope}/{segment(aid)}", kind="file", scope=scope,
                     reason="Missing or unsafe download filename")
             out.note(f"{scope}: missing or unsafe download filename for attachment {segment(aid)}")
             continue
         route = f"1/cards/{part(card_id)}/attachments/{part(aid)}/download/{quoted}"
-        target = f"{scope}/attachments/{segment(aid)}/{segment(filename)}"
+        target = f"{scope}/{segment(aid)}/{segment(filename)}"
         optional_file(out, scope, target, lambda dest: api.download(route, dest), att.get("bytes"))
 
 
-def export_board(api, out, board_id, remember_action):
+def combine(base, detail):
+    """Fill omitted fields recursively; retain conflicting values from the list."""
+    result = dict(base)
+    previous = {}
+    for key, value in detail.items():
+        if isinstance(value, dict) and isinstance(base.get(key), dict):
+            result[key] = combine(base[key], value)
+        else:
+            if key in base and base[key] != value:
+                previous[key] = base[key]
+            result[key] = value
+    if previous:
+        if "_listed" in base:
+            previous["_listed"] = base["_listed"]
+        result["_listed"] = previous
+    return result
+
+
+def board_record(row):
+    return {k: v for k, v in row.items() if k != "myPrefs"}
+
+
+def actions(api, out, store, scope, base, cid=None):
+    member = scope + "/history.jsonl"
+    params = ACTIONS if cid else {**ACTIONS, "reactions": "true"}
+    feed = pages(api, base + "/actions", params)
+    key = member + ("#" + segment(cid) if cid else "#board")
+    for item in out.optional_rows(key, feed, scope=scope, extra=range(300, 600)):
+        if cid and not ((item.get("data") or {}).get("card") or {}).get("id"):
+            item = dict(item, card_id=cid)
+        store.add(member, item, item["id"], merge=combine)
+
+
+def export_board(api, out, board_id, store):
     scope = f"boards/{segment(board_id)}"
     base = f"1/boards/{part(board_id)}"
-    save(out, scope, "board", single(api, base, {
-        **ALL, "myPrefs": "true", "tags": "true", "pluginData": "true", "lists": "none",
-    }, member=scope + "/board.jsonl"), extra=True)
+    save(out, scope, "board", map(board_record, single(api, base, {
+        **ALL, "tags": "true", "pluginData": "true", "lists": "none",
+    })), extra=True)
     resources(api, out, scope, base, [
         ("lists", INVENTORY), ("members", ALL),
         ("memberships", {"filter": "all", "member": "true", "member_fields": "all",
@@ -212,109 +246,88 @@ def export_board(api, out, board_id, remember_action):
     labels = save(out, scope, "labels", objects(api, base + "/labels", {**ALL, "limit": 1000}), extra=True)
     if labels == 1000:
         out.note(f"{scope}: labels reached Trello's 1000-label limit; there is no documented cursor.")
-    save(out, scope, "actions", pages(api, base + "/actions", {**ACTIONS, "reactions": "true"}), remember_action, extra=True)
-
+    actions(api, out, store, scope, base)
     card_ids = []
-    save(out, scope, "cards", pages(api, base + "/cards/all", {
-        **ALL, "sort": "-id",
-    }, limit=100), lambda row: card_ids.append(row["id"]))
+    member = scope + "/cards.jsonl"
+    listing = pages(api, base + "/cards/all", {**ALL, "sort": "-id"}, limit=100)
+    for row in out.optional_rows(member + "#list", listing, scope=scope):
+        card_ids.append(row["id"])
+        store.add(member, row, row["id"])
     out.groups[scope] = {"board_id": board_id}
     return card_ids
 
 
-def export_card(api, out, board_id, cid, files, remember_action):
+def export_card(api, out, board_id, cid, files, store):
     scope = f"boards/{segment(board_id)}"
-    card_scope = f"{scope}/cards/{segment(cid)}"
+    member = scope + "/cards.jsonl"
     card_base = f"1/cards/{part(cid)}"
     detail = {**ALL, "attachments": "true", "attachment_fields": "all",
               "members": "true", "member_fields": "all", "membersVoted": "true",
               "memberVoted_fields": "all", "pluginData": "true", "stickers": "true",
               "sticker_fields": "all", "checkItemStates": "true", "customFieldItems": "true"}
-    records = []
-    save(out, card_scope, "card", single(api, card_base, detail, member=card_scope + "/card.jsonl"), records.append, extra=True)
-    if not records:
-        resources(api, out, card_scope, card_base, [
-            ("checkItemStates", ALL), ("customFieldItems", None), ("membersVoted", ALL),
-            ("pluginData", None), ("stickers", ALL),
-        ])
-    if records and "pluginData" not in records[0]:
-        resources(api, out, card_scope, card_base, [("pluginData", None)])
-    if records and isinstance(records[0].get("attachments"), list):
-        attachments = records[0]["attachments"]
-    else:
-        attachments = []
-        save(out, card_scope, "attachments", objects(api, card_base + "/attachments", ALL),
-             attachments.append, extra=True)
+    def optional(name, rows):
+        return out.optional_rows(f"{member}#{segment(cid)}/{name}", rows, scope=scope, extra=range(300, 600))
+
+    record = next(optional("detail", single(api, card_base, detail)), None)
+    if record is not None and record.get("id") != cid:
+        raise ValueError(f"{scope}: mismatched card ID for {cid}")
+    values = dict(record or {})
+    for name in (("checkItemStates", "customFieldItems", "membersVoted", "pluginData", "stickers")
+                 if record is None else ("pluginData",)):
+        if name not in values:
+            params = None if name in ("pluginData", "customFieldItems") else ALL
+            values[name] = list(optional(name, objects(api, f"{card_base}/{name}", params)))
+    if not isinstance(values.get("attachments"), list):
+        values["attachments"] = list(optional("attachments", objects(api, card_base + "/attachments", ALL)))
+    store.add(member, values, cid, merge=combine)
     if files:
-        attachment_files(api, out, card_scope, cid, attachments)
-    save(out, card_scope, "actions", pages(api, card_base + "/actions", ACTIONS), remember_action, extra=True)
+        attachment_files(api, out, scope + "/attachments/" + segment(cid), cid, values["attachments"])
+    actions(api, out, store, scope, card_base, cid)
 
 
 def export_trello(api, out, args):
-    files = not args.quick
-    who = next(single(api, ME, ALL))  # A failed identity check is fatal, not an empty export.
-    out.record("member/profile.jsonl", who, scope="member")
-    boards = set()
-    workspaces = set()
+    with closing(GroupedRows()) as store:
+        export_workspaces(api, out, args, store)
+
+
+def export_workspaces(api, out, args, store):
+    boards, workspaces = set(), set()
 
     def remember_board(row):
         boards.add(row["id"])
+        store.add("boards.jsonl", board_record(row), row["id"], merge=combine)
         if row.get("idOrganization"):
-            workspaces.add(row["idOrganization"])
+            oid = row["idOrganization"]
+            if oid not in workspaces:
+                workspaces.add(oid)
+                store.add("workspaces.jsonl", {"id": oid}, oid)
 
-    save(out, "member", "boards", objects(api, ME + "/boards", INVENTORY), remember_board)
-    save(out, "member", "organizations", objects(api, ME + "/organizations", INVENTORY),
-         lambda row: workspaces.add(row["id"]))
-    resources(api, out, "member", ME, [
-        ("boardStars", None), ("savedSearches", None), ("boardsInvited", ALL),
-        ("organizationsInvited", ALL), ("notificationChannelSettings", None),
-        ("boardBackgrounds", {"filter": "all"}),
-    ])
-    for name in ("customEmoji", "customStickers", "customBoardBackgrounds"):
-        assets = []
-        save(out, "member", name, objects(api, f"{ME}/{name}"), assets.append, extra=True)
-        for row in assets:
-            url = row.get("url") or row.get("fullSizeUrl")
-            if files and isinstance(url, str) and url.startswith("https://"):
-                target = f"member/assets/{name}/{segment(row['id'])}"
-                optional_file(out, "member", target, lambda dest: api.external_download(url, dest))
+    for row in out.optional_rows("boards.jsonl#list", objects(api, ME + "/boards", INVENTORY)):
+        remember_board(row)
+    for row in out.optional_rows("workspaces.jsonl#list", objects(api, ME + "/organizations", INVENTORY)):
+        workspaces.add(row["id"])
+        store.add("workspaces.jsonl", row, row["id"])
 
-    referenced = set()
-
-    def remember_notification(row):
-        for source in (row, row.get("data")):
-            if isinstance(source, dict):
-                action_id = source.get("idAction")
-                if isinstance(action_id, str) and action_id:
-                    referenced.add(action_id)
-
-    def already_saved(row):
-        referenced.discard(row["id"])
-
-    save(out, "member", "notifications", pages(api, ME + "/notifications", {
-        **INVENTORY, "read_filter": "all", "entities": "true", "display": "true",
-        "memberCreator_fields": "all",
-    }), remember_notification, extra=True)
-    save(out, "member", "actions", pages(api, ME + "/actions", ACTIONS), already_saved, extra=True)
+    if not boards and not workspaces and all(name + ".jsonl#list" in out.resources for name in ("boards", "workspaces")):
+        raise ValueError("Neither the board nor the workspace directory could be read.")
 
     for oid in sorted(workspaces):
         base = f"1/organizations/{part(oid)}"
         scope = f"workspaces/{segment(oid)}"
-        save(out, scope, "organization", single(api, base, ALL), extra=True)
-        save(out, scope, "boards", objects(api, base + "/boards", INVENTORY),
-             lambda row: boards.add(row["id"]))
+        save(out, scope, "organization", single(api, base, ALL),
+             lambda row: store.add("workspaces.jsonl", row, oid, merge=combine), extra=True)
+        save(out, scope, "boards", map(board_record, objects(api, base + "/boards", INVENTORY)), remember_board)
         resources(api, out, scope, base, [
             ("members", ALL), ("memberships", {"filter": "all", "member": "true"}),
             ("tags", None), ("pluginData", None), ("exports", None),
         ])
-        save(out, scope, "actions", pages(api, base + "/actions", ACTIONS), already_saved, extra=True)
+        save(out, scope, "history", pages(api, base + "/actions", ACTIONS), extra=True)
         out.groups[scope] = {"workspace_id": oid}
 
     out.note("Trello exports are permission-limited, live reads. Action feeds omit some "
              "event types and cannot recover deleted data. See trello/README.md for scope.")
-    if not files:
+    if args.quick:
         out.note("Binary downloads disabled by --quick.")
-    candidates = frozenset(referenced)
     # Feed discovered cards back to the same pool. Only the coordinator advances
     # these iterators; a large board never needs a second pool or a Future per card.
     board_job = object()
@@ -333,31 +346,27 @@ def export_trello(api, out, args):
 
     def read(job):
         bid, cid = job
-        found = set()
-
-        def remember_action(row):
-            if row["id"] in candidates:
-                found.add(row["id"])
-
         if cid is board_job:
-            cards = export_board(api, out, bid, remember_action)
+            cards = export_board(api, out, bid, store)
             if out.progress:
                 out.progress.advance(discovered=len(cards))
-            return found, zip(repeat(bid), cards)
-        export_card(api, out, bid, cid, files, remember_action)
-        return found, None
+            return zip(repeat(bid), cards)
+        export_card(api, out, bid, cid, not args.quick, store)
+        return None
 
-    for found, cards in independent_reads(read, take, args.workers):
+    for cards in independent_reads(read, take, args.workers):
         if out.progress:
             out.progress.advance(steps=1)
-        referenced.difference_update(found)
         if cards is not None:
             queues.appendleft(cards)
 
-    # Some types are excluded from nested feeds but are retrievable by known ID.
-    for aid in sorted(referenced):
-        save(out, "member/referenced-actions", segment(aid),
-             single(api, "1/actions/" + part(aid), ALL), extra=True)
+    for member in ("boards.jsonl", "workspaces.jsonl"):
+        out.rows(member, store.rows(member))
+    for bid in sorted(boards):
+        scope = "boards/" + segment(bid)
+        for name in ("cards", "history"):
+            member = f"{scope}/{name}.jsonl"
+            out.rows(member, store.rows(member), scope=scope)
 
 
 def main(argv=None):

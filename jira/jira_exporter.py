@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import argparse
 import base64
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, ExitStack
 from concurrent.futures import ThreadPoolExecutor
 import csv
 import hashlib
@@ -23,6 +23,7 @@ import ssl
 import sys
 import tempfile
 import time
+import weakref
 from typing import Any, Iterator
 from zipfile import ZIP_DEFLATED, ZipFile
 from urllib.error import HTTPError, URLError
@@ -623,29 +624,51 @@ class IssueInventory:
     """Collect small detail members in RAM. Spill a large issue to one flat stream."""
     def __init__(self):
         self.data = tempfile.SpooledTemporaryFile(max_size=128 * 1024)
+        # A failed page or Ctrl+C can abandon a prepared result before publish().
+        weakref.finalize(self, self.data.close)
         self.members = []
 
     @contextmanager
     def open(self, name, mode, *, force_zip64):
         start = self.data.tell()
-        yield self.data
-        self.members.append((name, start, self.data.tell() - start))
+        try:
+            yield self.data
+        finally:
+            # Even a denied later page must keep the rows already read.
+            self.members.append((name, start, self.data.tell()))
 
     def writestr(self, name, data):
         with self.open(name, "w", force_zip64=True) as out:
             out.write(data)
 
-    def publish(self, archive):
+    def publish(self, out, identity):
+        """Assemble one line without deserializing large SLA or property lists."""
         with self.data:
-            for name, start, size in self.members:
+            out.write(json_line(identity).rstrip().encode()[:-1])
+            service = first = False
+            for name, start, end in self.members:
+                nested = "/service/" in name
+                if nested != service:
+                    out.write(b',"service":{' if nested else b"}")
+                    service = nested
+                    first = nested
+                if not service or not first:
+                    out.write(b",")
+                first = False
+                key = Path(name).stem
+                key = {"remote-links": "remoteLinks", "sprint-changes": "sprintChanges"}.get(key, key)
+                out.write(json.dumps(key).encode() + b":")
                 self.data.seek(start)
-                with archive.open(name, "w", force_zip64=True) as out:
-                    while size:
-                        chunk = self.data.read(min(size, 256 * 1024))
-                        if not chunk:
-                            raise ExportError("Truncated issue inventory")
-                        out.write(chunk)
-                        size -= len(chunk)
+                if name.endswith(".jsonl"):
+                    out.write(b"[")
+                    while self.data.tell() < end:
+                        if self.data.tell() != start:
+                            out.write(b",")
+                        out.write(self.data.readline().rstrip())
+                    out.write(b"]")
+                else:
+                    out.write(self.data.read(end - start))
+            out.write(b"}}\n" if service else b"}\n")
 
 
 def prepare_issue(client, issue, staging, histories=None):
@@ -744,9 +767,9 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
         client.parallel_projects = project_workers > 1
 
         def add_members():
-            for stem in [staging / "issues", *(projects / name for name in stems.values())]:
-                for ext in (".csv", ".jsonl"):
-                    member = stem.with_suffix(ext)
+            for directory in [staging, *(projects / name for name in stems.values())]:
+                for filename in ("issues.csv", "issues.jsonl", "history.jsonl", "issue-details.jsonl"):
+                    member = directory / filename
                     if member.exists():
                         archive.write(member, member.relative_to(staging))
                         member.unlink()
@@ -768,8 +791,9 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
                         stem = key if portable and key.lower() not in used else f"~project-{len(stems)+1}"
                         stems[key] = stem
                         used.add(stem.lower())
+                        (projects / stem).mkdir()
                         if inventory:
-                            inventory.project(key)
+                            inventory.project(key, stem)
                         r["groups"][key] = dict(issues=0, files=0, file_bytes=0, comments=0, worklogs=0, histories=0)
                     stats = r["groups"][key]
                     if inventory and key in inventory.archived_keys:
@@ -786,8 +810,12 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
                                 stats["access_error"] = f"HTTP {exc.status}"
                                 client.search_checks[project_jql(key)] = {"check": "incomplete", "reason": str(exc)}
                         issues = visible_issues(issues, key, stats)
-                    with open_pair(projects / stems[key], formatter, append) as (project_csv, project_raw):
+                    directory = projects / stems[key]
+                    with ExitStack() as stack:
+                        project_csv, project_raw = stack.enter_context(open_pair(directory / "issues", formatter, append))
                         if full:
+                            history = stack.enter_context((directory / "history.jsonl").open("a", encoding="utf-8", newline="\n"))
+                            extra = stack.enter_context((directory / "issue-details.jsonl").open("ab"))
                             issues = with_histories(client, issues)
                             prepare = lambda pair: prepare_issue(client, pair[0], staging, pair[1])
                         else:
@@ -803,9 +831,10 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
                                 seen_issues[identity] = query
                                 if full:
                                     query_counts[query] = query_counts.get(query, 0) + 1
-                                if inventory:
-                                    details.update(coverage)
-                                    spool.publish(archive)
+                                    ref = {k: issue[k] for k in ("id", "key") if k in issue}
+                                    location = f"projects/{stems[key]}/issue-details.jsonl#"
+                                    for path, entry in coverage.items():
+                                        details[location + path.removeprefix("issues/")] = entry
                                 f = issue.get("fields") or {}
                                 if full:
                                     for item in f.get("attachment") or []:
@@ -817,6 +846,7 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
                                         archive_binary(archive, local / name, name, client.checkpoint)
                                         stats["files"] += 1
                                         stats["file_bytes"] += archive.getinfo(name).file_size
+                                    spool.publish(extra, ref)
                                     shutil.rmtree(local)
                                 stats["issues"] += 1
                                 for column, collection, member in (
@@ -826,6 +856,11 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
                                     if isinstance(collection, dict) and isinstance(collection.get(member), list):
                                         stats[column] += len(collection[member])
                                 report.catalogs.observe("issues.jsonl", issue)
+                                if full:
+                                    history.write(json_line({**ref, "changelog": issue.pop("changelog", None)}))
+                                for field, attr in (("watches", "isWatching"), ("votes", "hasVoted")):
+                                    if isinstance(f.get(field), dict):
+                                        f[field] = {k: v for k, v in f[field].items() if k != attr}
                                 row = issue_row(issue, client.url, extra_fields)
                                 line = json_line(issue)
                                 csv_line = formatter.writerow(row)

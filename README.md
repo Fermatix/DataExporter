@@ -44,11 +44,9 @@ A new refresh reads the inventory again. With the same credentials and filters, 
 
 **Network.** Optional environment variables: `EXPORT_TIMEOUT` in seconds (default 60, Mattermost 30), `EXPORT_RETRIES` after the first attempt (0–20; default 2, Jira 4).
 
-Open **report.txt** for a summary. All six **report.json** files use schema v2: `source`, `mode`, `counts`, `groups`, `checks`, `gaps`, `not_verified` and `outcome` (`complete`, `partial`, `unverified` or `interrupted`). `unverified` means there was no independent ID check.
+Open **report.txt** for a summary. All six **report.json** files use schema v3: `source`, `mode`, `counts`, `groups`, `checks`, `gaps`, `not_verified` and `outcome` (`complete`, `partial`, `unverified` or `interrupted`). `unverified` means there was no independent ID check.
 
 The reports include `exporter_version`. `users.jsonl` indexes observed user IDs and available identity fields. Full exports include `files.jsonl`: `source`, `file_id`, `origin_id`, `name`, `size`, `archive_path`, `status`. Mattermost retains one row per reference, including unavailable files. `make verify ARCHIVE=…` reads the ZIP offline, checks CRCs, JSON/JSONL, catalogs and references, and prints the recorded outcome. An intact ZIP can still have API gaps.
-
-All sources include JSONL. Jira and Mattermost also include CSV, combined and split by project or channel. For linked Jira knowledge bases run the Confluence Cloud export too. YouTrack article changes are in `articles/<id>/revisions.jsonl`. Figma includes JSONL, PNG, SVG and PDF previews.
 
 **Progress.** The terminal shows objects, average speed, downloaded GB and ETA for the current phase when its size is known. Estimates can change as new work is discovered. All exporters start with up to 8 simultaneous requests (`WORKERS=1..8`), reduce concurrency on HTTP 429 and gradually recover.
 

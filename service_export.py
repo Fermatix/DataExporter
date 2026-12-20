@@ -517,6 +517,16 @@ class Archive:
                 self.resources[path] = entry
 
     @checked_pages(ValueError, KeyError, TypeError, AttributeError)
+    def optional_rows(self, path, iterable, *, scope=None, extra=()):
+        """A child read may fail independently of the combined JSONL it feeds."""
+        try:
+            yield from iterable
+        except ApiError as exc:
+            if exc.status not in self.optional and exc.status not in extra:
+                raise
+            self.gap(path, kind="jsonl", scope=scope, reason=str(exc), status=exc.status)
+
+    @checked_pages(ValueError, KeyError, TypeError, AttributeError)
     def rows(self, path, iterable, *, scope=None):
         entry, local = self._begin(path, scope, "jsonl")
         with ExitStack() as stack:
@@ -527,7 +537,7 @@ class Archive:
                     self.catalogs.observe(path, row)
                     if self.progress:
                         self.progress.advance(objects=1)
-                    document = self.service == "figma" and isinstance(row, dict) and "document" in row
+                    document = self.service == "figma" and isinstance(row, dict) and ("document" in row or "file" in row)
                     if not document:
                         line = json.dumps(row, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
                         if f is None and len(small) + len(line) < 8192:

@@ -72,13 +72,14 @@ def check_selection(output, source, mode, selection):
                        "Previous ZIP preserved. Use another EXPORT_DIR or --output.")
 
 
-_HISTORY = re.compile(r"(articles/[^/]+)/revisions\.jsonl|"
-                      r"((?:pages|blogposts)/[^/]+)/versions(?:/[0-9]+/content)?\.jsonl")
+_HISTORY = re.compile(r"(?:articles/[^/]+/(?:revisions|history)|"
+                      r"(?:pages|blogposts)/[^/]+/(?:versions|history))\.jsonl")
 
 
 def _revisions(root, rows, members):
+    combined = root + "/history.jsonl"
     if root.startswith("articles/"):
-        for event in rows(root + "/revisions.jsonl"):
+        for event in rows(combined if combined in members else root + "/revisions.jsonl"):
             key = event["id"]
             yield key, "event", 0
             for field in ("added", "removed"):
@@ -86,12 +87,12 @@ def _revisions(root, rows, members):
                     yield key, field, len(event[field])
         return
     kind = "page" if root.startswith("pages/") else "blogpost"
-    for version in rows(root + "/versions.jsonl"):
+    for record in rows(combined if combined in members else root + "/versions.jsonl"):
+        version = record["version"] if combined in members else record
         number = version["number"]
         yield number, "metadata", 0
-        entity = version.get(kind) or {}
-        body = (entity.get("body") or {}).get("storage") or {}
-        text = body.get("value")
+        entity = record.get("content") or version.get(kind) or {}
+        text = ((entity.get("body") or {}).get("storage") or {}).get("value")
         path = f"{root}/versions/{number}/content.jsonl"
         if not isinstance(text, str) and path in members:
             entity = next(iter(rows(path)), {})
@@ -122,32 +123,85 @@ def lost_history(output, rows, members):
 
 
 _PRIMARY = {
-    "jira": ("issues.jsonl", "inventory/site/projects.jsonl", "projects/*.jsonl"),
+    "jira": ("issues.jsonl", "projects.jsonl", "projects/*/issues.jsonl"),
     "mattermost": ("channels.jsonl", "posts.jsonl", "channels/*/posts.jsonl"),
-    "youtrack": ("issues.jsonl", "articles.jsonl", "admin/projects.jsonl"),
-    "confluence": ("inventory/pages.jsonl", "inventory/blogposts.jsonl",
+    "youtrack": ("issues.jsonl", "articles.jsonl", "projects.jsonl"),
+    "confluence": ("pages.jsonl", "blogposts.jsonl",
                    "pages/*/detail.jsonl", "blogposts/*/detail.jsonl"),
-    "trello": ("member/boards.jsonl", "boards/*/board.jsonl", "boards/*/cards.jsonl"),
+    "trello": ("boards.jsonl", "workspaces.jsonl", "boards/*/board.jsonl", "boards/*/cards.jsonl"),
     "figma": ("files/*/document.jsonl",),
 }
+
+
+def _current_name(service, path):
+    if service == "jira":
+        if path == "inventory/site/projects.jsonl":
+            return "projects.jsonl"
+        return re.sub(r"^projects/([^/]+)\.jsonl$", r"projects/\1/issues.jsonl", path)
+    if service == "confluence":
+        return path.removeprefix("inventory/")
+    if service == "trello":
+        return {"member/boards.jsonl": "boards.jsonl", "member/organizations.jsonl": "workspaces.jsonl"}.get(path, path)
+    if service == "youtrack" and path == "admin/projects.jsonl":
+        return "projects.jsonl"
+    return path
 
 
 def binary_key(service, path):
     """Match saved attachments by stable ID across display-name changes."""
     if service == "jira" and path.startswith("attachments/"):
         return path.partition("-")[0]
-    if service == "mattermost" and path.startswith(("files/", "inventory/emoji/")):
+    if service == "mattermost" and path.startswith("inventory/emoji/"):
+        key = path.split("/")[2]
+        return "emoji/" + (key[3:] if key.startswith("id-") else "~" + key.removeprefix("sha256-"))
+    if service == "mattermost" and path.startswith("emoji/") and path != "emoji/emoji.jsonl":
+        return path.rsplit(".", 1)[0]
+    if service == "mattermost" and path.startswith("files/"):
         return path.rsplit("/", 1)[0]
     if service == "youtrack" and "/files/" in path:
         return path.rsplit("/", 1)[0]
     if service == "confluence" and path.startswith("attachments/") and "/files/" in path:
         return path.rsplit("/", 1)[0]
+    if service == "confluence" and "/embedded/" in path:
+        if path.startswith(("inline-comments/", "footer-comments/")):
+            return "comment-image/" + hashlib.sha256(path.encode()).hexdigest()
+        if "/embedded/comments/" in path:
+            return "comment-image/" + path.rsplit("/", 1)[1]
     if service == "trello" and "/attachments/" in path:
-        return path.rsplit("/", 1)[0]
+        return re.sub(r"^(boards/[^/]+)/cards/([^/]+)/attachments/", r"\1/attachments/\2/", path.rsplit("/", 1)[0])
     if service == "figma" and path.startswith("files/") and re.search(r"/(png|fills|svg|pdf)/", path):
         return path
     if path.startswith("member/assets/") or path.endswith(("/icon", "/thumbnail")) or "/embedded/" in path:
         return path
+
+
+def _personal_only(old):
+    """Exclude a removed draft file only if no working reference also used it."""
+    from export_index import IdSet
+    personal, work = IdSet(), IdSet()
+    if "files.jsonl" in old.NameToInfo and any(name.startswith("inventory/") for name in old.NameToInfo):
+        with old.open("files.jsonl") as stream:
+            for line in stream:
+                row = json.loads(line)
+                name = row.get("archive_path")
+                if name:
+                    target = personal if row.get("origin") in ("draft", "scheduled_post") else work
+                    target.add(name)
+        for name in work:
+            personal.pop(name, None)
+    return personal
+
+
+def _retired(service, path, personal):
+    if service == "mattermost":
+        return path in personal
+    if service == "trello":
+        return path.startswith("member/assets/")
+    if service == "confluence":
+        return bool(re.match(r"^(pages|blogposts)/[^/]+/draft/embedded/", path))
+    if service == "figma":
+        return bool(re.match(r"^files/[^/]+/versions/[^/]+/png/", path))
+    return False
 
 
 def protect_refresh(output, new, service, checkpoint):
@@ -165,7 +219,7 @@ def protect_refresh(output, new, service, checkpoint):
     try:
         with ZipFile(output) as old:
             for info in old.infolist():
-                path = info.filename
+                path = _current_name(service, info.filename)
                 if info.file_size and primary.fullmatch(path):
                     member = new.NameToInfo.get(path)
                     if member is None or not member.file_size:
@@ -174,8 +228,9 @@ def protect_refresh(output, new, service, checkpoint):
             for path in new.NameToInfo:
                 if key := binary_key(service, path):
                     saved.add(key)
+            personal = _personal_only(old) if service == "mattermost" else None
             for path in old.NameToInfo:
-                if (key := binary_key(service, path)) and key not in saved:
+                if (key := binary_key(service, path)) and key not in saved and not _retired(service, path, personal):
                     fail(f"Missing previously saved file: {path}")
     except BadZipFile:
         if checkpoint:
