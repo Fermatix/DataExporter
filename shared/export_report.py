@@ -3,8 +3,8 @@ from io import TextIOWrapper
 import json
 import re
 
-from export_index import Index, Records
-from export_guard import stamp
+from .export_index import Index, Records
+from .export_guard import stamp
 
 EXPORTER_VERSION = "3.0.0"
 

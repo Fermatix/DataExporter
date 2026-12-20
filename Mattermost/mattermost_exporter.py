@@ -19,11 +19,11 @@ from mm_client import Client, ExportError, is_unsupported, site_url
 from mm_inventory import Inventory, RESERVED, id_component, is_unavailable
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from export_support import DEFAULT_WORKERS, Report, archive_binary, archive_options, archive_path, csv_formatter, prefetch, worker_count
-from http_support import AdaptiveLimit
-from export_run import export_run, retry_export, RetryGaps
-from export_index import IdSet, Index
-from export_guard import selection, check_selection
+from shared.export_support import DEFAULT_WORKERS, Report, archive_binary, archive_options, archive_path, csv_formatter, prefetch, worker_count
+from shared.http_support import AdaptiveLimit
+from shared.export_run import export_run, retry_export, RetryGaps
+from shared.export_index import IdSet, Index
+from shared.export_guard import selection, check_selection
 
 
 COLUMNS = ("id", "channel_id", "user_id", "root_id", "type", "create_at",
@@ -416,7 +416,7 @@ def main(argv: list[str] | None = None) -> int:
         with closing(Client(url, token.strip())) as client:
             print(f"Signed in to Mattermost as @{client.verify_login()}.", file=sys.stderr)
             if args.preflight:
-                from export_preview import preview
+                from shared.export_preview import preview
                 return preview("mattermost", client, args, ExportError)
             if not args.overwrite and os.path.lexists(output):
                 raise ExportError(f"Output exists: {output}. Use REFRESH=1 or --overwrite.")

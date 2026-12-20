@@ -6,8 +6,8 @@ from itertools import islice
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
-from export_index import Index
-from export_run import checked_pages
+from shared.export_index import Index
+from shared.export_run import checked_pages
 from jira_errors import ExportError, JiraHTTPError
 
 if TYPE_CHECKING:

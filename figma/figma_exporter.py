@@ -12,10 +12,10 @@ from urllib.parse import urlsplit
 import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from export_support import bounded_map, prefetch
-from export_run import checked_pages, validate_download
-from export_stop import check_stop
-from service_export import read_object, ApiError, InvalidDownload, run_cli, segment
+from shared.export_support import bounded_map, prefetch
+from shared.export_run import checked_pages, validate_download
+from shared.export_stop import check_stop
+from shared.service_export import read_object, ApiError, InvalidDownload, run_cli, segment
 
 
 def valid_key(raw):

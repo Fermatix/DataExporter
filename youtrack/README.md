@@ -1,6 +1,6 @@
 # YouTrack exporter
 
-Export the data visible to a YouTrack account into a ZIP containing JSON Lines and original attachment files. The exporter uses Python 3.10+ and the standard library. It makes GET requests to the official YouTrack REST API and uses the repository's shared `service_export.py` for authentication, transport, and archive writing.
+Export the data visible to a YouTrack account into a ZIP containing JSON Lines and original attachment files. The exporter uses Python 3.10+ and the standard library. It makes GET requests to the official YouTrack REST API and uses the repository's [shared exporter](../shared/service_export.py) for authentication, transport, and archive writing.
 
 ## Run
 

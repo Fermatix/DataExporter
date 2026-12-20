@@ -24,14 +24,14 @@ from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit, urlunspli
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 import zlib
 
-from export_catalog import Catalogs
-from export_index import Index
-from export_guard import selection, check_selection, lost_history, protect_refresh
-from export_report import EXPORTER_VERSION, finalize, write_json
-from export_support import DEFAULT_WORKERS, archive_binary, archive_options, archive_path, timestamp
-from export_stop import pause as wait_retry
-from export_run import checked_pages, download_file, export_run, retry_export, RetryGaps, history_reads
-from http_support import AdaptiveLimit, ConnectionPool, error_preview, json_response, request_settings
+from .export_catalog import Catalogs
+from .export_index import Index
+from .export_guard import selection, check_selection, lost_history, protect_refresh
+from .export_report import EXPORTER_VERSION, finalize, write_json
+from .export_support import DEFAULT_WORKERS, archive_binary, archive_options, archive_path, timestamp
+from .export_stop import pause as wait_retry
+from .export_run import checked_pages, download_file, export_run, retry_export, RetryGaps, history_reads
+from .http_support import AdaptiveLimit, ConnectionPool, error_preview, json_response, request_settings
 
 
 class InvalidDownload(ValueError):
@@ -753,7 +753,7 @@ def run_cli(service, export_fn, argv=None, configure=None, prepare=None):
             if prepare:
                 prepare(args)
             if args.preflight:
-                from export_preview import preview
+                from .export_preview import preview
                 return preview(service, api, args, ApiError)
             args.output.parent.mkdir(parents=True, exist_ok=True)
             settings = {k: v for k, v in vars(args).items() if k not in ("workers", "output", "overwrite", "preflight")}

@@ -2,7 +2,7 @@
 import json
 from threading import RLock
 
-from export_index import Index
+from .export_index import Index
 
 
 class Catalogs:

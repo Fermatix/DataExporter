@@ -5,8 +5,8 @@ from pathlib import Path
 import zlib
 from zipfile import ZipFile, BadZipFile
 
-from export_guard import binary_key, stamp
-from export_index import IdSet, Index
+from .export_guard import binary_key, stamp
+from .export_index import IdSet, Index
 
 
 class HistoryLinks:

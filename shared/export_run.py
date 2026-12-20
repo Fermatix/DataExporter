@@ -21,10 +21,10 @@ import struct
 from contextvars import ContextVar
 from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED, ZIP_STORED
 
-from http_support import PackedJSON, _SIGNED_LINK
-from export_index import Index
-from export_stop import check_stop, interruptible
-from export_guard import check_selection, output_lock
+from .http_support import PackedJSON, _SIGNED_LINK
+from .export_index import Index
+from .export_stop import check_stop, interruptible
+from .export_guard import check_selection, output_lock
 
 
 def _digest(value):

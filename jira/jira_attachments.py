@@ -7,7 +7,7 @@ https://docs.atlassian.com/software/jira/docs/api/REST/9.12.0/#api/2/attachment
 
 from __future__ import annotations
 
-from export_support import bounded_map
+from shared.export_support import bounded_map
 from contextlib import ExitStack
 from http.client import HTTPException
 from pathlib import Path
@@ -20,8 +20,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlsplit
 from urllib.request import Request
 
-from export_stop import pause
-from export_run import download_file
+from shared.export_stop import pause
+from shared.export_run import download_file
 from jira_errors import ExportError, JiraHTTPError
 
 if TYPE_CHECKING:

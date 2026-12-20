@@ -177,7 +177,7 @@ def binary_key(service, path):
 
 def _personal_only(old):
     """Exclude a removed draft file only if no working reference also used it."""
-    from export_index import IdSet
+    from .export_index import IdSet
     personal, work = IdSet(), IdSet()
     if "files.jsonl" in old.NameToInfo and any(name.startswith("inventory/") for name in old.NameToInfo):
         with old.open("files.jsonl") as stream:
@@ -207,7 +207,7 @@ def _retired(service, path, personal):
 def protect_refresh(output, new, service, checkpoint):
     if not output.is_file() or service not in _PRIMARY:
         return
-    from export_index import IdSet
+    from .export_index import IdSet
 
     primary = re.compile("|".join(re.escape(s).replace(r"\*", "[^/]+") for s in _PRIMARY[service]))
 

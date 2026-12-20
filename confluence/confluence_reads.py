@@ -4,7 +4,7 @@ import json
 import sqlite3
 from threading import Lock
 from urllib.parse import parse_qs, urlsplit
-from export_run import checked_pages
+from shared.export_run import checked_pages
 
 
 @checked_pages(ValueError, KeyError, TypeError, AttributeError)

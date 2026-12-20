@@ -13,7 +13,7 @@ from tempfile import SpooledTemporaryFile
 from typing import TypedDict
 from zipfile import ZipFile
 
-from export_index import IdSet, Index, Records
+from shared.export_index import IdSet, Index, Records
 
 if __package__:
     from .mm_client import Client, ExportError, is_unavailable, is_unsupported, is_server_error

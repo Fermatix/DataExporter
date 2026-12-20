@@ -10,9 +10,9 @@ from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from export_index import GroupedRows, IdSet, Index
-from export_run import checked_pages, validate_download
-from service_export import read_object, ApiError, run_cli, segment
+from shared.export_index import GroupedRows, IdSet, Index
+from shared.export_run import checked_pages, validate_download
+from shared.service_export import read_object, ApiError, run_cli, segment
 if __package__:
     from .yt_schema import Catalog
 else:

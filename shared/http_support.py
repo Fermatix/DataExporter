@@ -14,7 +14,7 @@ from threading import Condition, local
 import time
 import zlib
 
-from export_stop import active_connection, check_stop, pause
+from .export_stop import active_connection, check_stop, pause
 
 
 def request_settings(timeout=60, retries=2):

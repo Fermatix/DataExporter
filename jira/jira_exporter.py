@@ -34,15 +34,15 @@ from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_ope
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from jira_attachments import save_attachments
 from jira_details import enrich_issue, with_histories
-from export_index import IdSet, Index
-from export_guard import selection, check_selection
+from shared.export_index import IdSet, Index
+from shared.export_guard import selection, check_selection
 from jira_errors import ExportError, JiraHTTPError
 from jira_inventory import JiraInventory
 
-from export_support import DEFAULT_WORKERS, Report, archive_binary, archive_options, archive_path, csv_formatter, prefetch, worker_count
-from http_support import AdaptiveLimit, ConnectionPool, json_response, request_settings
-from export_stop import active_connection, pause
-from export_run import checked_pages, export_run, retry_export
+from shared.export_support import DEFAULT_WORKERS, Report, archive_binary, archive_options, archive_path, csv_formatter, prefetch, worker_count
+from shared.http_support import AdaptiveLimit, ConnectionPool, json_response, request_settings
+from shared.export_stop import active_connection, pause
+from shared.export_run import checked_pages, export_run, retry_export
 
 
 CSV_FIELDS = (
@@ -1074,7 +1074,7 @@ def main(argv: list[str] | None = None) -> int:
         with closing(client):
             print(f"Вход в Jira выполнен: {client.verify_login()}", file=sys.stderr)
             if args.preflight:
-                from export_preview import preview
+                from shared.export_preview import preview
                 return preview("jira", client, args, ExportError, jql)
             if os.path.lexists(output) and not args.overwrite:
                 raise ExportError(f"Файл уже существует: {output}. Используйте REFRESH=1 или --overwrite.")

@@ -15,10 +15,10 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 # The root Makefile executes this file directly.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from export_index import GroupedRows, Index
-from export_support import independent_reads, bounded_map
-from export_run import validate_download
-from service_export import read_object, ApiError, InvalidDownload, run_cli, segment
+from shared.export_index import GroupedRows, Index
+from shared.export_support import independent_reads, bounded_map
+from shared.export_run import validate_download
+from shared.service_export import read_object, ApiError, InvalidDownload, run_cli, segment
 from confluence.confluence_reads import Jobs, pages
 
 

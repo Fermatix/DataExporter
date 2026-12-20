@@ -1,6 +1,6 @@
 # Trello exporter
 
-Export Trello boards and workspaces visible to one member into a ZIP containing raw JSONL records and downloadable files. Requires Python 3.10+ and the repository's shared `service_export.py`. No dependencies to install.
+Export Trello boards and workspaces visible to one member into a ZIP containing raw JSONL records and downloadable files. Requires Python 3.10+ and the repository's [shared exporter](../shared/service_export.py). No dependencies to install.
 
 ## Run
 

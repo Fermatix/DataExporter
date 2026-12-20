@@ -27,7 +27,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from zipfile import ZipFile
 
 from jira_errors import ExportError, JiraHTTPError
-from export_run import checked_pages
+from shared.export_run import checked_pages
 
 if TYPE_CHECKING:
     from jira_exporter import JiraClient

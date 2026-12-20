@@ -34,7 +34,7 @@ $(SERVICES):
 		$(if $(filter 1,$(REFRESH)),--overwrite) $(if $(strip $(PROJECT)),--project="$$PROJECT")
 
 verify:
-	@$(PYTHON) export_verify.py "$$ARCHIVE"
+	@$(PYTHON) -m shared.export_verify "$$ARCHIVE"
 
 test:
 	@found=0; for d in jira Mattermost . trello confluence youtrack figma; do \
