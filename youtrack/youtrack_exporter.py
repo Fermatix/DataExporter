@@ -13,11 +13,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from shared.export_index import GroupedRows, IdSet, Index
 from shared.export_run import checked_pages, validate_download
 from shared.export_support import WorkPool
-from shared.service_export import read_object, ApiError, run_cli, segment
+from shared.http_support import TruncatedJSON
+from shared.service_export import ApiError, field_recovery, read_object, run_cli, segment
 if __package__:
-    from .yt_schema import Catalog
+    from .yt_schema import Catalog, narrow_fields, selections
 else:
-    from yt_schema import Catalog
+    from yt_schema import Catalog, narrow_fields, selections
 
 
 BUNDLES = "admin/customFieldSettings/bundles/"
@@ -74,63 +75,89 @@ def objects(value, path):
     return value
 
 
-def _project_fields(fields):
-    """Keep nested selections such as leader(id,name) together when probing."""
-    start = depth = 0
-    for i, char in enumerate(fields):
-        if char == "(":
-            depth += 1
-        elif char == ")":
-            depth -= 1
-        elif char == "," and not depth:
-            yield fields[start:i]
-            start = i + 1
-    yield fields[start:]
+@field_recovery()
+def _read_fields(api, path, fields, params, note, member=None, *, activity_page=None):
+    """Read one consistent response. Never use probe rows as archive data."""
+    def fetch(projection, target=None):
+        if activity_page is not None:
+            projection = f"activities({projection}),afterCursor,hasAfter"
+        # A resume checkpoint is keyed by the exact URL, including parameter order.
+        return read_object(api, target, "api/" + path, {"fields": projection, **params})
 
-
-def _project_metadata(api, path, params, note, member=None):
-    """Retry a failing project or page without changing other projects' fields."""
-    def fetch(fields, target=None):
-        return read_object(api, target, "api/" + path, {**params, "fields": fields})
-
-    fields = params["fields"]
     try:
         return fetch(fields, member)
-    except ApiError as exc:
-        if exc.status != 500 or fields == "id":
+    except (ApiError, TruncatedJSON) as exc:
+        if isinstance(exc, ApiError) and exc.status != 500:
             raise
+        reason = "HTTP 500" if isinstance(exc, ApiError) else "truncated JSON"
+        failure = exc
 
-    selections = list(_project_fields(fields))
-
-    def without(omitted):
-        result = fetch(",".join(f for f in selections if f not in omitted), member)
-        names = ", ".join(f.partition("(")[0] for f in omitted)
-        location = path if member else f"{path} at offset {params['$skip']}"
-        note(f"{location}: omitted {names} after HTTP 500")
+    def finish(projection, omitted):
+        result = fetch(projection, member)
+        if omitted and note is not None:
+            location = path
+            if activity_page is not None:
+                location += f" on page {activity_page}"
+            elif "$skip" in params:
+                location += f" at offset {params['$skip']}"
+            note(f"{location}: omitted {', '.join(omitted)} after {reason}")
         return result
 
-    # Some YouTrack installations fail on startingNumber for every project.
-    if "startingNumber" in selections:
+    failed = object()
+
+    def attempt(projection, omitted=None):
         try:
-            return without(["startingNumber"])
-        except ApiError as exc:
-            if exc.status != 500:
+            return fetch(projection) if omitted is None else finish(projection, omitted)
+        except (ApiError, TruncatedJSON) as exc:
+            if isinstance(exc, ApiError) and exc.status != 500:
                 raise
+            return failed
+
+    parts = list(selections(fields))
+    # Only a 500 is the known startingNumber bug. A cut-off project response
+    # should get the same full retry as other reads, including ID-only pages.
+    retrying = getattr(getattr(api, "checkpoint", None), "retrying", False)
+    known_failure = isinstance(failure, ApiError) and "startingNumber" in parts
+    if not known_failure and getattr(api, "retries", 1) and not retrying:
+        result = attempt(fields, [])
+        if result is not failed:
+            return result
+    if "id" not in parts or len(parts) == 1:
+        raise failure
+    if "startingNumber" in parts:
+        reduced = ",".join(p for p in parts if p != "startingNumber")
+        result = attempt(reduced, ["startingNumber"])
+        if result is not failed:
+            return result
+
+    # Avoid a full diagnosis on every page containing a pull request.
+    for part in parts:
+        if part.startswith("pullRequest("):
+            children = list(selections(part[len("pullRequest("):-1]))
+            if "userNotFoundReason" in children and len(children) > 1:
+                children.remove("userNotFoundReason")
+                reduced = f"pullRequest({','.join(children)})"
+                result = attempt(",".join(reduced if p == part else p for p in parts),
+                                 ["pullRequest.userNotFoundReason"])
+                if result is not failed:
+                    return result
+
+    probes = 0
+
+    def accepts(projection):
+        nonlocal probes
+        probes += 1
+        if probes > 64:
+            raise failure
+        return attempt(projection) is not failed
 
     # A server that cannot return IDs has not established a field-specific error.
-    # Probes must never be recorded as the settings.jsonl member for refresh.
     fetch("id")
-    failed = []
-    for field in selections:
-        if field == "id":
-            continue
-        try:
-            fetch("id," + field)
-        except ApiError as exc:
-            if exc.status != 500:
-                raise
-            failed.append(field)
-    return without(failed) if failed else fetch(fields, member)
+    projection, omitted = narrow_fields(fields, accepts)
+    if set(omitted) & {"id", "summary", "description", "content", "text", "added", "removed", "target",
+                        "timestamp", "category", "pullRequest", "attachments", "url", "value"}:
+        raise failure
+    return finish(projection, omitted)
 
 
 @checked_pages(ValueError, KeyError, TypeError)
@@ -138,15 +165,12 @@ def pages(api, path, fields, note):
     skip = 0
     seen = IdSet()
     while True:
-        params = {"fields": fields, "$top": 100, "$skip": skip}
+        params = {"$top": 100, "$skip": skip}
         if path == "issues":
             # The default order is "updated desc", so an edit during the export moves rows
             # between pages. Creation order is stable while paging by offset.
             params["query"] = "sort by: created asc"
-        if path == PROJECTS:
-            response = _project_metadata(api, path, params, note)
-        else:
-            response = api.get("api/" + path, params)
+        response = _read_fields(api, path, fields, params, note)
         batch = objects(response, path)
         if not batch:
             return
@@ -165,12 +189,12 @@ def pages(api, path, fields, note):
 
 
 @checked_pages(ValueError, KeyError, TypeError)
-def history(api, path, fields, categories):
-    params = {"fields": f"activities({fields}),afterCursor,hasAfter",
-              "categories": ",".join(categories), "reverse": "false", "$top": 100}
+def history(api, path, fields, categories, note=None):
+    params = {"categories": ",".join(categories), "reverse": "false", "$top": 100}
     seen = IdSet()
+    number = 1
     while True:
-        page = api.get("api/" + path, params)
+        page = _read_fields(api, path, fields, params, note, activity_page=number)
         if not isinstance(page, dict) or not isinstance(page.get("activities"), list):
             raise ValueError(f"Expected an activities page from {path}")
         yield from objects(page["activities"], path)
@@ -181,6 +205,7 @@ def history(api, path, fields, categories):
             raise ValueError(f"Invalid or repeated activity cursor for {path}")
         seen.add(cursor)
         params["cursor"] = cursor
+        number += 1
 
 
 def download_source(base_url, url):
@@ -224,10 +249,11 @@ class Export:
     def project_objects(self, root, fields):
         # All project readers have finished before either global collection starts.
         def individual(key):
-            route = f"api/{root}/" + quote(key, safe="")
+            path = f"{root}/" + quote(key, safe="")
+            route = "api/" + path
             member = f"{root}.jsonl#" + segment(key)
             def fetch():
-                row = self.api.get(route, {"fields": fields})
+                row = _read_fields(self.api, path, fields, {}, self.out.note)
                 if not isinstance(row, dict) or row.get("id") != key:
                     self.out.gap(member, kind="jsonl", scope=route, reason="Missing or mismatched object ID")
                     return
@@ -281,10 +307,7 @@ class Export:
             elif collection:
                 records = pages(self.api, path, fields, self.out.note)
             else:
-                if template == PROJECTS + "/{id}":
-                    record = _project_metadata(self.api, path, {"fields": fields}, self.out.note, member + ".jsonl")
-                else:
-                    record = read_object(self.api, member + ".jsonl", "api/" + path, {"fields": fields})
+                record = _read_fields(self.api, path, fields, {}, self.out.note, member + ".jsonl")
                 if not isinstance(record, dict):
                     raise ValueError(f"Expected an object from {path}")
                 records = (record,)
@@ -301,7 +324,7 @@ class Export:
     def activities(self, template, path, member, categories):
         if self.available(template):
             self.out.rows(member + ".jsonl",
-                          history(self.api, path, self.catalog.fields("ActivityItem"), categories),
+                          history(self.api, path, self.catalog.fields("ActivityItem"), categories, self.out.note),
                           scope=path)
 
     def article_revisions(self, path, directory):
@@ -310,7 +333,7 @@ class Export:
             seen = IdSet()
             try:
                 for event in history(self.api, path + "/activitiesPage", ARTICLE_REVISION_FIELDS,
-                                     ARTICLE_REVISION_CATEGORIES):
+                                     ARTICLE_REVISION_CATEGORIES, self.out.note):
                     eid = identifier(event)
                     if not seen.add(eid):
                         continue
@@ -327,7 +350,7 @@ class Export:
                     raise  # Archive.rows already records 403, 404 and other optional statuses.
                 self.out.gap(member, kind="jsonl", scope=path, status=exc.status,
                              reason=f"Article history request failed: HTTP {exc.status}")
-            except ValueError as exc:
+            except (ValueError, TruncatedJSON) as exc:
                 self.out.gap(member, kind="jsonl", scope=path, reason=str(exc))
         with self.out.history(member):
             self.out.rows(member, events(), scope=path)
@@ -452,7 +475,8 @@ class Export:
             project = (row.get("project") or {}).get("id") or self.membership["issues"].get(key)
             parent = "projects/" + segment(project) if project else "issues/unassigned"
             member = parent + "/history.jsonl"
-            feed = history(self.api, path + "/activitiesPage", self.catalog.fields("ActivityItem"), ISSUE_CATEGORIES)
+            feed = history(self.api, path + "/activitiesPage", self.catalog.fields("ActivityItem"),
+                           ISSUE_CATEGORIES, self.out.note)
             for event in self.out.optional_rows(member + "#" + segment(key), feed, scope=path):
                 self.events.add(member, {"issue_id": key, "activity": event})
 

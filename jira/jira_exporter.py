@@ -41,7 +41,8 @@ from jira_inventory import JiraInventory
 from jira_reviews import Reviews, configure_reviews
 
 from shared.export_support import DEFAULT_WORKERS, Report, StagedMembers, archive_binary, archive_options, archive_path, bounded_map, csv_formatter, prefetch, worker_count
-from shared.http_support import AdaptiveLimit, ConnectionPool, json_response, request_settings
+from shared.http_support import (DEFAULT_TIMEOUT, RETRYABLE_STATUSES, AdaptiveLimit, ConnectionPool,
+                                 json_response, request_settings)
 from shared.export_stop import active_connection, pause
 from shared.export_run import checked_pages, export_run, retry_export
 
@@ -175,7 +176,7 @@ class JiraTransport:
 class JiraClient:
     def __init__(
         self, url: str, token: str, email: str = "", jira_type: str = "auto",
-        auth: str = "auto", cloud_id: str | None = None, timeout: float = 60,
+        auth: str = "auto", cloud_id: str | None = None, timeout: float = DEFAULT_TIMEOUT,
         retries: int = 4, page_size: int = 100,
     ) -> None:
         self.url = normalize_url(url)
@@ -256,7 +257,7 @@ class JiraClient:
                     raise ExportError("Jira вернула неожиданный формат JSON.")
                 return result, body
             except HTTPError as exc:
-                if exc.code in {429, 502, 503, 504} and attempt < self.retries:
+                if exc.code in RETRYABLE_STATUSES and attempt < self.retries:
                     delay = self._retry_delay(exc.headers, attempt)
                     exc.close()
                     print(f"Jira временно недоступна или ограничила запросы. Повтор через {delay:g} с.", file=sys.stderr)

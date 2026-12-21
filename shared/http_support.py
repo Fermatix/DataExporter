@@ -17,7 +17,25 @@ import zlib
 from .export_stop import active_connection, check_stop, pause
 
 
-def request_settings(timeout=60, retries=2):
+DEFAULT_TIMEOUT = 600
+RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+
+
+class _UnterminatedArray(ValueError):
+    """A large JSON array ended before its closing bracket."""
+
+
+class TruncatedJSON(IncompleteRead):
+    """The HTTP body completed, but a JSON object or array ended prematurely."""
+
+    def __init__(self):
+        super().__init__(b"")
+
+    def __str__(self):
+        return "Truncated JSON response"
+
+
+def request_settings(timeout=DEFAULT_TIMEOUT, retries=2):
     try:
         timeout = float(os.environ.get("EXPORT_TIMEOUT", timeout))
         retries = int(os.environ.get("EXPORT_RETRIES", retries))
@@ -121,7 +139,7 @@ def _objects(stream):
             buf = reader.read(256 * 1024)
             pos = 0
             if not buf:
-                raise ValueError("Unterminated array")
+                raise _UnterminatedArray("Unterminated array")
 
     rows = []
     while True:
@@ -189,6 +207,18 @@ def unpack_json(body):
 
 
 def json_response(response, progress=None):
+    try:
+        return _json_response(response, progress)
+    except _UnterminatedArray:
+        raise TruncatedJSON() from None
+    except json.JSONDecodeError as exc:
+        if exc.doc.lstrip().startswith(("{", "[")) and (
+                exc.pos == len(exc.doc) or exc.msg.startswith("Unterminated string")):
+            raise TruncatedJSON() from None
+        raise
+
+
+def _json_response(response, progress):
     """Keep small reads cheap; spool large or gzip-expanded JSON and decode arrays by row."""
     encoding = (response.getheader("Content-Encoding") or "identity").lower() if hasattr(response, "getheader") else "identity"
     length = getattr(response, "length", None)

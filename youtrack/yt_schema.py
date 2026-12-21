@@ -32,6 +32,59 @@ MIXED = ("$type,id,name,localizedName,login,fullName,ringId,presentation,minutes
 OMIT = {"base64Content", "sslKey", "license"}
 
 
+def selections(fields):
+    """Split a projection without breaking nested fields such as leader(id,name)."""
+    start = depth = 0
+    for i, char in enumerate(fields):
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        elif char == "," and not depth:
+            yield fields[start:i]
+            start = i + 1
+    yield fields[start:]
+
+
+def narrow_fields(fields, accepts, prefix=""):
+    """Bisect failed groups, retaining healthy siblings and nested IDs."""
+    parts = list(selections(fields))
+    omitted = []
+    identity = ["id"] if "id" in parts else []
+
+    def check(group):
+        return accepts(",".join(identity + group))
+
+    def keep(group):
+        if not group:
+            return []
+        if len(group) > 1:
+            mid = len(group) // 2
+            return test(group[:mid]) + test(group[mid:])
+        name, _, inner = group[0].partition("(")
+        if inner:
+            def nested(projection):
+                return check([f"{name}({projection})"])
+
+            children = inner[:-1]
+            if "id" not in selections(children) or nested("id"):
+                reduced, missing = narrow_fields(children, nested, prefix + name + ".")
+                if reduced:
+                    omitted.extend(missing)
+                    return [f"{name}({reduced})"]
+        omitted.append(prefix + name)
+        return []
+
+    def test(group):
+        return group if check(group) else keep(group)
+
+    remaining = [part for part in parts if part != "id"]
+    # Small groups benefit from individual probes, especially with several failures.
+    good = ([item for part in remaining for item in test([part])]
+            if len(remaining) <= 4 else keep(remaining))
+    return ",".join(identity + good), omitted
+
+
 def ref(spec):
     return spec.get("items", spec).get("$ref", "").rsplit("/", 1)[-1]
 

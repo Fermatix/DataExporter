@@ -18,7 +18,7 @@ from shared.export_index import Index
 from shared.export_run import download_file, download_key, history_reads, validate_download
 from shared.export_stop import pause
 from shared.export_support import archive_binary, prefetch
-from shared.http_support import json_response
+from shared.http_support import RETRYABLE_STATUSES, json_response
 
 
 REVIEWS = "development/pull-requests.jsonl"
@@ -115,7 +115,7 @@ class Source:
                         transfer.check_status(exc.code)
                         if exc.code == 304 and transfer.conditional:
                             return transfer.receive(exc, url)
-                    if exc.code not in (408, 429, 500, 502, 503, 504) or attempt == client.retries:
+                    if exc.code not in RETRYABLE_STATUSES or attempt == client.retries:
                         raise ExportError(f"HTTP {exc.code}") from None
                     delay = client._retry_delay(exc.headers, attempt)
                     if exc.code == 429:

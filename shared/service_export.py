@@ -5,6 +5,7 @@ import argparse
 import base64
 from collections import OrderedDict
 from contextlib import ExitStack, closing, contextmanager
+from contextvars import ContextVar
 from email.utils import parsedate_to_datetime
 import hashlib
 from http.client import HTTPSConnection, HTTPException, IncompleteRead
@@ -31,7 +32,21 @@ from .export_report import EXPORTER_VERSION, finalize, write_json
 from .export_support import DEFAULT_WORKERS, archive_binary, archive_options, archive_path, timestamp
 from .export_stop import pause as wait_retry
 from .export_run import archive_only, checked_pages, download_file, export_run, retry_export, RetryGaps, history_reads
-from .http_support import AdaptiveLimit, ConnectionPool, error_preview, json_response, request_settings
+from .http_support import (RETRYABLE_STATUSES, AdaptiveLimit, ConnectionPool, TruncatedJSON,
+                           error_preview, json_response, request_settings)
+
+
+_field_recovery = ContextVar("field_recovery", default=False)
+
+
+@contextmanager
+def field_recovery():
+    """Let a field-aware reader narrow a broken projection without retrying each probe."""
+    token = _field_recovery.set(True)
+    try:
+        yield
+    finally:
+        _field_recovery.reset(token)
 
 
 class InvalidDownload(ValueError):
@@ -320,7 +335,11 @@ class Api:
                                     else:
                                         raise ApiError(resp.status, "Cross-origin API redirect refused.")
                                 continue
-                            if resp.status in (429, 502, 503, 504):
+                            if resp.status == 500 and (_field_recovery.get() or (
+                                    u.hostname == "api.figma.com" and u.path.startswith("/v1/images/"))):
+                                # These readers retry with smaller field sets or batches of nodes.
+                                raise http_error(resp.status, current)
+                            if resp.status in RETRYABLE_STATUSES:
                                 self.slots.retry(resp.status)
                                 limited = resp.status == 429
                                 delay = resp.getheader("Retry-After")
@@ -366,8 +385,8 @@ class Api:
                                                  "Check the server URL and its context path.") from None
                 else:
                     raise ValueError("Too many HTTP redirects.")
-            except (TimeoutError, ConnectionError, IncompleteRead):
-                if attempt == retries:
+            except (TimeoutError, ConnectionError, IncompleteRead) as exc:
+                if attempt == retries or (isinstance(exc, TruncatedJSON) and _field_recovery.get()):
                     raise
                 pause = min(2 ** attempt, 30)
             if limited:
@@ -836,7 +855,7 @@ def run_cli(service, export_fn, argv=None, configure=None, prepare=None):
                     export_fn(api, out, args)
                     allow_retry = not api.checkpoint.retrying and getattr(api, "retry_after", 0) <= time.monotonic()
                     if allow_retry and ((service == "figma" and getattr(api, "failed_links", None)) or any(
-                        e.get("http_status") in (408, 429, 500, 502, 503, 504)
+                        e.get("http_status") in RETRYABLE_STATUSES
                         or e.get("reason") == "binary transfer failed" for e in out.resources.values()
                     )):
                         raise RetryGaps

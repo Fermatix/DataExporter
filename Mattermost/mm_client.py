@@ -16,7 +16,8 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from shared.http_support import AdaptiveLimit, ConnectionPool, error_preview, json_response, request_settings
+from shared.http_support import (RETRYABLE_STATUSES, AdaptiveLimit, ConnectionPool, error_preview,
+                                 json_response, request_settings)
 from shared.export_support import DEFAULT_WORKERS
 from shared.export_stop import pause
 from shared.export_run import checked_pages, download_file
@@ -106,7 +107,7 @@ def is_unsupported(exc: BaseException) -> bool:
 
 _T = TypeVar("_T")
 _CHUNK = 64 * 1024
-_RETRYABLE = {408, 429, 500, 502, 503, 504, 507}
+_RETRYABLE = RETRYABLE_STATUSES | {507}
 
 
 def _retry_delay(header: str | None, attempt: int) -> float:
@@ -207,7 +208,7 @@ class Client:
         self.retry_after = 0
         self.network_slots = AdaptiveLimit(DEFAULT_WORKERS)
         self.progress = self.checkpoint = None
-        timeout, self.retries = request_settings(timeout=30)
+        timeout, self.retries = request_settings()
         self.connections = ConnectionPool(lambda: HTTPSConnection(self._host, self._port, timeout=timeout))
 
     def close(self):

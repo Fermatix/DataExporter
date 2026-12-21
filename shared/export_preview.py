@@ -1,4 +1,5 @@
 """Read-only, bounded capability probes. Never infer absence from a refused probe."""
+from http.client import HTTPException
 import json
 from urllib.parse import quote
 
@@ -9,7 +10,7 @@ def preview(service, client, args, api_error, query=None):
     def probe(label, fetch, key=None):
         try:
             result = fetch()
-        except (RuntimeError, ValueError, OSError, api_error) as exc:
+        except (RuntimeError, ValueError, OSError, HTTPException, api_error) as exc:
             status = getattr(exc, "status", None)
             print(f"  {label}: HTTP {status}" if status else f"  {label}: unavailable ({type(exc).__name__})")
             return []

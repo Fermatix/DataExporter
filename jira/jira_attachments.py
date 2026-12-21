@@ -22,14 +22,12 @@ from urllib.parse import quote, unquote, urlsplit
 from urllib.request import Request
 
 from shared.export_stop import pause
+from shared.http_support import RETRYABLE_STATUSES
 from shared.export_run import archive_only, download_file
 from jira_errors import ExportError, JiraHTTPError
 
 if TYPE_CHECKING:
     from jira_exporter import JiraClient
-
-
-_RETRYABLE = {408, 429, 500, 502, 503, 504}
 
 
 def _lookup(client: JiraClient, issue: dict, version: str) -> list:
@@ -132,7 +130,7 @@ def _download(client: JiraClient, url: str, transfer) -> None:
                 if exc.code == 304 and transfer.conditional:
                     transfer.receive(exc, url)
                     return
-                if exc.code not in _RETRYABLE or attempt == client.retries:
+                if exc.code not in RETRYABLE_STATUSES or attempt == client.retries:
                     raise JiraHTTPError(exc.code, f"Не удалось скачать вложение: HTTP {exc.code}.") from None
                 headers = exc.headers
                 if exc.code == 429:

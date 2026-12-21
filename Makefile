@@ -24,7 +24,7 @@ help:
 	@echo "  PROJECT=KEY  Jira: export one project"
 	@echo "  WORKERS=1..8 Maximum concurrent requests (default 8)"
 	@echo "  EXPORT_DIR   Output directory (default exports/)"
-	@echo "  Network:     EXPORT_TIMEOUT (seconds), EXPORT_RETRIES (0..20)"
+	@echo "  Network:     EXPORT_TIMEOUT (seconds, default 600), EXPORT_RETRIES (0..20)"
 	@echo "Repeat the same command after interruption to resume."
 	@echo "Examples: make jira PROJECT=TEAM REFRESH=1; make mattermost QUICK=1"
 	@echo "make test      Run local tests"
