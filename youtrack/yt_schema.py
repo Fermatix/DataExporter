@@ -1,5 +1,5 @@
 """Build explicit YouTrack field selections from the installation's public OpenAPI."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 import json
 from pathlib import Path
@@ -151,6 +151,7 @@ class ReadPlan:
     collections: dict[str, str]
     objects: dict[str, str]
     projections: dict[str, str]
+    supplemental: dict[str, tuple[str, bool]] = field(default_factory=dict)
 
     @classmethod
     def from_openapi(cls, schema, templates):
@@ -177,11 +178,20 @@ class ReadPlan:
         return cls(**json.loads(path.read_text(encoding="utf-8")))
 
     def supports(self, path):
-        return path in self.collections or path in self.objects
+        return path in self.collections or path in self.objects or path in self.supplemental
+
+    def supplement(self, missing):
+        """Probe omitted GET routes only. Keep the installation's projections on all advertised routes."""
+        bundled = self.bundled()
+        for path in missing:
+            if bundled.supports(path):
+                self.supplemental[path] = bundled.response(path)
 
     def fields(self, name):
         return self.projections[name]
 
     def response(self, path):
+        if path in self.supplemental:
+            return self.supplemental[path]
         name = self.collections.get(path) or self.objects[path]
         return self.fields(name), path in self.collections

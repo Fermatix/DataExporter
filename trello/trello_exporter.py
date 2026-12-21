@@ -134,7 +134,7 @@ def optional_file(out, scope, path, writer, expected=None, *, direct=False):
             def validate(target, size):
                 if type(expected) is int and expected >= 0 and size != expected:
                     raise ValueError("Trello attachment size mismatch")
-            with archive_only(direct), validate_download(validate):
+            with archive_only(direct, asset=path), validate_download(validate):
                 size = writer(staged)
         except ApiError as exc:
             if not (optional_status(exc.status) or exc.status in (403, 404)):

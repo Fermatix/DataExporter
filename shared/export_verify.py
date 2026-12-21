@@ -363,6 +363,7 @@ def verify(path, *, previous=None, checkpoint=None, prepared=None, progress=None
                 totals[name] = 0
                 protected = links and tracked(source, name)
                 seen = IdSet() if protected else None
+                legacy_edits = Counter() if name.endswith("/edit_history.jsonl") else None
                 for i, line in enumerate(stream, 1):
                     try:
                         data = json.loads(line.decode("utf-8"))
@@ -377,7 +378,8 @@ def verify(path, *, previous=None, checkpoint=None, prepared=None, progress=None
                         continue
                     if protected:
                         for identity in identities(source, name, data, mode == "full",
-                                                   inventory=report.get("inventory", {}), replacing=previous is not None):
+                                                   inventory=report.get("inventory", {}), replacing=previous is not None,
+                                                   legacy_edits=legacy_edits):
                             key = json.dumps(identity)
                             if name != "calls.jsonl" or identity[0] == "call":
                                 if not seen.add(key):
@@ -437,7 +439,7 @@ def verify(path, *, previous=None, checkpoint=None, prepared=None, progress=None
             retained.add_many(retained_batch)
             if progress:
                 progress.phase("checking previous IDs")
-            protect_refresh(previous, archive, source, checkpoint, retained=retained, full=mode == "full")
+            protect_refresh(previous, archive, source, checkpoint, retained=retained, full=mode == "full", report=report)
         return f"OK: {len(archive.filelist)} members, {records} JSONL rows. Export outcome: {report['outcome']}"
 
 

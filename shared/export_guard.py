@@ -1,4 +1,5 @@
 """Guard atomic replacement without loading the old ZIP directory for ordinary refreshes."""
+from collections import Counter
 from contextlib import contextmanager
 import hashlib
 import json
@@ -99,16 +100,16 @@ def _revisions(root, rows, members):
     if root.startswith("articles/"):
         for event in rows(combined if combined in members else root + "/revisions.jsonl"):
             key = event["id"]
-            yield key, "event", 0
+            yield key, "event", True
             for field in ("added", "removed"):
                 if isinstance(event.get(field), str):
-                    yield key, field, len(event[field])
+                    yield key, field, hashlib.sha256(event[field].encode()).digest()
         return
     kind = "page" if root.startswith("pages/") else "blogpost"
     for record in rows(combined if combined in members else root + "/versions.jsonl"):
         version = record["version"] if combined in members else record
         number = version["number"]
-        yield number, "metadata", 0
+        yield number, "metadata", True
         entity = record.get("content") or version.get(kind) or {}
         text = ((entity.get("body") or {}).get("storage") or {}).get("value")
         path = f"{root}/versions/{number}/content.jsonl"
@@ -116,11 +117,11 @@ def _revisions(root, rows, members):
             entity = next(iter(rows(path)), {})
             text = ((entity.get("body") or {}).get("storage") or {}).get("value")
         if isinstance(text, str):
-            yield number, "body", len(text)
+            yield number, "body", hashlib.sha256(text.encode()).digest()
 
 
 def lost_history(output, rows, members):
-    """A successful but shortened response can also drop previously saved revisions."""
+    """Revision IDs are immutable. Compare the source text even when its length is unchanged."""
     try:
         with ZipFile(output) as old:
             roots = (p.rsplit("/", 1)[0] for p in old.NameToInfo
@@ -132,9 +133,9 @@ def lost_history(output, rows, members):
                             yield json.loads(line)
 
             for root in roots:
-                available = {(key, field): length for key, field, length in _revisions(root, rows, members)}
-                for key, field, length in _revisions(root, previous, old.NameToInfo):
-                    if available.get((key, field), -1) < length:
+                available = {(key, field): value for key, field, value in _revisions(root, rows, members)}
+                for key, field, value in _revisions(root, previous, old.NameToInfo):
+                    if available.get((key, field)) != value:
                         return f"{root}: revision {key} ({field})"
     except (BadZipFile, EOFError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise RuntimeError("Could not verify previous article history. Previous ZIP preserved.") from exc
@@ -151,6 +152,15 @@ _PRIMARY = {
     "figma": ("files/*/document.jsonl",),
 }
 
+# These members are written even for an empty list. A missing member means
+# that the reader did not run, not that the last label or checklist was removed.
+_COLLECTIONS = {
+    "youtrack": r"workItems|issues/[^/]+/(?:customFields|timeTracking/workItems|tags|links|sprints|vcsChanges)",
+    "trello": r"boards/[^/]+/(?:checklists|labels|lists|customFields)",
+    "confluence": r"(?:pages|blogposts)/[^/]+/(?:labels|properties)",
+}
+_COLLECTIONS = {service: re.compile(r"(?:" + paths + r")\.jsonl") for service, paths in _COLLECTIONS.items()}
+
 # Only these JSONL members need to be read from the previous archive. A stable
 # identity belongs to the underlying object, not its position in a listing.
 _TRACKED = {
@@ -163,7 +173,7 @@ _TRACKED = {
                   r"databases/[^/]+/(?:fields|views|entries)|"
                   r"(?:[^/]+/[^/]+|unassigned-comments)/comments(?:-history)?|(?:attachments|custom-content)/[^/]+/history|"
                   r"(?:footer-comments|inline-comments|custom-content|attachments)/[^/]+/versions(?:/[^/]+/content)?",
-    "figma": r"(?:teams|folders)/[^/]+/(?:folders|children|files)|files/[^/]+/(?:history|comments|versions(?:/[^/]+)?)",
+    "figma": r"(?:teams|folders)/[^/]+/(?:folders|children|files)|files/[^/]+/(?:document|history|comments|versions(?:/[^/]+)?)",
 }
 _TRACKED = {service: re.compile(r"(?:" + paths + r")\.jsonl") for service, paths in _TRACKED.items()}
 
@@ -238,7 +248,17 @@ def _geometry(root, version, document):
         yield "geometry", root, version, field, digest.hexdigest()
 
 
-def identities(service, path, row, full, *, inventory=None, replacing=True):
+def _edit_ids(post, edits, occurrences):
+    # Mattermost can return several revisions with the original post ID, even
+    # with identical timestamps. Preserve identical copies as a multiset too.
+    for edit in edits:
+        identity = _partial_detail(("edit", post, edit["id"], edit.get("edit_at")),
+                                   [edit.get("message"), edit.get("file_ids")])
+        occurrences[identity] += 1
+        yield (*identity, occurrences[identity])
+
+
+def identities(service, path, row, full, *, inventory=None, replacing=True, legacy_edits=None):
     """Yield stable IDs and distinguish a saved revision body from metadata alone."""
     root, _, leaf = path.removesuffix(".jsonl").rpartition("/")
     key = row.get("id") or row.get("key")
@@ -281,10 +301,10 @@ def identities(service, path, row, full, *, inventory=None, replacing=True):
     elif service == "mattermost":
         post = row.get("post_id")
         if leaf == "edit_history":
-            yield "edit", row.get("original_id") or root.split("/")[-1].removeprefix("id-"), row["id"]
+            original = row.get("original_id") or root.split("/")[-1].removeprefix("id-")
+            yield from _edit_ids(original, (row,), legacy_edits if legacy_edits is not None else Counter())
         elif leaf == "history":
-            for edit in row["edit_history"]:
-                yield "edit", post, edit["id"]
+            yield from _edit_ids(post, row["edit_history"], Counter())
         elif leaf == "reactions":
             yield "reaction", post, row.get("user_id"), row.get("emoji_name")
         elif leaf == "calls":
@@ -341,7 +361,13 @@ def identities(service, path, row, full, *, inventory=None, replacing=True):
                for v in (entity.get("body") or {}).values()):
             yield (*identity, "body")
     elif service == "figma":
-        if leaf == "versions":
+        if leaf == "document":
+            if replacing and isinstance(row.get("document"), dict):
+                version = row.get("version")
+                yield "current version", root, version
+                for _, owner, version, field, digest in _geometry(root, version, row["document"]):
+                    yield "current geometry", owner, version, field, digest
+        elif leaf == "versions":
             yield "version", root, row["id"]
         elif root.count("/") == 2 and root.endswith("/versions"):
             yield "document", root.removesuffix("/versions"), row["version"]
@@ -479,7 +505,7 @@ def _lost_image(old, new, missing):
         counts[key] -= 1
 
 
-def protect_refresh(output, new, service, checkpoint, *, retained=None, full=True):
+def protect_refresh(output, new, service, checkpoint, *, retained=None, full=True, report=None):
     if not output.is_file() or service not in _PRIMARY:
         return
     primary = re.compile("|".join(re.escape(s).replace(r"\*", "[^/]+") for s in _PRIMARY[service]))
@@ -491,8 +517,26 @@ def protect_refresh(output, new, service, checkpoint, *, retained=None, full=Tru
 
     try:
         with ZipFile(output) as old:
+            # Compare failed reads against actual previously saved data. A
+            # successful empty response, or a gap that was already empty, is OK.
+            for gap in (report or {}).get("gaps", ()):
+                path = gap["path"]
+                if path not in old.NameToInfo or not path.endswith((".json", ".jsonl")):
+                    continue
+                prior = old.getinfo(path)
+                current = new.NameToInfo.get(path)
+                if not prior.file_size or (current and (prior.file_size, prior.CRC) == (current.file_size, current.CRC)):
+                    continue
+                # Combined files have per-record protection below. A missing
+                # profile, for instance, need not invalidate a whole directory.
+                if path in ("users.jsonl", "channels.jsonl") or tracked(service, path):
+                    continue
+                fail(f"Incomplete previously saved collection: {path} ({gap['reason']})")
+            collections = _COLLECTIONS.get(service)
             for info in old.infolist():
                 path = _current_name(service, info.filename)
+                if info.file_size and collections and collections.fullmatch(path) and path not in new.NameToInfo:
+                    fail(f"Missing previously saved collection: {path}")
                 if info.file_size and primary.fullmatch(path):
                     member = new.NameToInfo.get(path)
                     # The last card can move away; the ID check below still requires it.
@@ -500,11 +544,22 @@ def protect_refresh(output, new, service, checkpoint, *, retained=None, full=Tru
                     if member is None or (not member.file_size and not moved_cards):
                         fail(f"Previously populated collection is now empty: {path}")
                 if retained is not None and tracked(service, path):
+                    legacy_edits = Counter() if path.endswith("/edit_history.jsonl") else None
                     with old.open(info) as stream:
                         for line in stream:
                             row = json.loads(line)
-                            for identity in identities(service, path, row, full):
+                            for identity in identities(service, path, row, full, legacy_edits=legacy_edits):
                                 if json.dumps(identity) not in retained:
+                                    if identity[0] == "current version":
+                                        continue
+                                    if identity[0] == "current geometry":
+                                        key = identity[1].split("/")[1]
+                                        if (report or {}).get("groups", {}).get(key, {}).get("geometry_unavailable"):
+                                            fail(f"Missing current vector geometry for {key}")
+                                        version = ("current version", *identity[1:3])
+                                        if json.dumps(version) not in retained:
+                                            continue  # An edited design can legitimately have different paths.
+                                        fail(f"Changed or missing {identity[3]} for {identity[1]} version {identity[2]}")
                                     if identity[0] == "issue detail":
                                         value = _jira_sections(row)[identity[2]]
                                         if json.dumps(_partial_detail(identity, value)) in retained:

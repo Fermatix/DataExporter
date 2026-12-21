@@ -162,6 +162,26 @@ def with_histories(client, issues):
             yield issue, None
 
 
+def _merge_preview(detail, preview, member):
+    """Keep the fetched page in order; an overlapping detail supersedes preview fields."""
+    records = detail[member]
+    if not isinstance(preview, dict) or not isinstance(preview.get(member), list):
+        return
+    by_id = {str(item["id"]): item for item in records}
+    for item in preview[member]:
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        key = str(item["id"])
+        if key in by_id:
+            for name, value in item.items():
+                by_id[key].setdefault(name, value)
+        else:
+            by_id[key] = item.copy()
+            records.append(by_id[key])
+    totals = (detail.get("total"), preview.get("total"), len(records))
+    detail.update(isLast=False, total=max(t for t in totals if type(t) is int), maxResults=len(records))
+
+
 def enrich_issue(client: JiraClient, issue: dict[str, Any], skipped=None, histories=None) -> None:
     """Replace previews only for fully read collections; report optional permission gaps."""
     identifier = issue.get("key") or issue.get("id")
@@ -183,8 +203,14 @@ def enrich_issue(client: JiraClient, issue: dict[str, Any], skipped=None, histor
             results[key] = {"startAt": 0, "maxResults": len(histories), "total": len(histories), "histories": histories}
             continue
         try:
+            before = len(skipped) if skipped is not None else 0
             results[key] = _read_collection(client, path, member, server=server,
                                             expanded=server and key == "changelog", partial=skipped)
+            if skipped is not None and len(skipped) > before:
+                collection = "histories" if key == "changelog" else member
+                preview = issue.get(key) if key == "changelog" else fields.get(key)
+                _merge_preview(results[key], preview, collection)
+                skipped[-1]["saved"] = len(results[key][collection])
         except JiraHTTPError as exc:
             if skipped is None or exc.status not in (403, 404):
                 raise

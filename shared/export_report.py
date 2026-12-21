@@ -46,7 +46,9 @@ class Gaps(Records):
                      status=entry["status"], http_status=entry.get("http_status"))
         if not any(outcomes[state] for state in ("read", "saved", "partial")):
             failures = dict(Counter(e.get("http_status", e["status"]) for e in report["resources"].values()))
-            raise ValueError(f"No requested resource could be read ({failures}); existing archive preserved.")
+            first = next(iter(self), None)
+            detail = f" {first['path']}: {first['reason']}" if first else ""
+            raise ValueError(f"No requested resource could be read ({failures}); existing archive preserved.{detail}")
         report["counts"] = dict(records=records, files=files, file_bytes=size)
         report["resource_outcomes"] = outcomes
 
@@ -56,6 +58,9 @@ class Gaps(Records):
             self.collect_resources(report, source)
         if source == "figma":
             for key, group in report["groups"].items():
+                if group.get("geometry_unavailable"):
+                    self.add(f"files/{key}/document.jsonl#geometry", "Vector paths unavailable",
+                             http_status=group["geometry_unavailable"])
                 for kind in ("null_renders", "failed_renders", "unverified_renders"):
                     if group.get(kind):
                         self.add(f"files/{key}/renders.jsonl", kind, count=group[kind])

@@ -753,6 +753,7 @@ def archive_projects(groups, staging, workers, inventory):
         key, issues = group
         spool = IssueInventory()
         local = JiraInventory(inventory.client, spool)
+        local.archived_keys = inventory.archived_keys
         boards = local.project(key, "_", defer_boards=True)
         stats = {}
         source = visible_issues(inventory.client, issues, key, stats, inventory.archived_keys)
@@ -1075,6 +1076,8 @@ def export_issues(
                 print(f"\nЧастичный архив сохранён: {partial.resolve()}. Это неполная выгрузка, список дочитанных проектов в report.txt.",
                       file=sys.stderr)
             raise
+        if file_format == "zip" and client.checkpoint:
+            client.checkpoint.check_publication(dest, output, report)
         if overwrite:
             if client.checkpoint:
                 client.checkpoint.close_archive()

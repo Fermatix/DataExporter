@@ -26,7 +26,7 @@ import zlib
 
 from .export_catalog import Catalogs
 from .export_index import EncodedRow, IdSet, Index
-from .export_guard import selection, check_selection, lost_history, segment
+from .export_guard import binary_key, selection, check_selection, lost_history, segment
 from .export_verify import verify_replacement
 from .export_report import EXPORTER_VERSION, finalize, write_json
 from .export_support import DEFAULT_WORKERS, archive_binary, archive_options, archive_path, timestamp
@@ -492,7 +492,7 @@ class Api:
 
     def _download(self, url, target, headers, external):
         return download_file(self, (url, headers, external), Path(target),
-                             lambda transfer: self._read(url, transfer, headers, external))
+                             lambda transfer: self._read(url, transfer, headers, external), url=url)
 
 
 def _write_design(row, stream):
@@ -608,13 +608,15 @@ class Archive:
         with self.lock:
             self.resources[path] = self.active.pop(path)
 
-    def gap(self, path, *, kind, scope, reason, status=None):
+    def gap(self, path, *, kind, scope, reason, status=None, retryable=False):
         """Record a service-specific optional failure, including midway through a stream."""
         with self.lock:
             entry = self.active.get(path) or self.resources.get(path) or dict(scope=scope, kind=kind, count=0)
             entry.update(status="partial" if entry["count"] else "unavailable", reason=reason)
             if status is not None:
                 entry["http_status"] = status
+            if retryable:
+                entry["retryable"] = True
             if path not in self.active:
                 self.resources[path] = entry
 
@@ -704,10 +706,12 @@ class Archive:
     def file(self, path, fetch, *, scope=None, retry=False, recoverable=(), direct=False):
         entry, local = self._begin(path, scope, "file", retry)
         try:
-            with archive_only(direct):
+            with archive_only(direct, asset=binary_key(self.service, path)):
                 n = fetch(local)
         except InvalidDownload as exc:
             entry.update(status="unavailable", reason=str(exc))
+            if retry:
+                entry["retryable"] = True
             self._end(path)
             return 0
         except ApiError as exc:
@@ -749,7 +753,7 @@ class Archive:
                     self.checkpoint.discard_json()
                 if allow_retry:
                     raise RetryGaps
-                raise RuntimeError(f"Missing or shortened previously saved history: {loss}. Previous ZIP preserved.")
+                raise RuntimeError(f"Missing or changed previously saved history: {loss}. Previous ZIP preserved.")
         zpath = self.tmp / "result.zip"
         if self.progress:
             self.progress.phase("packing", len(self.paths))
@@ -798,6 +802,8 @@ class Archive:
                     line(note)
         self.small.path.unlink(missing_ok=True)
         zpath.chmod(0o600)
+        if self.checkpoint:
+            self.checkpoint.check_publication(zpath, output, report)
         if overwrite:
             if "selection" in report:
                 check_selection(output, self.service, self.mode, report["selection"])
@@ -871,7 +877,7 @@ def run_cli(service, export_fn, argv=None, configure=None, prepare=None):
                     export_fn(api, out, args)
                     allow_retry = not api.checkpoint.retrying and getattr(api, "retry_after", 0) <= time.monotonic()
                     if allow_retry and ((service == "figma" and getattr(api, "failed_links", None)) or any(
-                        e.get("http_status") in RETRYABLE_STATUSES
+                        e.get("http_status") in RETRYABLE_STATUSES or e.get("retryable")
                         or e.get("reason") == "binary transfer failed" for e in out.resources.values()
                     )):
                         raise RetryGaps

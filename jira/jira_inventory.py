@@ -85,6 +85,7 @@ class JiraInventory:
         self.archive = archive
         self.coverage: dict[str, dict] = {}
         self.archived_keys: set[str] = set()
+        self._archived_roots: set[str] = set()
         product = client.detect_type()
         if product not in ("cloud", "server"):
             raise ExportError("Unknown Jira deployment type")
@@ -113,9 +114,7 @@ class JiraInventory:
         except _Incomplete as exc:
             entry.update(status="partial", reason=str(exc))
         except JiraHTTPError as exc:
-            segments = name.split("/")
-            archived_project = (len(segments) >= 3 and segments[0] == "projects"
-                                and segments[1] in self.archived_keys)
+            archived_project = "/".join(name.split("/", 2)[:2]) in self._archived_roots
             optional = exc.status in optional_status or (archived_project and exc.status == 400)
             status = ("partial" if entry["count"] else "skipped") if optional else "error"
             entry.update(status=status, http_status=exc.status, reason=f"HTTP {exc.status}: {exc}")
@@ -497,6 +496,8 @@ class JiraInventory:
         """Project metadata and boards returned by Jira for this project only."""
         key = _segment(key)
         root = f"projects/{directory or key}"
+        if key in self.archived_keys:
+            self._archived_roots.add(root)
         details = f"{root}/details.json"
         if details in self.coverage:
             return

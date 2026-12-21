@@ -15,7 +15,7 @@ from shared.export_index import GroupedRows, IdSet, Index
 from shared.export_run import ItemProgress, checked_pages, downloaded, history_reads, validate_download
 from shared.export_support import WorkPool
 from shared.http_support import TruncatedJSON
-from shared.service_export import ApiError, discovery_request, field_recovery, read_object, run_cli, segment
+from shared.service_export import ApiError, InvalidDownload, discovery_request, field_recovery, read_object, run_cli, segment
 if __package__:
     from .yt_schema import Catalog, ReadPlan, narrow_fields, selections
 else:
@@ -47,6 +47,15 @@ CHILDREN = {
     BUNDLES + "user": ("aggregatedUsers", "individuals", "groups"),
 }
 SCHEMA_TIMEOUT = 15
+CHILD_ERRORS = (500, 502, 503, 504)
+# Request only IDs alongside the normal projection. A nonempty nested list can
+# be truncated by YouTrack, so it never substitutes for the paginated reader.
+EMPTY_HINTS = {
+    "issues": ("attachments", "comments", "tags", "links", "customFields"),
+    "issues/{id}/comments": ("reactions",),
+    "issues/{id}/links": ("issues",),
+    "issues/{id}/timeTracking": ("workItems",),
+}
 TEMPLATES = set(ROOTS) | {
     PROJECTS + "/{id}", "activitiesPage", "issues/{id}/activitiesPage",
     "issues/{id}/links/{issueLinkId}/issues", "issues/{id}/comments/{issueCommentId}/reactions",
@@ -83,8 +92,19 @@ def objects(value, path):
     return value
 
 
+class _HintedRow(dict):
+    """Hints belong to the traversal, never to the serialized service record."""
+    __slots__ = ("empty",)
+
+    def __init__(self, row, names):
+        super().__init__(row)
+        self.empty = {name for name in names if self.pop(name, None) == []}
+        if self.get("commentsCount") or self.get("pinnedComments"):
+            self.empty.discard("comments")
+
+
 @field_recovery()
-def _read_fields(api, path, fields, params, note, member=None, *, activity_page=None, compatibility=None):
+def _read_fields(api, path, fields, params, note, member=None, *, activity_page=None, compatibility=None, hints=None):
     """Read one consistent response. Never use probe rows as archive data."""
     def recoverable(exc):
         return (isinstance(exc, TruncatedJSON) or exc.status == 500 or
@@ -95,6 +115,20 @@ def _read_fields(api, path, fields, params, note, member=None, *, activity_page=
             projection = f"activities({projection}),afterCursor,hasAfter"
         # A resume checkpoint is keyed by the exact URL, including parameter order.
         return read_object(api, target, "api/" + path, {"fields": projection, **params})
+
+    if hints:
+        names = tuple(hints)
+        try:
+            data = fetch(",".join([fields, *(f"{name}(id)" for name in names)]))
+        except (ApiError, TruncatedJSON) as exc:
+            if isinstance(exc, ApiError) and exc.status not in (400, 403, 413, 414, 422, 500):
+                raise
+            # Retry the original request before diagnosing any required field.
+            hints.clear()
+        else:
+            def strip(row):
+                return _HintedRow(row, names) if isinstance(row, dict) else row
+            return list(map(strip, data)) if isinstance(data, list) else strip(data)
 
     try:
         return fetch(fields, member)
@@ -183,7 +217,7 @@ def _read_fields(api, path, fields, params, note, member=None, *, activity_page=
 
 
 @checked_pages(ValueError, KeyError, TypeError)
-def pages(api, path, fields, note, *, compatibility=None):
+def pages(api, path, fields, note, *, compatibility=None, hints=None):
     skip = 0
     seen = IdSet()
     while True:
@@ -192,7 +226,7 @@ def pages(api, path, fields, note, *, compatibility=None):
             # The default order is "updated desc", so an edit during the export moves rows
             # between pages. Creation order is stable while paging by offset.
             params["query"] = "sort by: created asc"
-        response = _read_fields(api, path, fields, params, note, compatibility=compatibility)
+        response = _read_fields(api, path, fields, params, note, compatibility=compatibility, hints=hints)
         batch = objects(response, path)
         if not batch:
             return
@@ -261,6 +295,8 @@ class Export:
     def __init__(self, api, out, catalog, quick=False, *, fallback=False):
         self.quick = quick
         self.compatibility = {} if fallback else None
+        self.bundled_fields = {}
+        self.hints = {route: list(names) for route, names in EMPTY_HINTS.items()}
         self.pool = None
         self.membership = {"issues": Index(), "articles": Index()}
         self.issue_index_complete = True
@@ -269,6 +305,17 @@ class Export:
 
     def available(self, template):
         return self.catalog.supports(template)
+
+    def compatibility_for(self, template):
+        return self.bundled_fields if template in getattr(self.catalog, "supplemental", {}) else self.compatibility
+
+    def child_rows(self, member, feed, scope):
+        """Only isolate a failed child. Authentication and local storage errors remain fatal."""
+        try:
+            yield from self.out.optional_rows(member, feed, scope=scope, extra=CHILD_ERRORS)
+        except (ConnectionError, TimeoutError, IncompleteRead) as exc:
+            self.out.gap(member, kind="jsonl", scope=scope, reason=f"Interrupted response: {type(exc).__name__}",
+                         retryable=True)
 
     def project_objects(self, root, fields):
         # All project readers have finished before either global collection starts.
@@ -282,13 +329,13 @@ class Export:
                     self.out.gap(member, kind="jsonl", scope=route, reason="Missing or mismatched object ID")
                     return
                 yield row
-            return next(self.out.optional_rows(member, fetch(), scope=route,
-                                               extra=(500, 502, 503, 504)), None)
+            return next(self.child_rows(member, fetch(), route), None)
 
         listed = IdSet()
         interrupted = None
         try:
-            for row in pages(self.api, root, fields, self.out.note, compatibility=self.compatibility):
+            for row in pages(self.api, root, fields, self.out.note, compatibility=self.compatibility,
+                             hints=self.hints.get(root)):
                 key = identifier(row)
                 listed.add(key)
                 if root == "articles" and not isinstance(row.get("content"), str):
@@ -318,8 +365,10 @@ class Export:
 
     def read(self, template, path, member, visit=None):
         if not self.available(template):
+            self.out.gap(member + ".jsonl", kind="jsonl", scope=path, reason="No available API projection")
             return
         fields, collection = self.catalog.response(template)
+        compatibility = self.compatibility_for(template)
         if template in {"issues/{id}/links/{issueLinkId}/issues", "articles/{id}/childArticles",
                         "issues/{id}/sprints", "admin/projects/{id}/issues", "admin/projects/{id}/articles"}:
             # Membership edges have full records in their own inventories.
@@ -329,10 +378,11 @@ class Export:
             if template in self.membership:
                 records = self.project_objects(template, fields)
             elif collection:
-                records = pages(self.api, path, fields, self.out.note, compatibility=self.compatibility)
+                records = pages(self.api, path, fields, self.out.note, compatibility=compatibility,
+                                hints=self.hints.get(template))
             else:
                 record = _read_fields(self.api, path, fields, {}, self.out.note, member + ".jsonl",
-                                      compatibility=self.compatibility)
+                                      compatibility=compatibility, hints=self.hints.get(template))
                 if not isinstance(record, dict):
                     raise ValueError(f"Expected an object from {path}")
                 records = (record,)
@@ -344,14 +394,16 @@ class Export:
             for user in self.out.optional_rows("users.jsonl#directory", rows(), scope=path):
                 self.out.catalogs.observe("users.jsonl", user)
         else:
-            self.out.rows(member + ".jsonl", rows(), scope=path)
+            feed = rows()
+            if "{id}" in template:
+                feed = self.child_rows(member + ".jsonl", feed, path)
+            self.out.rows(member + ".jsonl", feed, scope=path)
 
     def activities(self, template, path, member, categories):
         if self.available(template):
-            self.out.rows(member + ".jsonl",
-                          history(self.api, path, self.catalog.fields("ActivityItem"), categories, self.out.note,
-                                  compatibility=self.compatibility),
-                          scope=path)
+            fields, _ = self.catalog.response(template)
+            feed = history(self.api, path, fields, categories, self.out.note, compatibility=self.compatibility_for(template))
+            self.out.rows(member + ".jsonl", self.child_rows(member + ".jsonl", feed, path), scope=path)
 
     def article_revisions(self, path, directory):
         member = directory + "/history.jsonl"
@@ -399,12 +451,19 @@ class Export:
 
         def validate(target, count):
             if type(record.get("size")) is int and count != record["size"]:
-                raise ValueError(f"Attachment size mismatch at {prefix}: expected {record['size']}, got {count}")
+                raise InvalidDownload(f"Attachment size mismatch at {prefix}: expected {record['size']}, got {count}")
 
         def fetch(target):
             download = self.api.external_download if external else self.api.download
-            with validate_download(validate):
-                count = download(source, target)
+            try:
+                with validate_download(validate):
+                    count = download(source, target)
+            except (ConnectionError, TimeoutError, IncompleteRead) as exc:
+                raise InvalidDownload(f"Interrupted attachment: {type(exc).__name__}") from exc
+            except InvalidDownload:
+                raise
+            except ValueError as exc:
+                raise InvalidDownload(f"Invalid attachment response at {prefix}") from exc
             validate(target, count)
             return count
 
@@ -415,7 +474,7 @@ class Export:
                 return
             urls.add(url)
         # A later comment can supply a different signed URL for this attachment.
-        self.out.file(member, fetch, scope=directory, retry=True, direct=True, recoverable=(500, 502, 503, 504))
+        self.out.file(member, fetch, scope=directory, retry=True, direct=True, recoverable=CHILD_ERRORS)
         if self.out.resources[member]["status"] == "saved":
             saved.add(key)
 
@@ -465,7 +524,9 @@ class Export:
 
         comments = []
         def comment(item):
-            comments.append(identifier(item))
+            cid = identifier(item)
+            if "reactions" not in getattr(item, "empty", ()):
+                comments.append(cid)
             for att in item.get("attachments") or ():
                 binary(att)
 
@@ -476,8 +537,8 @@ class Export:
             fields, _ = self.catalog.response(template_path)
             def fetch(cid):
                 route = path + "/comments/" + quote(cid, safe="") + "/reactions"
-                feed = pages(self.api, route, fields, self.out.note, compatibility=self.compatibility)
-                for reaction in self.out.optional_rows(directory + "/reactions.jsonl#" + segment(cid), feed, scope=route):
+                feed = pages(self.api, route, fields, self.out.note, compatibility=self.compatibility_for(template_path))
+                for reaction in self.child_rows(directory + "/reactions.jsonl#" + segment(cid), feed, route):
                     yield dict(reaction, comment_id=cid)
             if self.pool is None:
                 for cid in comments:
@@ -488,14 +549,32 @@ class Export:
 
         def link(item):
             lid = identifier(item)
+            if "issues" in getattr(item, "empty", ()):
+                self.out.rows(directory + "/links/" + segment(lid) + "/issues.jsonl", (),
+                              scope=path + "/links/" + quote(lid, safe="") + "/issues")
+                return
             self.read(template + "/links/{issueLinkId}/issues", path + "/links/" + quote(lid, safe="")
                       + "/issues", directory + "/links/" + segment(lid) + "/issues")
 
+        empty = set(getattr(row, "empty", ()))
+        def tracker(item):
+            if "workItems" in getattr(item, "empty", ()):
+                empty.add("timeTracking/workItems")
+
         for child in CHILDREN[root]:
-            handler = {"attachments": binary, "comments": comment, "links": link}.get(child)
+            if child in empty:
+                # Preserve the same empty member, scope, counts and coverage.
+                self.out.rows(directory + "/" + child + ".jsonl", (), scope=path + "/" + child)
+                continue
+            handler = {"attachments": binary, "comments": comment, "links": link, "timeTracking": tracker}.get(child)
             self.read(template + "/" + child, path + "/" + child, directory + "/" + child, handler)
         if root in ("issues", "articles"):
-            self.out.rows(directory + "/reactions.jsonl", reactions(), scope=path)
+            member = directory + "/reactions.jsonl"
+            self.out.rows(member, reactions(), scope=path)
+            if self.out.resources[directory + "/comments.jsonl"]["status"] != "read":
+                self.out.gap(member, kind="jsonl", scope=path, reason="Source comments incomplete")
+            elif any(member + "#" + segment(cid) in self.out.resources for cid in comments):
+                self.out.gap(member, kind="jsonl", scope=path, reason="Reactions missing for one or more comments")
         for missing in sorted(no_url - saved):
             member = f"{directory}/files/{segment(missing)}"
             if missing not in attempted:
@@ -505,9 +584,11 @@ class Export:
             project = (row.get("project") or {}).get("id") or self.membership["issues"].get(key)
             parent = "projects/" + segment(project) if project else "issues/unassigned"
             member = parent + "/history.jsonl"
-            feed = history(self.api, path + "/activitiesPage", self.catalog.fields("ActivityItem"),
-                           ISSUE_CATEGORIES, self.out.note, compatibility=self.compatibility)
-            for event in self.out.optional_rows(member + "#" + segment(key), feed, scope=path):
+            route = template + "/activitiesPage"
+            fields, _ = self.catalog.response(route)
+            feed = history(self.api, path + "/activitiesPage", fields,
+                           ISSUE_CATEGORIES, self.out.note, compatibility=self.compatibility_for(route))
+            for event in self.child_rows(member + "#" + segment(key), feed, path):
                 self.events.add(member, {"issue_id": key, "activity": event})
 
 
@@ -583,11 +664,9 @@ def export_fn(api, out, args):
     if fallback:
         out.groups["youtrack_api"].update(bundled_version=catalog.version, fallback_reason=fallback)
     if missing:
-        out.note("Endpoints absent from this installation's OpenAPI: " + ", ".join(missing))
-    for root in ("articles", PROJECTS):
-        if root in missing:
-            out.gap(("projects" if root == PROJECTS else root) + ".jsonl", kind="jsonl", scope=root,
-                    reason="Collection not advertised by this installation")
+        catalog.supplement(missing)
+        out.groups["youtrack_api"]["bundled_routes"] = sorted(catalog.supplemental)
+        out.note("Trying bundled GET routes absent from this installation's OpenAPI: " + ", ".join(missing))
     out.note("Visibility is limited to the token; pagination is not a point-in-time snapshot. "
              "See the YouTrack README for omitted resources and embedded collection limits.")
 

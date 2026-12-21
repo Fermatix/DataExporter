@@ -20,7 +20,7 @@ Choose one command and follow the prompts:
 
 Full exports are the default. `make jira-full` is the same as `make jira`; all six commands support `-full`.
 
-Open `exports/<service>.zip` and check `report.txt` for gaps. To resume an interrupted export, repeat the same command.
+Open `exports/<service>.zip` and check `report.txt` for gaps. If core data is incomplete, the command fails and keeps the previous ZIP or saves a `.partial.zip` on first export. Repeat the command to resume.
 
 ```sh
 make jira PREFLIGHT=1                # Check access without writing a ZIP

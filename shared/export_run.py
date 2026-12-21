@@ -20,6 +20,7 @@ import time
 import zlib
 import struct
 from contextvars import ContextVar
+from urllib.parse import urlsplit
 from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED, ZIP_STORED
 
 from .http_support import PackedJSON, _SIGNED_LINK, unpack_json
@@ -41,15 +42,30 @@ _SYNC_BYTES = 16 * 1024 * 1024
 
 _validation = ContextVar("download_validation", default=None)
 _archive_only = ContextVar("archive_only", default=False)
+_asset = ContextVar("download_asset", default=None)
+
+
+def _file_source(url):
+    """Keep the origin, path and variant parameters. Only a scoped asset may rotate its signature."""
+    if _asset.get() is not None and _SIGNED_LINK.search(url.encode()):
+        parts = urlsplit(url)
+        query = "&".join(pair for pair in parts.query.split("&")
+                         if not re.fullmatch(r"sign|sig|signature|token|expires|key-pair-id|policy|"
+                                             r"x-(?:amz|goog)-(?:algorithm|credential|date|expires|security-token|"
+                                             r"signature|signedheaders)", pair.partition("=")[0], re.I))
+        url = parts._replace(query=query).geturl()
+    return _digest(url)
 
 
 @contextmanager
-def archive_only(enabled=True):
+def archive_only(enabled=True, *, asset=None):
     """The consumer only needs the size until packing, never the staged bytes."""
     token = _archive_only.set(enabled)
+    identity = _asset.set(asset)
     try:
         yield
     finally:
+        _asset.reset(identity)
         _archive_only.reset(token)
 
 
@@ -196,9 +212,10 @@ class _RestartDownload(Exception):
 class Download:
     """A single identity-encoded response, or matching ranges of the same version."""
 
-    def __init__(self, path, expected, progress, checkpoint, key):
+    def __init__(self, path, expected, progress, checkpoint, key, request=None):
         self.path, self.expected, self.progress = path, expected, progress
         self.checkpoint, self.key = checkpoint, key
+        self.request = request
         self.allow_prior = True
         self.counted = 0
         self.reset()
@@ -215,7 +232,8 @@ class Download:
         self.deferred = False
 
     def restore(self, row):
-        size, total, etag, source, checksum, complete, revalidate = row
+        size, total, etag, source, checksum, complete, revalidate, request = row
+        revalidate = complete and (revalidate or request != self.request)
         self.counted = size
         if (revalidate or not complete) and not (source and etag and _STRONG_ETAG.fullmatch(etag)):
             return False
@@ -250,11 +268,11 @@ class Download:
     def save(self, complete=False):
         if self.checkpoint and (complete or (self.etag and self.total and 0 < self.offset < self.total)):
             self.checkpoint.save_file((self.key, self.offset, self.total, self.etag, self.source,
-                                       self.sha.hexdigest(), int(complete)))
+                                       self.sha.hexdigest(), int(complete), self.request))
 
     def headers(self, url):
         # Recompute per redirect: a validator only applies to the URL that issued it.
-        source = _digest(url)
+        source = _file_source(url)
         if self.allow_prior and not self.etag and self.checkpoint:
             row = self.checkpoint.previous_file(self.key, source)
             if row and (self.expected is None or self.expected == row[2]):
@@ -311,7 +329,7 @@ class Download:
             elif length is not None and length != self.total:
                 raise ValueError("Content-Length does not match file metadata.")
             if etag and _STRONG_ETAG.fullmatch(etag):
-                self.etag, self.source = etag, _digest(url)
+                self.etag, self.source = etag, _file_source(url)
         else:
             raise ValueError("Unexpected partial file response.")
         start = saved = self.offset
@@ -375,12 +393,19 @@ def download_key(key):
     return _digest(["file", key])
 
 
-def download_file(client, key, target, fetch, expected=None, *, replace=False):
+def download_file(client, key, target, fetch, expected=None, *, replace=False, url=None):
     """Only publish a complete file. Repeated references may share one cached path."""
     if not replace and os.path.lexists(target):
         raise FileExistsError(target)
     checkpoint = client.checkpoint
     key = download_key(key)
+    request = None
+    asset = _asset.get()
+    if asset and url and _SIGNED_LINK.search(url.encode()):
+        # A new URL invalidates the fast cache hit, but not the verified bytes.
+        # Older checkpoints used only the exact request key; finish those in place.
+        if not checkpoint or not (checkpoint.path / key).is_file():
+            request, key = key, download_key(("asset", asset))
     with ExitStack() as stack:
         if checkpoint:
             stack.enter_context(checkpoint.file_lock(key))
@@ -388,7 +413,7 @@ def download_file(client, key, target, fetch, expected=None, *, replace=False):
         else:
             tmp = stack.enter_context(tempfile.TemporaryDirectory(dir=target.parent))
             path = Path(tmp) / "download"
-        transfer = Download(path, expected, client.progress, checkpoint, key)
+        transfer = Download(path, expected, client.progress, checkpoint, key, request)
         row = checkpoint.file_row(key) if checkpoint else None
         cached = row and transfer.restore(row)
         for attempt in range(2):
@@ -453,6 +478,7 @@ class Checkpoint:
         self.identity = path.name.rpartition("-")[2]
         self.retrying = False
         self.retry_pages = False
+        self.incomplete = False
         self.db = sqlite3.connect(path / "reads.sqlite", timeout=0, check_same_thread=False)
         try:
             self.db.execute("PRAGMA locking_mode=EXCLUSIVE")
@@ -461,8 +487,11 @@ class Checkpoint:
             self.db.execute("CREATE TABLE IF NOT EXISTS reads (key TEXT UNIQUE, body BLOB)")
             self.db.execute("CREATE TABLE IF NOT EXISTS files (key TEXT PRIMARY KEY, size INTEGER, total INTEGER, "
                             "etag TEXT, source TEXT, checksum TEXT, complete INTEGER, revalidate INTEGER DEFAULT 0)")
-            if "revalidate" not in {row[1] for row in self.db.execute("PRAGMA table_info(files)")}:
+            columns = {row[1] for row in self.db.execute("PRAGMA table_info(files)")}
+            if "revalidate" not in columns:
                 self.db.execute("ALTER TABLE files ADD COLUMN revalidate INTEGER DEFAULT 0")
+            if "request" not in columns:
+                self.db.execute("ALTER TABLE files ADD COLUMN request TEXT")
             self.db.execute("CREATE TABLE IF NOT EXISTS attempt (started REAL)")
             # File offsets already survive a restart, including in older checkpoints.
             # Compressed JSON on disk cannot tell us how many API bytes arrived.
@@ -614,13 +643,13 @@ class Checkpoint:
 
     def file_row(self, key):
         with self.lock:
-            return self.db.execute("SELECT size,total,etag,source,checksum,complete,revalidate FROM files WHERE key=?",
+            return self.db.execute("SELECT size,total,etag,source,checksum,complete,revalidate,request FROM files WHERE key=?",
                                    (key,)).fetchone()
 
     def save_file(self, record):
         with self.lock:
             self.db.execute("INSERT OR REPLACE INTO files "
-                            "(key,size,total,etag,source,checksum,complete) VALUES (?,?,?,?,?,?,?)", record)
+                            "(key,size,total,etag,source,checksum,complete,request) VALUES (?,?,?,?,?,?,?,?)", record)
             self.commit()
 
     def forget_file(self, key):
@@ -760,6 +789,20 @@ class Checkpoint:
     def has_data(self):
         return bool(self.db.execute("SELECT 1 FROM reads UNION ALL SELECT 1 FROM files LIMIT 1").fetchone())
 
+    def check_publication(self, candidate, output, report):
+        """A failed first CLI run must not claim the destination or discard resumable reads."""
+        if report["checks"]["core_data"] != "incomplete":
+            return
+        self.incomplete = True
+        partial = output.with_name(f"{output.stem}.partial{output.suffix}")
+        # Do not overwrite another export or an earlier partial result.
+        try:
+            os.link(candidate, partial)
+        except FileExistsError:
+            partial = output.with_name(f"{output.stem}.{time.time_ns()}.partial{output.suffix}")
+            os.link(candidate, partial)
+        raise RuntimeError(f"Incomplete core data. Partial archive: {partial}. See report.txt for gaps.")
+
     def summary(self):
         return (f"Reused {self.hits} completed reads; continued downloads from "
                 f"{self.resumed_bytes} previously saved bytes.")
@@ -800,7 +843,7 @@ def _run_state(client, service, output, scope):
             client.progress.finish(checkpoint.hits, checkpoint.resumed_bytes)
             client.progress = client.checkpoint = None
             try:
-                keep = not complete and checkpoint.has_data()
+                keep = not complete and (checkpoint.incomplete or checkpoint.has_data())
                 if keep:
                     checkpoint.commit()
             finally:

@@ -329,6 +329,7 @@ def export(api, out, args):
                     raise
                 del params["geometry"]
                 data = read_object(api, prefix + "document.jsonl", path, params)
+                stats["geometry_unavailable"] = exc.status
                 out.note(f"{key}: full geometry rejected (HTTP {exc.status}); saved document without vector paths.")
             if not isinstance(data.get("document"),dict):
                 raise ValueError("Figma returned no document.")

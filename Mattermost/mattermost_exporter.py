@@ -469,6 +469,8 @@ def export_archive(client: Client, output: Path, *, full: bool = False,
         report = build_zip(client, directory, target, full, worker_count(workers),
                            replacing=overwrite and os.path.lexists(output))
         target.chmod(0o600)
+        if checkpoint:
+            checkpoint.check_publication(target, output, report)
         if overwrite:
             if checkpoint:
                 checkpoint.close_archive()
