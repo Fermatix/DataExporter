@@ -235,9 +235,10 @@ def resolve_selection(args):
 
 def export(api, out, args):
     keys = list(map(file_key, args.file))
-    folders = deque(container_id(folder, "folder") for folder in args.folder)
+    folders = [container_id(folder, "folder") for folder in args.folder]
 
-    for team in dict.fromkeys(container_id(team, "team") for team in args.team):
+    def team_folders(team):
+        found = []
         def roots():
             try:
                 payload = api.get(f"/v2/teams/{team}/folders")
@@ -246,24 +247,22 @@ def export(api, out, args):
                     raise
                 out.note(f"Team {team}: folder discovery returned HTTP {exc.status}; tried legacy projects instead.")
                 for row in records(api.get(f"/v1/teams/{team}/projects"), "projects"):
-                    folders.append(valid_key(row["id"]))
+                    found.append(valid_key(row["id"]))
                     yield row
             else:
                 for row in records(payload, "folders"):
-                    folders.append(valid_key(row["id"]))
+                    found.append(valid_key(row["id"]))
                     yield row
         out.rows(f"teams/{segment(team)}/folders.jsonl", roots(), scope=team)
-    visited = set()
-    while folders:
-        folder = folders.popleft()
-        if folder in visited:
-            continue
-        visited.add(folder)
+        return found
+
+    def folder_contents(folder):
+        subfolders, found = [], []
         base = f"/v2/folders/{folder}"
         prefix = f"folders/{segment(folder)}"
         def children():
             for row in records(api.get(base+"/folders"), "folders"):
-                folders.append(valid_key(row["id"]))
+                subfolders.append(valid_key(row["id"]))
                 yield row
         out.rows(prefix+"/children.jsonl", children(), scope=folder)
         # /v2/folders/{id}/meta accepts only plan tokens and OAuth, never personal access tokens, so it is not requested.
@@ -276,10 +275,24 @@ def export(api, out, args):
                 out.note(f"Folder {folder}: file listing returned HTTP {exc.status}; tried legacy project files.")
                 listing = api.get(f"/v1/projects/{folder}/files", {"branch_data":"true"})
             for row in records(listing, "files"):
-                keys.append(valid_key(row["key"]))
-                keys.extend(valid_key(item["key"]) for item in row.get("branches") or [])
+                found.append(valid_key(row["key"]))
+                found.extend(valid_key(item["key"]) for item in row.get("branches") or [])
                 yield row
         out.rows(prefix+"/files.jsonl", files(), scope=folder)
+        return subfolders, found
+
+    visited = set()
+    with WorkPool(args.workers) as pool:
+        teams = dict.fromkeys(container_id(team, "team") for team in args.team)
+        for roots in pool.ordered(team_folders, teams):
+            folders.extend(roots)
+        while folders:
+            batch = dict.fromkeys(folder for folder in folders if folder not in visited)
+            visited.update(batch)
+            folders = []
+            for children, found in pool.ordered(folder_contents, batch):
+                folders.extend(children)
+                keys.extend(found)
 
     def one_file(key):
         prefix = f"files/{segment(key)}/"

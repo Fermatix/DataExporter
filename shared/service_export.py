@@ -20,7 +20,7 @@ import tempfile
 from threading import Lock
 import time
 from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
-from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
+from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile
 import zlib
 
 from .export_catalog import Catalogs
@@ -720,7 +720,7 @@ class Archive:
                 if self.progress:
                     self.progress.advance(steps=1)
                 if local is None:
-                    z.writestr(name, b"")
+                    z.writestr(name, b"", compress_type=ZIP_STORED)
                     continue
                 if isinstance(local, tuple):
                     offset, length = local

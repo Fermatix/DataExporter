@@ -21,7 +21,7 @@ import struct
 from contextvars import ContextVar
 from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED, ZIP_STORED
 
-from .http_support import PackedJSON, _SIGNED_LINK
+from .http_support import PackedJSON, _SIGNED_LINK, unpack_json
 from .export_index import Index
 from .export_stop import check_stop, interruptible
 from .export_guard import check_selection, output_lock
@@ -172,6 +172,7 @@ def retry_export(client, operation):
                 raise
             checkpoint.stream_prior = False
             print("Previous file failed validation. Retrying with staged downloads.", file=sys.stderr)
+            checkpoint.replay()
         except RetryPages:
             if not checkpoint.retry_pages:
                 raise
@@ -273,7 +274,7 @@ class Download:
             if get("ETag") != self.etag:
                 raise _RestartDownload
             if self.member:
-                if (self.checkpoint.stream_prior and _archive_only.get() and self.total >= _SYNC_BYTES
+                if (self.checkpoint.stream_prior and _archive_only.get()
                         and self.checkpoint.prior.getinfo(self.member).compress_type == ZIP_STORED):
                     self.deferred = True
                 else:
@@ -539,7 +540,7 @@ class Checkpoint:
                 row = self.db.execute("SELECT body FROM volatile WHERE key=?", (key,)).fetchone()
         if row:
             try:
-                result = json.loads(zlib.decompress(row[0]))
+                result = unpack_json(row[0])
             except (ValueError, zlib.error):
                 pass
             else:

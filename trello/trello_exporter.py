@@ -2,19 +2,18 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
 import socket
 import ssl
 import sys
 import tempfile
 from http.client import HTTPException
-from itertools import chain, zip_longest
+from itertools import chain, islice, zip_longest
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from shared.export_support import bounded_map
+from shared.export_support import WorkPool, bounded_map, independent_reads
 from shared.export_index import GroupedRows, IdSet
 from shared.export_run import archive_only, checked_pages, validate_download
 from shared.service_export import read_object, ApiError, run_cli, segment
@@ -312,11 +311,11 @@ def export_card(api, out, listing, boards, files, store):
 
 
 def export_trello(api, out, args):
-    with closing(GroupedRows()) as store:
-        export_workspaces(api, out, args, store)
+    with closing(GroupedRows()) as store, closing(GroupedRows()) as cards:
+        export_workspaces(api, out, args, store, cards)
 
 
-def export_workspaces(api, out, args, store):
+def export_workspaces(api, out, args, store, cards):
     boards, workspaces = set(), set()
 
     def remember_board(row):
@@ -356,7 +355,7 @@ def export_workspaces(api, out, args, store):
         out.note("Binary downloads disabled by --quick.")
     # Finish discovery before dispatching each unique card once. Keep listings
     # on disk, separate from the store the card workers populate concurrently.
-    with closing(GroupedRows()) as listings, ThreadPoolExecutor(max_workers=args.workers) as pool:
+    with closing(GroupedRows()) as listings, WorkPool(args.workers) as pool:
         def discover(bid):
             discover_cards(api, out, bid, store, listings)
 
@@ -370,10 +369,11 @@ def export_workspaces(api, out, args, store):
                     yield None, listing
 
         def process(job):
-            bid, listing = job
+            position, (bid, listing) = job
             if bid is not None:
                 return export_board(api, out, bid)
-            return export_card(api, out, listing, boards, not args.quick, store)
+            member, row = export_card(api, out, listing, boards, not args.quick, store)
+            cards.add(member, row, row["id"], position=position)
 
         if out.progress:
             out.progress.phase("boards", len(boards))
@@ -382,10 +382,9 @@ def export_workspaces(api, out, args, store):
                 out.progress.advance(steps=1)
         if out.progress:
             out.progress.phase("board details and cards", len(boards) + listings.count("cards"))
-        for result in bounded_map(pool, process, jobs(), args.workers):
-            if result is not None:
-                member, row = result
-                store.add(member, row, row["id"])
+        # Slow cards must not block other jobs or keep finished cards in RAM.
+        queue = enumerate(jobs(), 1)
+        for _ in independent_reads(process, lambda n: islice(queue, n), pool):
             if out.progress:
                 out.progress.advance(steps=1)
 
@@ -393,9 +392,9 @@ def export_workspaces(api, out, args, store):
         out.rows(member, store.rows(member))
     for bid in sorted(boards):
         scope = "boards/" + segment(bid)
-        for name in ("cards", "history"):
+        for name, records in (("cards", cards), ("history", store)):
             member = f"{scope}/{name}.jsonl"
-            out.rows(member, store.rows(member), scope=scope)
+            out.rows(member, records.rows(member), scope=scope)
 
 
 def main(argv=None):

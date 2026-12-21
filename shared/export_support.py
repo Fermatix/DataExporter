@@ -46,6 +46,14 @@ class StagedMembers:
         with self.open(name, "w", force_zip64=True) as out:
             out.write(data)
 
+    def receive_file(self, fetch):
+        """A single download whose name depends on its validated bytes."""
+        if self.members:
+            raise ValueError("A standalone download requires an empty spool")
+        name = fetch(self.data)
+        self.members.append((name, 0, self.data.seek(0, os.SEEK_END)))
+        return name
+
     def copy_to(self, archive, rename=None):
         with self.data:
             for name, start, end in self.members:

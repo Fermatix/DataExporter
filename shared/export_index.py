@@ -18,12 +18,20 @@ class Index(MutableMapping):
 
     @staticmethod
     def _encode(value):
+        if type(value) is bool:
+            return "b1" if value else "b0"
+        if type(value) is int:
+            return "i" + str(value)
         if isinstance(value, Path):
             return "p" + str(value)
         return ("t" if isinstance(value, tuple) else "j") + json.dumps(value, separators=(",", ":"))
 
     @staticmethod
     def _decode(raw):
+        if raw[0] == "b":
+            return raw == "b1"
+        if raw[0] == "i":
+            return int(raw[1:])
         if raw[0] == "p":
             return Path(raw[1:])
         value = json.loads(raw[1:])
@@ -107,11 +115,36 @@ class Index(MutableMapping):
 
 class IdSet(Index):
     def add(self, key):
+        """Insert once and report whether this was a new ID, even after spilling."""
         with self.lock:
             if self.db is None:
-                self[key] = None
+                before = len(self.small)
+                self.small[key] = None
+                added = len(self.small) != before
+                if len(self.small) > self.limit:
+                    self._spill()
+                return added
+            added = self.db.execute("INSERT OR IGNORE INTO entries VALUES (?, 'jnull')", (key,)).rowcount
+            self.size += added
+            return bool(added)
+
+    def add_many(self, keys):
+        with self.lock:
+            if self.db is None:
+                self.small.update(dict.fromkeys(keys))
+                if len(self.small) > self.limit:
+                    self._spill()
             else:
-                self.size += self.db.execute("INSERT OR IGNORE INTO entries VALUES (?, 'jnull')", (key,)).rowcount
+                self.size += self.db.executemany("INSERT OR IGNORE INTO entries VALUES (?, 'jnull')",
+                                                ((key,) for key in keys)).rowcount
+
+    def discard(self, key):
+        with self.lock:
+            if self.db is None:
+                return self.small.pop(key, False) is None
+            removed = self.db.execute("DELETE FROM entries WHERE key=?", (key,)).rowcount
+            self.size -= removed
+            return bool(removed)
 
     def remove(self, key):
         del self[key]
@@ -142,14 +175,17 @@ class GroupedRows:
         self.db.execute("CREATE TABLE records (bucket TEXT, id TEXT, data TEXT, UNIQUE(bucket,id))")
         self.db.execute("CREATE INDEX bucket_order ON records(bucket)")
 
-    def add(self, bucket, row, key=None, *, merge=None):
+    def add(self, bucket, row, key=None, *, merge=None, position=None):
+        # A dedicated store may supply unique positions to preserve discovery
+        # order even when workers finish out of order. NULL uses insertion order.
         with self.lock:
             if key is not None and merge:
                 old = self.db.execute("SELECT data FROM records WHERE bucket=? AND id=?", (bucket, key)).fetchone()
                 if old:
                     row = merge(json.loads(old[0]), row)
-            self.db.execute("INSERT INTO records VALUES (?,?,?) ON CONFLICT(bucket,id) DO UPDATE SET data=excluded.data",
-                            (bucket, key, json.dumps(row, ensure_ascii=False, separators=(",", ":"), allow_nan=False)))
+            data = json.dumps(row, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            self.db.execute("INSERT INTO records(rowid,bucket,id,data) VALUES (?,?,?,?) "
+                            "ON CONFLICT(bucket,id) DO UPDATE SET data=excluded.data", (position, bucket, key, data))
 
     def count(self, bucket):
         return self.db.execute("SELECT COUNT(*) FROM records WHERE bucket=?", (bucket,)).fetchone()[0]

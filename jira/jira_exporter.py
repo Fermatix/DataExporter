@@ -775,7 +775,7 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
     count = 0
     with (ZipFile(dest, "w", compression=ZIP_DEFLATED, compresslevel=2) as archive,
           attachment_workers(client, workers)):
-        inventory = JiraInventory(client, archive) if full else None
+        inventory = JiraInventory(client, archive, workers) if full else None
         if inventory and jql is None:
             inventory.site()
             inventory.service_site()

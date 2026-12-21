@@ -28,6 +28,7 @@ from zipfile import ZipFile
 
 from jira_errors import ExportError, JiraHTTPError
 from shared.export_run import checked_pages
+from shared.export_support import StagedMembers, prefetch
 
 if TYPE_CHECKING:
     from jira_exporter import JiraClient
@@ -75,8 +76,9 @@ ROLE_OPTIONAL = (401, 403, 404)
 
 
 class JiraInventory:
-    def __init__(self, client: JiraClient, archive: ZipFile):
+    def __init__(self, client: JiraClient, archive: ZipFile, workers=1):
         self.client = client
+        self.workers = workers
         if not hasattr(client, "service_projects"):
             client.service_projects = set()
         self.archive = archive
@@ -87,6 +89,20 @@ class JiraInventory:
             raise ExportError("Unknown Jira deployment type")
         self.cloud = product == "cloud"
         self.api = "/rest/api/3" if self.cloud else "/rest/api/2"
+
+    def _batch(self, items, fetch, visit=None):
+        """Only the coordinator publishes staged members and updates shared coverage."""
+        def prepare(item):
+            local = self if self.workers == 1 else JiraInventory(self.client, StagedMembers())
+            return local, fetch(local, item)
+
+        with prefetch(prepare, items, self.workers) as results:
+            for local, value in results:
+                if local is not self:
+                    local.archive.copy_to(self.archive)
+                    self.coverage.update(local.coverage)
+                if visit:
+                    visit(value)
 
     @contextmanager
     def _resource(self, name, optional_status=(403, 404)):
@@ -271,8 +287,10 @@ class JiraInventory:
         arrays = {"fields": "field", "statuses": "status", "roles": "role",
                   "issue-types": "issuetype", "project-categories": "projectCategory",
                   "status-categories": "statuscategory"}
-        for name, endpoint in arrays.items():
-            self._rows(f"{root}/{name}.jsonl", self._array(f"{self.api}/{endpoint}"))
+        def directory(local, item):
+            name, endpoint = item
+            local._rows(f"{root}/{name}.jsonl", local._array(f"{self.api}/{endpoint}"))
+        self._batch(arrays.items(), directory)
         self._rows(f"{root}/link-types.jsonl", self._wrapped(self.api + "/issueLinkType", "issueLinkTypes"))
         for name, path in (("priorities", "priority"), ("resolutions", "resolution")):
             path = f"{self.api}/{path}"
@@ -302,6 +320,9 @@ class JiraInventory:
 
     def service_site(self):
         base = "service"
+        def service_child(local, path):
+            local._rows(f"{base}/{path}.jsonl", local._service_pages(path), optional_status=EXTENSION)
+
         for resource, children in (("servicedesk", ("organization", "requesttype", "queue", "customer")),
                                   ("organization", ("user",))):
             ids = set()
@@ -311,10 +332,7 @@ class JiraInventory:
                     self.client.service_projects.add(row["projectKey"])
             self._rows(f"{base}/{resource}.jsonl", self._service_pages(resource),
                        visit=remember, optional_status=EXTENSION)
-            for key in sorted(ids):
-                for child in children:
-                    path = f"{resource}/{key}/{child}"
-                    self._rows(f"{base}/{path}.jsonl", self._service_pages(path), optional_status=EXTENSION)
+            self._batch((f"{resource}/{key}/{child}" for key in sorted(ids) for child in children), service_child)
         if not self.cloud:
             return
         workspaces = set()
@@ -330,12 +348,13 @@ class JiraInventory:
             schemas = set()
             self._rows(root + "/schemas.jsonl", self._pages(path + "/objectschema/list"),
                        visit=lambda row: schemas.add(_numeric_id(row["id"])), optional_status=EXTENSION)
-            for schema in sorted(schemas):
-                self._rows(f"{root}/{schema}/types.jsonl",
-                           self._array(f"{path}/objectschema/{schema}/objecttypes/flat"), optional_status=EXTENSION)
-                self._rows(f"{root}/{schema}/objects.jsonl",
-                           self._pages(path + "/object/aql", payload={"qlQuery": f"objectSchemaId = {schema}"},
-                                       includeAttributes="true"), optional_status=EXTENSION)
+            def assets(local, schema):
+                local._rows(f"{root}/{schema}/types.jsonl",
+                            local._array(f"{path}/objectschema/{schema}/objecttypes/flat"), optional_status=EXTENSION)
+                local._rows(f"{root}/{schema}/objects.jsonl",
+                            local._pages(path + "/object/aql", payload={"qlQuery": f"objectSchemaId = {schema}"},
+                                         includeAttributes="true"), optional_status=EXTENSION)
+            self._batch(sorted(schemas), assets)
 
     def service_issue(self, root, key):
         route = f"request/{key}"
@@ -382,11 +401,12 @@ class JiraInventory:
         else:
             rows = self._pages(path, member="dashboards", dc_dashboard=True)
         self._rows(f"{root}/dashboards.jsonl", rows, visit=lambda d: ids.append(_numeric_id(d["id"])))
-        for id_ in ids:
+        def dashboard(local, id_):
             base = f"dashboards/{id_}"
-            self._object(f"{base}/details.json", f"{path}/{id_}")
+            local._object(f"{base}/details.json", f"{path}/{id_}")
             if self.cloud:
-                self._rows(f"{base}/gadgets.jsonl", self._wrapped(f"{path}/{id_}/gadget", "gadgets"))
+                local._rows(f"{base}/gadgets.jsonl", local._wrapped(f"{path}/{id_}/gadget", "gadgets"))
+        self._batch(ids, dashboard)
 
     def _boards(self, root, key=None, *, defer=False):
         path = "/rest/agile/1.0/board"
@@ -400,35 +420,49 @@ class JiraInventory:
         self.board_details(refs)
 
     def board_details(self, refs):
-        # Shared boards, filters and sprints are deduplicated by the archive writer.
+        # Deduplicate shared boards before dispatch, and their references before the second pass.
+        boards, children = {}, {}
         for board, kind in refs:
-            base = f"boards/{board}"
-            config = f"{base}/configuration.json"
-            if config in self.coverage:
-                continue
-            url = f"/rest/agile/1.0/board/{board}"
-            data = self._object(config, f"{url}/configuration")
-            # On DC, a board may disclose a useful filter outside favourites.
-            ref = data.get("filter") if data else None
+            if f"boards/{board}/configuration.json" not in self.coverage:
+                boards.setdefault(board, kind)
+
+        def collect(result):
+            ref, sprint_ids = result
             if isinstance(ref, dict) and re.fullmatch(r"[0-9]{1,20}", str(ref.get("id"))):
-                fid = ref["id"]
-                name = f"filters/{fid}.json"
-                if name not in self.coverage:
-                    # Jira documents HTTP 400 when the filter is missing or not visible to the caller.
-                    self._object(name, f"{self.api}/filter/{fid}", optional_status=(400, 403, 404))
-            sprints = f"{base}/sprints.jsonl"
-            if kind == "kanban":
-                self.coverage[sprints] = {"status": "skipped", "count": 0, "reason": f"{kind} board: no Scrum sprint catalog"}
+                fid = str(ref["id"])
+                if f"filters/{fid}.json" not in self.coverage:
+                    children["filter", fid] = None
+            for sprint in sprint_ids:
+                if f"sprints/{sprint}/details.json" not in self.coverage:
+                    children["sprint", sprint] = None
+
+        def detail(local, item):
+            kind, key = item
+            if kind == "sprint":
+                local.sprint(key)
             else:
-                # Team-managed ("simple") boards may or may not enable sprints.
-                sprint_ids = []
-                self._rows(sprints, self._pages(f"{url}/sprint"),
-                           visit=lambda row: sprint_ids.append(_numeric_id(row["id"])),
-                           optional_status=(403, 404) if kind == "scrum" else (400, 403, 404))
-                for sprint in sprint_ids:
-                    self.sprint(sprint)
-            if self.cloud:
-                self._rows(f"{base}/quick-filters.jsonl", self._pages(f"{url}/quickfilter"))
+                # Jira may return 400 for inaccessible board filters.
+                local._object(f"filters/{key}.json", f"{self.api}/filter/{key}", optional_status=(400, 403, 404))
+
+        self._batch(boards.items(), JiraInventory._board, collect)
+        self._batch(children, detail)
+
+    def _board(self, item):
+        board, kind = item
+        base = f"boards/{board}"
+        url = f"/rest/agile/1.0/board/{board}"
+        data = self._object(f"{base}/configuration.json", f"{url}/configuration")
+        sprints = f"{base}/sprints.jsonl"
+        sprint_ids = []
+        if kind == "kanban":
+            self.coverage[sprints] = {"status": "skipped", "count": 0, "reason": f"{kind} board: no Scrum sprint catalog"}
+        else:
+            self._rows(sprints, self._pages(f"{url}/sprint"),
+                       visit=lambda row: sprint_ids.append(_numeric_id(row["id"])),
+                       optional_status=(403, 404) if kind == "scrum" else (400, 403, 404))
+        if self.cloud:
+            self._rows(f"{base}/quick-filters.jsonl", self._pages(f"{url}/quickfilter"))
+        return (data or {}).get("filter"), sprint_ids
 
     def _wrapped(self, path, member, field="id"):
         data = self.client.request(path)

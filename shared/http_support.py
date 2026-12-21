@@ -150,6 +150,44 @@ def _objects(stream):
             raise ValueError("Expected array separator")
 
 
+def _large_json(stream, data):
+    if re.match(rb"\s*\[\s*\{", data[:2048]):
+        return _objects(stream)
+    return json.loads(codecs.decode(data, "utf-8"))
+
+
+def unpack_json(body):
+    """Replay large checkpoints with the same bounded decoding as network reads."""
+    decoder = zlib.decompressobj()
+    view = memoryview(body)
+    block = 64 * 1024
+    limit = 1024 * 1024
+    first = decoder.decompress(view[:block], limit)
+    if decoder.eof and len(body) <= block and not decoder.unused_data:
+        return json.loads(first)
+    with tempfile.SpooledTemporaryFile(max_size=limit) as tmp:
+        tmp.write(first)
+        del first
+        offset = block
+        while not decoder.eof:
+            check_stop()
+            chunk = decoder.unconsumed_tail
+            if not chunk:
+                chunk = view[offset:offset + block]
+                offset += block
+            if not chunk:
+                raise ValueError("Truncated checkpoint")
+            tmp.write(decoder.decompress(chunk, limit))
+        if decoder.unused_data or offset < len(body):
+            raise ValueError("Unexpected data after checkpoint")
+        size = tmp.tell()
+        tmp.seek(0)
+        if size <= limit:
+            return json.loads(tmp.read())
+        with mmap.mmap(tmp.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            return _large_json(tmp, data)
+
+
 def json_response(response, progress=None):
     """Keep small reads cheap; spool large or gzip-expanded JSON and decode arrays by row."""
     encoding = (response.getheader("Content-Encoding") or "identity").lower() if hasattr(response, "getheader") else "identity"
@@ -178,9 +216,7 @@ def json_response(response, progress=None):
             return json.loads(raw), raw
         with mmap.mmap(tmp.fileno(), 0, access=mmap.ACCESS_READ) as data:
             packed = PackedJSON(data)
-            if re.match(rb"\s*\[\s*\{", data[:2048]):
-                return _objects(tmp), packed
-            return json.loads(codecs.decode(data, "utf-8")), packed
+            return _large_json(tmp, data), packed
 
 
 def json_body(response, progress=None):

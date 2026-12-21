@@ -169,9 +169,8 @@ def spool_channel(client, directory, channel, full, include_deleted, *, fresh=Fa
         while True:
             try:
                 for post in posts():
-                    if post["id"] in seen:
+                    if not seen.add(post["id"]):
                         raise ExportError("Repeated post ID within a channel.")
-                    seen.add(post["id"])
                     json_line(spool, post)
                     if progress:
                         progress.advance(objects=1)
@@ -195,9 +194,7 @@ def spool_channel(client, directory, channel, full, include_deleted, *, fresh=Fa
             with checkpoint.live() if checkpoint else nullcontext():
                 for post in posts():
                     key = post["id"]
-                    if key in seen:
-                        seen.remove(key)
-                    else:
+                    if not seen.discard(key):
                         extra += 1
         except ExportError as exc:
             if not is_unavailable(exc):
@@ -256,7 +253,7 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
                 if not is_unavailable(exc):
                     raise
                 r["checks"]["deleted_posts"] = f"Not requested: could not read account role ({exc})."
-            inventory.site()
+            inventory.site(workers)
             inventory.supplements(include_deleted)
         channels_iter = inventory.channels() if inventory else client.channels()
         def fetch(channel):

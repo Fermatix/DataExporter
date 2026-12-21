@@ -100,11 +100,9 @@ def pages(api, path, fields, note):
         fresh = 0
         for row in batch:
             key = row.get("id")
-            if key is not None and key in seen:
+            if key is not None and not seen.add(key):
                 note(f"{path}: {key} appeared twice while paging (edited during the export); kept the first copy")
                 continue
-            if key is not None:
-                seen.add(key)
             fresh += 1
             yield row
         if not fresh:
@@ -257,9 +255,8 @@ class Export:
                 for event in history(self.api, path + "/activitiesPage", ARTICLE_REVISION_FIELDS,
                                      ARTICLE_REVISION_CATEGORIES):
                     eid = identifier(event)
-                    if eid in seen:
+                    if not seen.add(eid):
                         continue
-                    seen.add(eid)
                     yield event
                     category = (event.get("category") or {}).get("id")
                     if category not in ARTICLE_REVISION_CATEGORIES or (
@@ -436,29 +433,37 @@ def export_fn(api, out, args):
         if workers > 1:
             export.pool = pool
         export.events = events
-        def submit(root, row):
+        def submit(fn, *values):
             if workers == 1:
-                export.details(root, row)
+                fn(*values)
             else:
-                pending.add(pool.submit(export.details, root, row))
+                pending.add(pool.submit(fn, *values))
                 if len(pending) >= 2 * workers:
                     done, _ = wait(pending, return_when=FIRST_COMPLETED)
                     pending.difference_update(done)
                     for future in done:
                         future.result()
 
+        def collection(root):
+            visit = (lambda row: submit(export.details, root, row)) if root in CHILDREN else None
+            export.read(root, root, "projects" if root == PROJECTS else root, visit)
+            if out.progress:
+                out.progress.advance(steps=1)
+
         if out.progress:
             out.progress.phase("collections", len(ROOTS) + 1)
         for root in ROOTS:
-            visit = (lambda row, r=root: submit(r, row)) if root in CHILDREN else None
-            export.read(root, root, "projects" if root == PROJECTS else root, visit)
+            # Only the producer submits child jobs. Leaf directories share the
+            # same bounded queue as details and never wait for another worker.
+            if root in CHILDREN:
+                collection(root)
+            else:
+                submit(collection, root)
             if root == PROJECTS:
                 # The issue list may lack project.id; its project membership is the fallback.
                 for future in pending:
                     future.result()
                 pending.clear()
-            if out.progress:
-                out.progress.advance(steps=1)
         export.activities("activitiesPage", "activitiesPage", "articles/activities", ARTICLE_CATEGORIES)
         # The site-wide cursor can include events for issues missed by the per-issue traversal.
         if not args.quick:

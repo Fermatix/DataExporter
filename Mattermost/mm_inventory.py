@@ -14,6 +14,7 @@ from typing import TypedDict
 from zipfile import ZipFile
 
 from shared.export_index import IdSet, Index, Records
+from shared.export_support import StagedMembers, prefetch
 
 if __package__:
     from .mm_client import Client, ExportError, is_unavailable, is_unsupported, is_server_error
@@ -212,7 +213,7 @@ class Inventory:
             self._write("channels", "site", None, self.client.admin_channels,
                         "id team_id name display_name type header purpose create_at update_at delete_at creator_id")
 
-    def site(self) -> None:
+    def site(self, workers=1) -> None:
         self._load_teams()
         self._write("teams", "site", None, self._teams.values, TEAM)
         emoji_ids = []
@@ -223,16 +224,26 @@ class Inventory:
                 yield row
 
         self._write("emoji", "site", None, custom_emoji, EMOJI)
-        for key in emoji_ids:
-            entry = self._entry("image", "emoji", key)
-            with self._optional(entry), SpooledTemporaryFile(max_size=1 << 20) as image:
-                suffix = self.client.emoji_image(key, image)
-                path = f"emoji/{id_component(key)}.{suffix}"
-                with self.archive.open(path, "w", force_zip64=True) as out:
-                    shutil.copyfileobj(image, out)
-                entry.update(count=1, path=path)
-        for key in self._teams:
-            self._write("members", "team", key, lambda: self.client.team_members(key), MEMBER)
+
+        def prepare(item):
+            kind, key = item
+            local = Inventory(self.client, StagedMembers())
+            if kind == "emoji":
+                entry = local._entry("image", "emoji", key)
+                def image(target):
+                    suffix = self.client.emoji_image(key, target)
+                    return f"emoji/{id_component(key)}.{suffix}"
+                with local._optional(entry):
+                    entry.update(count=1, path=local.archive.receive_file(image))
+            else:
+                local._write("members", "team", key, lambda: self.client.team_members(key), MEMBER)
+            return local.archive, local.coverage["objects"][0]
+
+        jobs = chain((("emoji", key) for key in emoji_ids), (("team", key) for key in self._teams))
+        with prefetch(prepare, jobs, workers) as results:
+            for spool, entry in results:
+                spool.copy_to(self.archive)
+                self.coverage["objects"].append(entry)
 
     def channels(self) -> Iterator[dict]:
         self._load_teams()

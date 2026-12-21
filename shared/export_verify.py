@@ -11,6 +11,18 @@ from .export_guard import binary_key, identities, protect_refresh, segment, stam
 from .export_index import IdSet, Index
 
 
+class _CopyIndex(Index):
+    """Store the two presence bits and raw SHA-256 digest as one SQLite BLOB."""
+    @staticmethod
+    def _encode(value):
+        state, digest = value
+        return bytes((state,)) + digest
+
+    @staticmethod
+    def _decode(raw):
+        return raw[0], raw[1:]
+
+
 class HistoryLinks:
     """Track parent IDs independently of member order; spill large channels to disk."""
     def __init__(self, report):
@@ -18,7 +30,7 @@ class HistoryLinks:
         self.full = report["mode"] == "full"
         self.report = report
         self.links = Index()
-        self.copies = Index()
+        self.copies = _CopyIndex()
         self.parents = Index()
         self.counts = Counter()
         self.groups = report.get("groups", {})
@@ -37,7 +49,7 @@ class HistoryLinks:
         if not key:
             raise ValueError(f"{name}: missing {'post' if self.source == 'mattermost' else 'issue'} ID")
         key = str(key)
-        digest = hashlib.sha256(line.strip()).hexdigest()
+        digest = hashlib.sha256(line.strip()).digest()
         bit = 2 if grouped else 1
         state, expected = self.copies.get(key, (0, digest))
         if state & bit:
@@ -268,6 +280,7 @@ def verify(path, *, previous=None, checkpoint=None, prepared=None, progress=None
             report = json.loads(archive.read("report.json"))
         source, mode = report["source"].lower(), report["mode"]
         retained = IdSet() if previous else None
+        retained_batch = []
         links = HistoryLinks(report) if report.get("schema_version", 0) >= 3 else None
         if "selection" in report and archive.comment != stamp(source, mode, report["selection"]):
             raise ValueError("Selection metadata mismatch")
@@ -315,11 +328,13 @@ def verify(path, *, previous=None, checkpoint=None, prepared=None, progress=None
                                                    inventory=report.get("inventory", {}), replacing=previous is not None):
                             key = json.dumps(identity)
                             if name != "calls.jsonl" or identity[0] == "call":
-                                if key in seen:
+                                if not seen.add(key):
                                     raise ValueError(f"{name}:{i}: duplicate ID {identity}")
-                                seen.add(key)
                             if retained is not None:
-                                retained.add(key)
+                                retained_batch.append(key)
+                                if len(retained_batch) == 1024:
+                                    retained.add_many(retained_batch)
+                                    retained_batch.clear()
                     if links:
                         for target in links.observe(name, data, line):
                             archive.getinfo(target)
@@ -365,6 +380,7 @@ def verify(path, *, previous=None, checkpoint=None, prepared=None, progress=None
                     counts["file_bytes"] + counts.get("emoji_image_bytes", 0)):
                 raise ValueError("File bytes differ from report")
         if previous:
+            retained.add_many(retained_batch)
             if progress:
                 progress.phase("checking previous IDs")
             protect_refresh(previous, archive, source, checkpoint, retained=retained, full=mode == "full")

@@ -480,17 +480,12 @@ class Client:
             if order and ordered.issuperset(order):
                 raise ExportError("Mattermost post pagination made no progress.")
             for key in order:
-                if key not in ordered:
-                    ordered.add(key)
-                    if key in context_only:
-                        context_only.remove(key)
-                    else:
-                        yield posts[key]
+                if ordered.add(key) and not context_only.discard(key):
+                    yield posts[key]
             # A context post may appear in order on a later page. Track it
             # separately until then, keeping only one set entry per post ID.
             for key, post in posts.items():
-                if key not in ordered and key not in context_only:
-                    context_only.add(key)
+                if key not in ordered and context_only.add(key):
                     yield post
             if not order:
                 if data.get("has_next") or data.get("prev_post_id"):

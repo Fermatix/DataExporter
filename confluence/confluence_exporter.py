@@ -7,6 +7,7 @@ from html.parser import HTMLParser
 from hashlib import sha256
 from http.client import HTTPException
 from pathlib import Path
+import re
 import socket
 import ssl
 import sys
@@ -22,6 +23,7 @@ from confluence.confluence_reads import ATTACHMENT_PARENTS, Jobs, check_attachme
 
 
 STORAGE = {"body-format": "storage"}
+IMAGE_TAG = re.compile(r"<(?:img|ri:url)", re.IGNORECASE)
 SPACE = {"description-format": "plain", "include-icon": "true"}
 COMMENTS = ("footer-comments", "inline-comments")
 TEXT = ("pages", "blogposts", *COMMENTS)
@@ -276,7 +278,7 @@ class Export:
         if self.args.quick:
             return
         storage = ((detail.get("body") or {}).get("storage") or {}).get("value")
-        if not isinstance(storage, str):
+        if not isinstance(storage, str) or not IMAGE_TAG.search(storage):
             return
         parser = Images()
         parser.feed(storage)
