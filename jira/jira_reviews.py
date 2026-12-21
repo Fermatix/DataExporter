@@ -304,9 +304,14 @@ def _fetch(source, row, staging):
                 if field == "discussions":
                     observed = sum(not n.get("system") for d in rows for n in d["notes"])
                     expected = meta.get("user_notes_count")
+                    messages = (n for d in rows for n in d["notes"] if not n.get("system"))
                 else:
                     observed = len(rows)
                     expected = meta.get(field) if field != "reviews" else None
+                    messages = rows if field != "reviews" else ()  # Approvals need not have text.
+                missing = sum(not isinstance(m.get("body"), str) or not m["body"] for m in messages)
+                if missing:
+                    gaps.append(f"{field}: missing body in {missing} messages")
                 if expected is not None and observed != expected:
                     gaps.append(f"{field}: received {observed}, expected {expected}")
             except (ExportError, ValueError) as exc:

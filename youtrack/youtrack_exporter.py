@@ -12,6 +12,7 @@ from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from shared.export_guard import missing_comment_text
 from shared.export_index import EncodedRow, GroupedRows, IdSet, Index
 from shared.export_run import ItemProgress, checked_pages, downloaded, history_reads, validate_download
 from shared.export_support import WorkPool
@@ -93,15 +94,25 @@ def objects(value, path):
     return value
 
 
+def _child_ids(items):
+    return {item["id"] for item in items if isinstance(item, dict)
+            and isinstance(item.get("id"), str) and item["id"]}
+
+
 class _HintedRow(dict):
     """Hints belong to the traversal, never to the serialized service record."""
-    __slots__ = ("empty",)
+    __slots__ = ("empty", "child_ids")
 
     def __init__(self, row, names):
         super().__init__(row)
-        self.empty = {name for name in names if self.pop(name, None) == []}
-        if self.get("commentsCount") or self.get("pinnedComments"):
-            self.empty.discard("comments")
+        self.empty, self.child_ids = set(), {}
+        for name in names:
+            items = self.pop(name, None)
+            if items == []:
+                self.empty.add(name)
+            elif isinstance(items, list) and name != "reactions":
+                # The embedded list is a lower bound, never a substitute for paging.
+                self.child_ids[name] = _child_ids(items)
 
 
 @field_recovery()
@@ -225,19 +236,37 @@ def _read_fields(api, path, fields, params, note, member=None, *, activity_page=
     return finish(projection, omitted)
 
 
+def _incomplete_child(path, row):
+    if path.endswith("/comments"):
+        if missing_comment_text("youtrack", row):
+            return True
+        files = row.get("attachments") or ()
+    else:
+        files = (row,)
+    return any(not isinstance(item, dict) or not item.get("url") for item in files)
+
+
 @checked_pages(ValueError, KeyError, TypeError)
-def pages(api, path, fields, note, *, compatibility=None, hints=None, on_omission=None):
+def pages(api, path, fields, note, *, compatibility=None, hints=None, on_omission=None, reads=None):
     skip = 0
     seen = IdSet()
+    check_content = path.endswith(("/comments", "/attachments")) and getattr(api, "checkpoint", None)
     while True:
         params = {"$top": 100, "$skip": skip}
         if path == "issues":
             # The default order is "updated desc", so an edit during the export moves rows
             # between pages. Creation order is stable while paging by offset.
             params["query"] = "sort by: created asc"
-        response = _read_fields(api, path, fields, params, note, compatibility=compatibility, hints=hints,
-                                on_omission=on_omission)
+        with history_reads() if check_content or reads is not None else nullcontext() as page_reads:
+            response = _read_fields(api, path, fields, params, note, compatibility=compatibility, hints=hints,
+                                    on_omission=on_omission)
         batch = objects(response, path)
+        if reads is not None:
+            reads.update(page_reads)
+        # Evict before yielding: a stop during an attachment download must not
+        # make a truncated page authoritative for the next run.
+        if check_content and page_reads and any(_incomplete_child(path, row) for row in batch):
+            api.checkpoint.forget_reads(page_reads)
         if not batch:
             return
         fresh = 0
@@ -423,26 +452,30 @@ class Export:
             # Archive.rows records the partial search even if every known ID was recovered.
             raise interrupted
 
-    def checked_comments(self, fetch, member, path, expected):
+    def checked_children(self, fetch, member, path, expected, required):
         """Recover missing IDs locally; never restart the whole export for a stale count."""
         seen = IdSet()
+        missing = set(required)
         for _ in range(2):
             received = 0
-            with history_reads() as reads:
-                for comment in fetch():
-                    received += 1
-                    if seen.add(identifier(comment)):
-                        yield comment
-            if received == len(seen) == expected:
+            reads = set()
+            for item in fetch(reads):
+                received += 1
+                key = identifier(item)
+                missing.discard(key)
+                if seen.add(key):
+                    yield item
+            if not missing and (expected is None or received == len(seen) == expected):
                 return
             if reads:
                 self.api.checkpoint.forget_reads(reads)
-            if len(seen) > expected:
+            if not missing and expected is not None and len(seen) > expected:
                 break
-        self.out.gap(member, kind="jsonl", scope=path,
-                     reason=f"commentsCount mismatch: expected {expected}, last read {received}, saved {len(seen)}")
+        reason = (f"Missing {len(missing)} IDs listed by parent, including {min(missing)}" if missing else
+                  f"commentsCount mismatch: expected {expected}, last read {received}, saved {len(seen)}")
+        self.out.gap(member, kind="jsonl", scope=path, reason=reason)
 
-    def read(self, template, path, member, visit=None, *, expected_comments=None):
+    def read(self, template, path, member, visit=None, *, expected_comments=None, required_ids=()):
         if not self.available(template):
             self.out.gap(member + ".jsonl", kind="jsonl", scope=path, reason="No available API projection")
             return
@@ -457,11 +490,13 @@ class Export:
             if template in self.membership:
                 records = self.project_objects(template, fields)
             elif collection:
-                def fetch():
+                def fetch(reads=None):
                     return pages(self.api, path, fields, self.out.note, compatibility=compatibility,
-                                 hints=self.hints.get(template), on_omission=self.omissions(member + ".jsonl"))
-                if type(expected_comments) is int and expected_comments >= 0:
-                    records = self.checked_comments(fetch, member + ".jsonl", path, expected_comments)
+                                 hints=self.hints.get(template), on_omission=self.omissions(member + ".jsonl"),
+                                 reads=reads)
+                expected = expected_comments if type(expected_comments) is int and expected_comments >= 0 else None
+                if expected is not None or required_ids:
+                    records = self.checked_children(fetch, member + ".jsonl", path, expected, required_ids)
                 else:
                     records = fetch()
             else:
@@ -705,12 +740,20 @@ class Export:
                               scope=path + "/links/" + quote(lid, safe="") + "/issues")
                 return
             self.read(template + "/links/{issueLinkId}/issues", path + "/links/" + quote(lid, safe="")
-                      + "/issues", directory + "/links/" + segment(lid) + "/issues")
+                      + "/issues", directory + "/links/" + segment(lid) + "/issues",
+                      required_ids=getattr(item, "child_ids", {}).get("issues", ()))
 
         empty = set(getattr(row, "empty", ()))
+        child_ids = dict(getattr(row, "child_ids", {}))
+        if row.get("pinnedComments"):
+            child_ids["comments"] = _child_ids(row["pinnedComments"]).union(child_ids.get("comments", ()))
+        if row.get("commentsCount") or child_ids.get("comments"):
+            empty.discard("comments")
         def tracker(item):
             if "workItems" in getattr(item, "empty", ()):
                 empty.add("timeTracking/workItems")
+            elif getattr(item, "child_ids", None):
+                child_ids["timeTracking/workItems"] = item.child_ids.get("workItems", ())
 
         for child in CHILDREN[root]:
             if child in empty:
@@ -719,6 +762,7 @@ class Export:
                 continue
             handler = {"attachments": binary, "comments": comment, "links": link, "timeTracking": tracker}.get(child)
             self.read(template + "/" + child, path + "/" + child, directory + "/" + child, handler,
+                      required_ids=child_ids.get(child, ()),
                       expected_comments=row.get("commentsCount") if child == "comments" else None)
         if root in ("issues", "articles"):
             member = directory + "/reactions.jsonl"

@@ -6,6 +6,7 @@ from itertools import islice
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
+from shared.export_guard import jira_text_state
 from shared.export_index import Index
 from shared.export_run import checked_pages
 from jira_errors import ExportError, JiraHTTPError
@@ -162,8 +163,7 @@ def with_histories(client, issues):
                     # Individual access may be denied. Keep the known events as a
                     # preview on this issue only, without mutating search results.
                     fallback = {"startAt": 0, "total": len(history), "histories": history, "isLast": False}
-                    _merge_preview(fallback, preview, "histories")
-                    _restore_values(history, preview, "histories", "items")
+                    _merge_preview(fallback, preview, "histories", "items", partial=True)
                     issue = {**issue, "changelog": fallback}
                     history = None
             yield issue, history
@@ -172,45 +172,44 @@ def with_histories(client, issues):
             yield issue, None
 
 
-def _merge_preview(detail, preview, member, *, partial=True):
-    """Keep the fetched page in order; an overlapping detail supersedes preview fields."""
+def _merge_preview(detail, preview, member, field, *, partial=False):
+    """Fill gaps from the same revision. Only incomplete feeds or immutable histories can add rows."""
     records = detail[member]
-    if not isinstance(preview, dict) or not isinstance(preview.get(member), list):
-        return
-    by_id = {str(item["id"]): item for item in records}
-    for item in preview[member]:
-        if not isinstance(item, dict) or not item.get("id"):
-            continue
-        key = str(item["id"])
-        if key in by_id:
+    history = member == "histories"
+    preview = preview if isinstance(preview, dict) else {}
+    items = preview.get(member)
+    if isinstance(items, list) and items:
+        by_id = {str(item["id"]): item for item in records}
+        for item in items:
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            key = str(item["id"])
+            row = by_id.get(key)
+            if row is None:
+                if partial or history:
+                    by_id[key] = item.copy()
+                    records.append(by_id[key])
+                continue
+            if not history and row.get("updated") != item.get("updated"):
+                continue
             for name, value in item.items():
-                by_id[key].setdefault(name, value)
-        else:
-            by_id[key] = item.copy()
-            records.append(by_id[key])
-    totals = (detail.get("total"), preview.get("total"), len(records))
-    expected = max(t for t in totals if type(t) is int)
-    if partial or detail.get("total") != expected:
-        detail.update(isLast=False, total=expected, maxResults=len(records))
+                if name not in row or (name in (field, "started", "comment")
+                                       and not _present(name, row[name]) and _present(name, value)):
+                    row[name] = value
+    if partial or history:
+        totals = (detail.get("total"), preview.get("total"), len(records))
+        expected = max(t for t in totals if type(t) is int)
+        if partial or detail.get("total") != expected:
+            detail.update(isLast=False, total=expected, maxResults=len(records))
+    return sum(not _present(field, row.get(field)) for row in records)
 
 
-def _restore_values(records, preview, member, field):
-    """Some successful responses contain only IDs. Never revive deleted rows or overwrite edits."""
-    def valid(value):
-        if field == "items":
-            return _valid_items(value)
-        if field == "timeSpentSeconds":
-            return type(value) is int and value >= 0
-        return isinstance(value, (str, dict)) and bool(value)
-
-    missing = {str(row["id"]): row for row in records if not valid(row.get(field))}
-    if missing and isinstance(preview, dict) and isinstance(preview.get(member), list):
-        for item in preview[member]:
-            if isinstance(item, dict) and item.get("id") is not None and valid(item.get(field)):
-                row = missing.pop(str(item.get("id")), None)
-                if row is not None:
-                    row[field] = item[field]
-    return len(missing)
+def _present(field, value):
+    if field == "items":
+        return _valid_items(value)
+    if field == "timeSpentSeconds":
+        return type(value) is int and value >= 0
+    return jira_text_state(value) is True
 
 
 def enrich_issue(client: JiraClient, issue: dict[str, Any], skipped=None, histories=None) -> None:
@@ -240,14 +239,12 @@ def enrich_issue(client: JiraClient, issue: dict[str, Any], skipped=None, histor
             partial = skipped is not None and len(skipped) > before
             collection = "histories" if key == "changelog" else member
             preview = issue.get(key) if key == "changelog" else fields.get(key)
-            if partial or key == "changelog":
-                _merge_preview(results[key], preview, collection, partial=partial)
+            missing = _merge_preview(results[key], preview, collection, attr, partial=partial)
             if partial:
                 skipped[-1]["saved"] = len(results[key][collection])
             elif key == "changelog" and results[key].get("isLast") is False and skipped is not None:
                 skipped.append({"resource": key, "status": "partial", "saved": len(results[key][collection]),
                                 "note": "Individual history omitted known events; retained available previews."})
-            missing = _restore_values(results[key][collection], preview, collection, attr)
             if missing and not partial and skipped is not None:
                 skipped.append({"resource": key, "status": "partial",
                                 "note": f"Missing {attr} in {missing} {collection} after preview lookup."})

@@ -84,6 +84,7 @@ class JiraInventory:
             client.service_projects = set()
         self.archive = archive
         self.coverage: dict[str, dict] = {}
+        self.live_keys: set[str] = set()
         self.archived_keys: set[str] = set()
         self._archived_roots: set[str] = set()
         product = client.detect_type()
@@ -247,22 +248,28 @@ class JiraInventory:
         if projects in self.coverage:
             return
         archived = "archived-projects.jsonl"
-        def remember_archived(row):
+        def remember(row, target):
             key = row.get("key")
-            if isinstance(key, str) and key:
-                self.archived_keys.add(key)
+            if isinstance(key, str) and key.strip():
+                target.add(key.strip())
+
+        def remember_live(row):
+            remember(row, self.live_keys)
+
+        def remember_archived(row):
+            remember(row, self.archived_keys)
 
         if self.cloud:
             path = self.api + "/project/search"
             expand = "description,lead,issueTypes,projectKeys,url"
             for name, state in ((projects, "live"), (archived, "archived")):
                 entry = self._rows(name, self._pages(path, status=state, orderBy="key", expand=expand),
-                                   visit=remember_archived if state == "archived" else None)
+                                   visit=remember_archived if state == "archived" else remember_live)
                 if entry["status"] == "partial":
                     entry["critical"] = True  # A truncated index can omit whole projects.
         else:
             path = self.api + "/project"
-            self._rows(projects, self._array(path + "?expand=description,lead"))
+            self._rows(projects, self._array(path + "?expand=description,lead"), visit=remember_live)
             classified = 0
             unmarked = 0
 

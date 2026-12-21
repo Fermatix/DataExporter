@@ -14,7 +14,6 @@ from pathlib import Path
 import re
 import ssl
 import tempfile
-import time
 import unicodedata
 from typing import TYPE_CHECKING, Any
 from urllib.error import HTTPError, URLError
@@ -23,19 +22,27 @@ from urllib.request import Request
 
 from shared.export_stop import pause
 from shared.http_support import RETRYABLE_STATUSES
-from shared.export_run import archive_only, download_file
+from shared.export_run import archive_only, checked_pages, download_file
 from jira_errors import ExportError, JiraHTTPError
 
 if TYPE_CHECKING:
     from jira_exporter import JiraClient
 
 
+@checked_pages(ExportError)
 def _lookup(client: JiraClient, issue: dict, version: str) -> list:
     identifier = issue.get("id") or issue.get("key")
     if not isinstance(identifier, (int, str)) or not re.fullmatch(r"[A-Za-z0-9_-]+", str(identifier)):
         raise ExportError("Нет корректного id или ключа для запроса вложений задачи.")
     api = f"/rest/api/{version}"
     result = client.request(f"{api}/issue/{quote(str(identifier), safe='')}?fields=attachment")
+    if not isinstance(result, dict):
+        raise ExportError("Некорректный ответ Jira при запросе вложений.")
+    for field in ("id", "key"):
+        if issue.get(field) is not None and result.get(field) is not None:
+            if str(issue[field]) != str(result[field]):
+                raise ExportError(f"Jira вернула вложения другой задачи вместо {identifier}.")
+            break  # The numeric ID survives a project move.
     fields = result.get("fields")
     if not isinstance(fields, dict):
         raise ExportError("Ответ Jira не содержит полей задачи.")

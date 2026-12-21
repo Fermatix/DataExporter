@@ -6,17 +6,16 @@ from contextlib import closing, nullcontext
 import socket
 import ssl
 import sys
-import tempfile
 from http.client import HTTPException
-from itertools import chain, islice, zip_longest
+from itertools import islice, zip_longest
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from shared.export_support import WorkPool, bounded_map, independent_reads
-from shared.export_index import GroupedRows, IdSet
-from shared.export_run import archive_only, checked_pages, validate_download
-from shared.service_export import download_asset, read_object, ApiError, run_cli, segment
+from shared.export_index import GroupedRows, IdSet, Index
+from shared.export_run import checked_pages, validate_download
+from shared.service_export import download_asset, read_object, ApiError, InvalidDownload, run_cli, segment
 
 
 ME = "1/members/me"
@@ -68,22 +67,13 @@ def pages(api, path, params, limit=500):
         if cursor in seen:
             raise ValueError(f"Trello pagination did not advance at {path}")
         for item in page:
-            ident = item["id"]
-            if ident not in seen:
-                seen.add(ident)
+            if seen.add(item["id"]):
                 yield item
         before = cursor
 
 
-def optional_status(status):
-    # The transport already attempted its retries. Keep writer-managed permission
-    # gaps; isolate other HTTP failures on explicitly supplementary resources.
-    return isinstance(status, int) and 300 <= status < 600 and status not in (403, 404)
-
-
 def save(out, scope, name, rows, visit=None, *, extra=False):
     path = f"{scope}/{name}.jsonl"
-
     def stream():
         for row in rows:
             if visit:
@@ -91,35 +81,13 @@ def save(out, scope, name, rows, visit=None, *, extra=False):
             yield row
 
     data = stream()
-    if not extra:
-        return out.rows(path, data, scope=scope)
-
-    # Peek before registering an optional resource. Unsupported first requests
-    # produce a named gap, not an apparently successful empty file.
-    try:
-        head = next(data, None)
-    except ApiError as exc:
-        if optional_status(exc.status):
-            out.gap(path, kind="jsonl", scope=scope, reason=str(exc), status=exc.status)
-            out.note(f"{path}: unavailable (HTTP {exc.status}).")
-            return 0
-        # The writer records permission gaps and decides which errors are fatal.
-        def failed(error=exc):
-            raise error
-            yield from ()
-
-        return out.rows(path, failed(), scope=scope)
-
-    def remaining():
-        try:
-            yield from data
-        except ApiError as exc:
-            if not optional_status(exc.status):
-                raise
-            out.gap(path, kind="jsonl", scope=scope, reason=str(exc), status=exc.status)
-            out.note(f"{path}: partial (HTTP {exc.status}); earlier records retained.")
-
-    return out.rows(path, chain([head], remaining()) if head is not None else (), scope=scope)
+    if extra:
+        data = out.optional_rows(path, data, scope=scope, extra=range(300, 600))
+    count = out.rows(path, data, scope=scope)
+    if extra and (status := out.resources[path].get("http_status")) and status not in (403, 404):
+        state = "partial" if count else "unavailable"
+        out.note(f"{path}: {state} (HTTP {status}).")
+    return count
 
 
 def resources(api, out, scope, base, endpoints, pool=None):
@@ -131,44 +99,29 @@ def resources(api, out, scope, base, endpoints, pool=None):
 
 
 def optional_file(out, scope, path, writer, expected=None, *, direct=False):
-    # Validate/fetch before registering a ZIP member: a skipped file is never a
-    # zero-byte success. Renaming inside the shared staging directory is cheap.
-    with tempfile.TemporaryDirectory(dir=out.tmp) as tmp:
-        staged = Path(tmp) / "asset"
-        try:
-            def validate(target, size):
-                if type(expected) is int and expected >= 0 and size != expected:
-                    raise ValueError("Trello attachment size mismatch")
-            with archive_only(direct, asset=path), validate_download(validate):
-                size = writer(staged)
-        except ApiError as exc:
-            if not (optional_status(exc.status) or exc.status in (403, 404)):
-                raise
-            out.gap(path, kind="file", scope=scope, reason=str(exc), status=exc.status)
-            out.note(f"{path}: binary unavailable (HTTP {exc.status}); metadata retained.")
-            return
-        except (socket.gaierror, ssl.SSLError, ConnectionError, TimeoutError, HTTPException):
-            out.gap(path, kind="file", scope=scope, reason="binary transfer failed")
-            out.note(f"{path}: binary transfer failed; metadata retained.")
-            return
-        except ValueError:
-            out.gap(path, kind="file", scope=scope, reason="transport rejected the binary URL or response")
-            out.note(f"{path}: transport rejected the binary URL or response; metadata retained.")
-            return
-
+    def validate(target, size):
         if type(expected) is int and expected >= 0 and size != expected:
-            out.gap(path, kind="file", scope=scope, reason=f"size mismatch: {size} vs {expected}")
-            out.note(f"{path}: received {size} bytes, expected {expected}; binary omitted.")
-            return
+            raise InvalidDownload(f"received {size} bytes, expected {expected}")
 
-        def publish(target):
-            if out.checkpoint and (prior := out.checkpoint.deferred.pop(str(staged), None)):
-                out.checkpoint.deferred[str(target)] = prior
-            else:
-                staged.replace(target)
+    def fetch(target):
+        try:
+            with validate_download(validate):
+                size = writer(target)
+            validate(target, size)
             return size
+        except (socket.gaierror, ssl.SSLError, ConnectionError, TimeoutError, HTTPException) as exc:
+            raise InvalidDownload("binary transfer failed") from exc
+        except InvalidDownload:
+            raise
+        except ValueError as exc:
+            raise InvalidDownload("transport rejected the binary URL or response") from exc
 
-        out.file(path, publish, scope=scope)
+    out.file(path, fetch, scope=scope, recoverable=range(300, 600), direct=direct)
+    entry = out.resources[path]
+    if entry["status"] == "unavailable":
+        status = entry.get("http_status")
+        reason = f"binary unavailable (HTTP {status})" if status else entry["reason"]
+        out.note(f"{path}: {reason}; metadata retained.")
 
 
 def attachment_files(api, out, scope, card_id, attachments):
@@ -225,13 +178,17 @@ def board_record(row):
     return {k: v for k, v in row.items() if k != "myPrefs"}
 
 
+def action_card(item):
+    return ((item.get("data") or {}).get("card") or {}).get("id") or item.get("card_id")
+
+
 def actions(api, out, store, scope, base, cid=None):
     member = scope + "/history.jsonl"
     params = ACTIONS if cid else {**ACTIONS, "reactions": "true"}
     feed = pages(api, base + "/actions", params)
     key = member + ("#" + segment(cid) if cid else "#board")
     for item in out.optional_rows(key, feed, scope=scope, extra=range(300, 600)):
-        if cid and not ((item.get("data") or {}).get("card") or {}).get("id"):
+        if cid and not action_card(item):
             item = dict(item, card_id=cid)
         store.add(member, item, item["id"], merge=combine)
 
@@ -300,21 +257,76 @@ def export_card(api, out, listing, boards, files, store):
         scope = f"boards/{segment(confirmed)}"
         member = scope + "/cards.jsonl"
     values = dict(record or {})
+    expected = None
+    for badges in (values.get("badges"), listed.get("badges")):
+        count = badges.get("attachments") if isinstance(badges, dict) else None
+        if type(count) is int and count >= 0:
+            expected = count
+            break
+
+    def short_attachments(items):
+        return expected is not None and len({item.get("id") for item in items
+                                              if isinstance(item, dict) and item.get("id")}) < expected
+
     for name in ("checkItemStates", "customFieldItems", "membersVoted", "pluginData", "stickers", "attachments"):
-        if not isinstance(values.get(name), list):
+        embedded = values.get(name)
+        if not isinstance(embedded, list) or (name == "attachments" and short_attachments(embedded)):
             params = None if name in ("pluginData", "customFieldItems") else ALL
-            rows = list(optional(name, objects(api, f"{card_base}/{name}", params)))
+            # A count conflict also invalidates a previously cached empty resource.
+            recheck = name == "attachments" and expected and out.checkpoint
+            with out.checkpoint.live() if recheck else nullcontext():
+                rows = list(optional(name, objects(api, f"{card_base}/{name}", params)))
             # A denied subresource isn't an empty list. Keep the gap, but use
             # the board listing for both the card and the download queue.
             if not rows and f"{member}#{segment(cid)}/{name}" in out.resources:
                 fallback = listed.get(name)
                 if isinstance(fallback, list) and all(isinstance(item, dict) for item in fallback):
                     rows = fallback
+            if name == "attachments" and short_attachments(rows):
+                # Keep every usable ID from the same card, preferring the dedicated endpoint.
+                known = {}
+                for source in (listed.get(name), embedded, rows):
+                    if isinstance(source, list):
+                        for item in source:
+                            if isinstance(item, dict) and item.get("id"):
+                                known[item["id"]] = item
+                rows = list(known.values())
+                gap = f"{member}#{segment(cid)}/{name}"
+                if len(rows) < expected and gap not in out.resources:
+                    out.gap(gap, kind="jsonl", scope=scope,
+                            reason=f"Attachment count mismatch: expected {expected}, saved {len(rows)}")
             values[name] = rows
     if files:
         attachment_files(api, out, scope + "/attachments/" + segment(cid), cid, values["attachments"])
     actions(api, out, store, scope, card_base, cid)
     return member, combine(listed, values)
+
+
+def write_board(out, scope, cards, store):
+    # Count the merged, unique actions as they are written, not the two overlapping feeds.
+    remaining = Index()
+    def card_rows():
+        for row in cards.encoded(scope + "/cards.jsonl"):
+            badges = row.data.get("badges")
+            count = badges.get("comments") if isinstance(badges, dict) else None
+            if type(count) is int and count > 0:
+                remaining[row.data["id"]] = count
+            yield row
+
+    def history():
+        for row in store.encoded(scope + "/history.jsonl"):
+            if row.data.get("type") == "commentCard" and remaining:
+                cid = action_card(row.data)
+                if count := remaining.get(cid):
+                    remaining[cid] = count - 1
+            yield row
+
+    out.rows(scope + "/cards.jsonl", card_rows(), scope=scope)
+    out.rows(scope + "/history.jsonl", history(), scope=scope)
+    for cid, count in remaining.items():
+        if count:
+            out.gap(scope + "/history.jsonl#" + segment(cid) + "/comments", kind="jsonl", scope=scope,
+                    reason=f"Missing {count} comment(s) compared with card badges")
 
 
 def export_trello(api, out, args):
@@ -414,10 +426,7 @@ def export_workspaces(api, out, args, store, cards, pool):
     for member in ("boards.jsonl", "workspaces.jsonl"):
         out.rows(member, store.encoded(member))
     for bid in sorted(boards):
-        scope = "boards/" + segment(bid)
-        for name, records in (("cards", cards), ("history", store)):
-            member = f"{scope}/{name}.jsonl"
-            out.rows(member, records.encoded(member), scope=scope)
+        write_board(out, "boards/" + segment(bid), cards, store)
 
 
 def main(argv=None):

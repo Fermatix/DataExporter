@@ -8,7 +8,7 @@ import sqlite3
 import zlib
 from zipfile import ZipFile, BadZipFile
 
-from .export_guard import (NO_COMMENT_TEXT, ActivityChecks, FailedSections, binary_key, identities, missing_comment_text,
+from .export_guard import (ActivityChecks, FailedSections, RetainedIds, binary_key, checked_records,
                            protect_refresh, segment, stamp, tracked)
 from .export_index import IdSet, Index
 from .export_report import read_large_report
@@ -354,7 +354,7 @@ def verify(path, *, previous=None, checkpoint=None, prepared=None, progress=None
         else:
             report = json.loads(archive.read("report.json"))
         source, mode = report["source"].lower(), report["mode"]
-        retained = IdSet() if previous else None
+        retained = RetainedIds(source) if previous else None
         sections = FailedSections(source, report) if previous else None
         retained_batch = []
         links = HistoryLinks(report) if report.get("schema_version", 0) >= 3 else None
@@ -427,22 +427,20 @@ def verify(path, *, previous=None, checkpoint=None, prepared=None, progress=None
                         del data, line
                         continue
                     if group:
-                        retained_batch.extend(json.dumps(identity) for identity in sections.identities(group, data))
+                        retained_batch.extend(json.dumps(identity) for identity in
+                                              sections.identities(group, data, candidate=True))
                     if activity and not indexed:
                         activities.add(name, data)
                     if protected:
-                        for identity in identities(source, name, data, mode == "full",
-                                                   inventory=report.get("inventory", {}), replacing=previous is not None,
-                                                   legacy_edits=legacy_edits):
+                        for identity, record in checked_records(
+                                source, name, data, mode == "full", inventory=report.get("inventory", {}),
+                                replacing=previous is not None, legacy_edits=legacy_edits):
                             key = json.dumps(identity)
                             if name != "calls.jsonl" or identity[0] == "call":
                                 if not seen.add(key):
                                     raise ValueError(f"{name}:{i}: duplicate ID {identity}")
                             if retained is not None:
-                                # Tag incomplete rows only after duplicate detection. Keep one key per comment.
-                                if missing_comment_text(source, identity, data):
-                                    key = NO_COMMENT_TEXT + key
-                                retained_batch.append(key)
+                                retained.remember(retained_batch, key, identity, record if record is not None else data)
                     if len(retained_batch) >= 1024:
                         retained.add_many(retained_batch)
                         retained_batch.clear()

@@ -391,6 +391,9 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
                         all_csv.write(csv_line)
                         stats["posts"] += 1
                         stats["deleted_posts"] += bool(post.get("delete_at"))
+                        if (not isinstance(post.get("message"), str) and not file_ids and not post.get("type")
+                                and not post.get("delete_at") and not post.get("props")):
+                            stats["missing_message_text"] = stats.get("missing_message_text", 0) + 1
                         stats["replies"] += bool(post.get("root_id"))
                         if inventory:
                             save_refs([dict(channel_id=channel_id, origin_kind="post", origin_id=post["id"],
@@ -406,6 +409,10 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
                 for call in call_index.rows():
                     if call.get("unmatched"):
                         stats["unmatched_call_assets"] = stats.get("unmatched_call_assets", 0) + 1
+                    elif not call.get("started_at") or (
+                            (call.get("status") == "ended" or call.get("ended_at"))
+                            and call.get("duration_seconds") is None):
+                        stats["missing_call_times"] = stats.get("missing_call_times", 0) + 1
                     json_line(calls, call)
                 spool.replace(channel_dir / "posts.jsonl")
                 add_post_outputs(archive, channel_dir, f"channels/{id_component(channel_id)}/")

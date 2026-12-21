@@ -11,7 +11,6 @@ import math
 import os
 from queue import Empty, Full, LifoQueue
 from threading import Condition, local
-import time
 import zlib
 
 from .export_stop import active_connection, check_stop, pause

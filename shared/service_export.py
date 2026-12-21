@@ -26,13 +26,13 @@ import zlib
 
 from .export_catalog import Catalogs
 from .export_index import EncodedRow, IdSet, Index
-from .export_guard import ActivityChecks, binary_key, selection, check_selection, comment_text, lost_history, segment
+from .export_guard import ActivityChecks, binary_key, selection, check_selection, missing_comment_text, lost_history, segment
 from .export_verify import design_version, verify_replacement
 from .export_report import EXPORTER_VERSION, finalize, write_json
 from .export_support import DEFAULT_WORKERS, archive_binary, archive_options, archive_path, timestamp
 from .export_stop import pause as wait_retry
 from .export_run import archive_only, checked_pages, download_file, export_run, retry_export, RetryGaps, history_reads
-from .export_run import PREFIX_BYTES, RetryHistory, validate_prefix
+from .export_run import PREFIX_BYTES, RetryHistory, scoped, validate_prefix
 from .http_support import (RETRYABLE_STATUSES, AdaptiveLimit, ConnectionPool, TruncatedJSON,
                            error_preview, json_response, request_settings)
 
@@ -41,24 +41,14 @@ _field_recovery = ContextVar("field_recovery", default=False)
 _probe_timeout = ContextVar("probe_timeout", default=None)
 
 
-@contextmanager
 def discovery_request(timeout):
     """Try optional API discovery once, without changing regular requests or pooled sockets."""
-    token = _probe_timeout.set(timeout)
-    try:
-        yield
-    finally:
-        _probe_timeout.reset(token)
+    return scoped(_probe_timeout, timeout)
 
 
-@contextmanager
 def field_recovery():
     """Let a field-aware reader narrow a broken projection without retrying each probe."""
-    token = _field_recovery.set(True)
-    try:
-        yield
-    finally:
-        _field_recovery.reset(token)
+    return scoped(_field_recovery, True)
 
 
 class InvalidDownload(ValueError):
@@ -696,7 +686,7 @@ class Archive:
         entry, local = self._begin(path, scope, "jsonl")
         digest = hashlib.sha256() if self.activities and self.activities.matches(path) else None
         versions = IdSet() if self.check_designs and path.startswith("files/") and path.endswith("/history.jsonl") else None
-        comments = self.service in ("youtrack", "figma") and path.endswith("/comments.jsonl")
+        comments = self.service in ("youtrack", "figma", "confluence") and path.endswith("/comments.jsonl")
         actions = self.service == "trello" and path.endswith("/history.jsonl")
         missing_text = 0
         with ExitStack() as stack:
@@ -708,8 +698,7 @@ class Archive:
                     if isinstance(row, EncodedRow):
                         row, line = row
                     if comments or (actions and row.get("type") == "commentCard"):
-                        if (comment_text(self.service, row) is None and row.get("deleted") is not True
-                                and not row.get("attachments") and not row.get("media")):
+                        if missing_comment_text(self.service, row):
                             missing_text += 1
                     if versions is not None and not versions.add(design_version(path, row)):
                         raise ValueError(f"{path}: duplicate design version")
@@ -922,7 +911,7 @@ def run_cli(service, export_fn, argv=None, configure=None, prepare=None):
     if configure:
         configure(parser)
     args = parser.parse_args(argv)
-    def setting(key, label, hidden=False):
+    def setting(key, label):
         value = os.environ.get(prefix+"_"+key)
         if not value and sys.stdin.isatty():
             value = input(label+": ")  # Tokens are shown while typing so pasting mistakes are visible.
@@ -938,18 +927,18 @@ def run_cli(service, export_fn, argv=None, configure=None, prepare=None):
         if base != entered.strip().rstrip("/"):
             print(f"Server URL adjusted to {base}: page path dropped.", file=sys.stderr)
         if service == "trello":
-            key = setting("KEY","Trello API key",True)
-            token = setting("TOKEN","Trello token",True)
+            key = setting("KEY", "Trello API key")
+            token = setting("TOKEN", "Trello token")
             key, token = quote(key, safe=""), quote(token, safe="")
             headers = {"Authorization":f'OAuth oauth_consumer_key="{key}", oauth_token="{token}"'}
         elif service == "confluence":
-            email = setting("EMAIL","Atlassian email")
-            token = setting("TOKEN","Atlassian API token",True)
+            email = setting("EMAIL", "Atlassian email")
+            token = setting("TOKEN", "Atlassian API token")
             headers = {"Authorization":"Basic "+base64.b64encode(f"{email}:{token}".encode()).decode()}
         elif service == "figma":
-            headers = {"X-Figma-Token":setting("TOKEN","Figma personal access token",True)}
+            headers = {"X-Figma-Token": setting("TOKEN", "Figma personal access token")}
         else:
-            headers = {"Authorization":"Bearer "+setting("TOKEN","YouTrack permanent token",True)}
+            headers = {"Authorization": "Bearer " + setting("TOKEN", "YouTrack permanent token")}
         with closing(Api(base, headers, args.workers)) as api:
             verify_login(service, api)
             if prepare:

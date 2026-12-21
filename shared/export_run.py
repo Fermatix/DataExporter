@@ -60,6 +60,16 @@ def _file_source(url):
 
 
 @contextmanager
+def scoped(variable, value):
+    """Set a context variable only for this read, restoring nested scopes on exit."""
+    token = variable.set(value)
+    try:
+        yield value
+    finally:
+        variable.reset(token)
+
+
+@contextmanager
 def archive_only(enabled=True, *, asset=None):
     """The consumer only needs the size until packing, never the staged bytes."""
     token = _archive_only.set(enabled)
@@ -75,24 +85,14 @@ class RetryPrior(Exception):
     """A previous ZIP failed its CRC while streaming; rebuild with normal downloads."""
 
 
-@contextmanager
 def validate_prefix(check):
     """Inspect a bounded prefix before the transfer becomes a reusable file."""
-    token = _prefix_check.set(check)
-    try:
-        yield
-    finally:
-        _prefix_check.reset(token)
+    return scoped(_prefix_check, check)
 
 
-@contextmanager
 def validate_download(check):
     """Check service-specific content before committing a shared download."""
-    token = _validation.set(check)
-    try:
-        yield
-    finally:
-        _validation.reset(token)
+    return scoped(_validation, check)
 
 
 def _index_prior(archive):
@@ -119,6 +119,17 @@ def _index_prior(archive):
         archive.filelist = list(reusable.values())
 
 
+def publish_partial(candidate, output):
+    """Atomically publish without replacing an earlier result, even on a concurrent stop."""
+    partial = output.with_name(f"{output.stem}.partial{output.suffix}")
+    try:
+        os.link(candidate, partial)
+    except FileExistsError:
+        partial = output.with_name(f"{output.stem}.{time.time_ns()}.partial{output.suffix}")
+        os.link(candidate, partial)
+    return partial
+
+
 def check_space(directory, needed=0):
     free = shutil.disk_usage(directory).free
     if free < needed + _SYNC_BYTES:
@@ -142,15 +153,8 @@ _collection = ContextVar("collection_reads", default=None)
 _history = ContextVar("history_reads", default=None)
 
 
-@contextmanager
 def history_reads(keys=None):
-    if keys is None:
-        keys = set()
-    token = _history.set(keys)
-    try:
-        yield keys
-    finally:
-        _history.reset(token)
+    return scoped(_history, set() if keys is None else keys)
 
 
 def checked_pages(*errors):
@@ -832,13 +836,7 @@ class Checkpoint:
         if report["checks"]["core_data"] != "incomplete":
             return
         self.incomplete = True
-        partial = output.with_name(f"{output.stem}.partial{output.suffix}")
-        # Do not overwrite another export or an earlier partial result.
-        try:
-            os.link(candidate, partial)
-        except FileExistsError:
-            partial = output.with_name(f"{output.stem}.{time.time_ns()}.partial{output.suffix}")
-            os.link(candidate, partial)
+        partial = publish_partial(candidate, output)
         raise RuntimeError(f"Incomplete core data. Partial archive: {partial}. See report.txt for gaps.")
 
     def summary(self):

@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 from collections import deque
+from contextlib import nullcontext
+from http.client import HTTPException
 import os
 from pathlib import Path
 import re
+import socket
+import ssl
 import struct
 import sys
 from threading import Lock
@@ -12,6 +16,7 @@ from urllib.parse import urlsplit
 import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from shared.export_guard import FIGMA_PAINTS
 from shared.export_support import WorkPool
 from shared.export_run import checked_pages, validate_download
 from shared.export_stop import check_stop
@@ -91,11 +96,24 @@ def pages(api, path, prop, params=None):
         params = None
 
 
-def render_targets(doc):
+def render_targets(doc, image_refs=None):
+    def paints(node):
+        if image_refs is None:
+            return
+        for field in FIGMA_PAINTS:
+            for paint in node.get(field) or ():
+                ref = paint.get("imageRef") if isinstance(paint, dict) else None
+                if isinstance(ref, str) and ref:
+                    image_refs.add(ref)
+
     for page in records(doc, "children"):
+        paints(page)
         stack = [(node, True) for node in reversed(page.get("children", []))]
         while stack:
             node, top = stack.pop()
+            paints(node)
+            for style in (node.get("styleOverrideTable") or {}).values():
+                paints(style)
             if top or node.get("exportSettings") or node.get("type") in ("FRAME","COMPONENT","COMPONENT_SET","SECTION","SLIDE"):
                 # Holding the original node also retains every descendant and vector path.
                 yield {"id": node["id"], "name": node.get("name"), "type": node.get("type")}
@@ -348,6 +366,8 @@ def export(api, out, args):
                     progress.advance(discovered=len(branches))
             return data
         one("document", document)
+        if "version" in stats and not (isinstance(stats["version"], str) and stats["version"].strip()):
+            out.gap(prefix+"document.jsonl#version", kind="jsonl", scope=key, reason="Missing document version")
         def renders(nodes, version, fmt):
             for offset in range(0, len(nodes), 40):
                 batch = nodes[offset:offset+40]
@@ -381,9 +401,10 @@ def export(api, out, args):
                                     kind="file", scope=key, reason=result.get("error", "Null render"))
                     yield result
 
+        image_refs = set()
         if current:
             thumbnail = current.get("thumbnailUrl")
-            nodes = list(render_targets(current["document"]))
+            nodes = list(render_targets(current["document"], image_refs))
             current.clear()
             if thumbnail:
                 out.file(prefix+"thumbnail", lambda target: download_asset(api.external_download, thumbnail, target), direct=True,
@@ -398,16 +419,43 @@ def export(api, out, args):
 
         def fill(item):
             ref, url = item
-            member = prefix+"fills/"+segment(ref) if url else None
-            if member:
+            member = prefix+"fills/"+segment(ref)
+            if not isinstance(url, str) or not url.strip():
+                out.gap(member, kind="file", scope=key, reason="Missing image URL after recheck")
+            else:
                 out.file(member, lambda t: download_asset(api.external_download, url, t), scope=key, direct=True,
                          recoverable=(500, 502, 503, 504))
-                if out.resources[member]["status"] != "saved":
-                    return dict(image_ref=ref, requested_path=None, error=out.resources[member]["reason"])
+            if out.resources[member]["status"] != "saved":
+                return dict(image_ref=ref, requested_path=None, error=out.resources[member]["reason"])
             return dict(image_ref=ref, requested_path=member)
 
         def fills():
-            images = api.get(path+"/images")["meta"]["images"]
+            route = path + "/images"
+            def read_images():
+                payload = api.get(route)
+                meta = payload.get("meta") if isinstance(payload, dict) else None
+                links = meta.get("images") if isinstance(meta, dict) else None
+                if not isinstance(links, dict):
+                    raise ValueError("Figma returned no valid image map.")
+                return links
+
+            images = dict(read_images())
+            for ref in sorted(image_refs.difference(images)):
+                images[ref] = None
+            missing = [ref for ref, url in images.items() if not isinstance(url, str) or not url.strip()]
+            if missing:
+                # One recheck for the whole file, preserving good URLs and their cached downloads.
+                try:
+                    with out.checkpoint.live() if out.checkpoint else nullcontext():
+                        fresh = read_images()
+                    for ref in missing:
+                        images[ref] = fresh.get(ref)
+                except ApiError as exc:
+                    if exc.status not in out.optional and exc.status not in (500, 502, 503, 504):
+                        raise
+                    out.note(f"{key}: image URL recheck failed (HTTP {exc.status}).")
+                except (ValueError, ConnectionError, TimeoutError, socket.gaierror, ssl.SSLError, HTTPException) as exc:
+                    out.note(f"{key}: image URL recheck failed ({type(exc).__name__}).")
             yield from pool.ordered(fill, images.items())
         if not args.quick:
             rows("fills", fills())

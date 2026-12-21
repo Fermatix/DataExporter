@@ -469,7 +469,7 @@ class Client:
         path = f"/channels/{_id(channel_id)}/posts"
         deleted = "&include_deleted=true" if include_deleted else ""
         ordered = IdSet()
-        context_only = IdSet()
+        context_only = Index()
         # A 'before' cursor can skip posts sharing its creation millisecond.
         for page in count():
             data = self._json(f"{path}?page={page}&per_page=200&collapsedThreads=false&skipFetchThreads=true{deleted}")
@@ -487,16 +487,21 @@ class Client:
             if order and ordered.issuperset(order):
                 raise ExportError("Mattermost post pagination made no progress.")
             for key in order:
-                if ordered.add(key) and not context_only.discard(key):
-                    yield posts[key]
-            # A context post may appear in order on a later page. Track it
-            # separately until then, keeping only one set entry per post ID.
-            for key, post in posts.items():
-                if key not in ordered and context_only.add(key):
+                if ordered.add(key):
+                    post = posts[key]
+                    context = context_only.pop(key, None) if context_only else None
+                    if context and post.get("update_at") is not None and post["update_at"] == context.get("update_at"):
+                        post = {**context, **post}
                     yield post
+            # Context can be a stub. Prefer the ordered post, but keep roots
+            # that never get their own position in this channel's history.
+            for key, post in posts.items():
+                if key not in ordered:
+                    context_only.insert(key, post)
             if not order:
                 if data.get("has_next") or data.get("prev_post_id"):
                     raise ExportError("Mattermost returned an empty page with more history.")
+                yield from context_only.values()
                 return
 
     @checked_pages(ExportError)

@@ -22,7 +22,6 @@ import shutil
 import ssl
 import sys
 import tempfile
-import time
 from typing import Any, Iterator
 from zipfile import ZIP_DEFLATED, ZipFile
 from urllib.error import HTTPError, URLError
@@ -44,7 +43,7 @@ from shared.export_support import DEFAULT_WORKERS, Report, StagedMembers, archiv
 from shared.http_support import (DEFAULT_TIMEOUT, RETRYABLE_STATUSES, AdaptiveLimit, ConnectionPool,
                                  json_response, request_settings)
 from shared.export_stop import active_connection, pause
-from shared.export_run import ItemProgress, checked_pages, export_run, history_reads, retry_export
+from shared.export_run import ItemProgress, checked_pages, export_run, history_reads, publish_partial, retry_export
 
 
 CSV_FIELDS = (
@@ -454,8 +453,10 @@ class JiraClient:
             if not expected:
                 return
 
-    def project_groups(self, fields: list[str], archived=()) -> Iterator[tuple[str, Iterator[dict[str, Any]]]]:
+    def project_groups(self, fields: list[str], archived=(), live=()) -> Iterator[tuple[str, Iterator[dict[str, Any]]]]:
         projects = dict.fromkeys(self.project_keys())
+        # Expanded directory and issue discovery can disagree even with valid page totals.
+        projects.update(dict.fromkeys(sorted(live)))
         projects.update(dict.fromkeys(sorted(archived)))
         if self.progress:
             self.progress.phase("issues", 0, render=IssueProgress(len(projects)))
@@ -816,7 +817,8 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
             inventory.site()
             inventory.service_site()
         if jql is None:
-            groups = client.project_groups(fields, inventory.archived_keys if inventory else ())
+            groups = (client.project_groups(fields, inventory.archived_keys, inventory.live_keys)
+                      if inventory else client.project_groups(fields))
         else:
             if client.progress:
                 client.progress.phase("issues", 0, render=IssueProgress(1 if project else None))
@@ -1084,8 +1086,7 @@ def export_issues(
                 count = write_single(client, jql, dest, file_format, fields, extra_fields, delimiter, worker_count(workers))
         except KeyboardInterrupt as stop:
             if getattr(stop, "partial_archive", False):
-                partial = output.with_name(f"{output.stem}.partial{output.suffix}")
-                os.replace(dest, partial)  # Scratch file by name; a previous partial archive is replaced.
+                partial = publish_partial(dest, output)
                 print(f"\nЧастичный архив сохранён: {partial.resolve()}. Это неполная выгрузка, список дочитанных проектов в report.txt.",
                       file=sys.stderr)
             raise

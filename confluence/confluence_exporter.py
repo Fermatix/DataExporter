@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 # The root Makefile executes this file directly.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from shared.export_guard import confluence_comment, confluence_storage
 from shared.export_index import GroupedRows, Index
 from shared.export_support import WorkPool, independent_reads, bounded_map
 from shared.export_run import history_reads, validate_download
@@ -86,7 +87,7 @@ class Export:
 
         return self.out.rows(name + ".jsonl", read(), scope=scope)
 
-    def one(self, name, path, params=None, *, scope=None, expected_id=None, attachment=None):
+    def one(self, name, path, params=None, *, scope=None, listed=None, attachment=None):
         value = None
         owner = None
 
@@ -100,15 +101,19 @@ class Export:
                 owner = check_attachment(attachment, value)
                 if self.jobs is not None:
                     owner = self.jobs.add("attachments", value)
-            if expected_id is not None:
-                wrong = str(value.get("id")) != str(expected_id)
+            if listed is not None:
+                wrong = str(value.get("id")) != str(listed["id"])
                 draft = value.get("status") == "draft"
-                body = ((value.get("body") or {}).get("storage") or {}).get("value")
-                if wrong or draft or not isinstance(body, str):
+                body, current = confluence_storage(value)
+                _, expected = confluence_storage(listed)
+                stale = (current or 0) < (expected or 0)
+                if wrong or draft or stale or body is None:
                     if reads:
                         self.api.checkpoint.forget_reads(reads)
-                    if wrong or draft:
+                    if wrong or draft or stale:
                         reason = "Unexpected content ID" if wrong else "Only draft content returned"
+                        if stale:
+                            reason = f"Expected at least revision {expected}, received {current}"
                         self.out.gap(name + ".jsonl", kind="jsonl", scope=scope, reason=reason, retryable=not draft)
                         value = None
                         return
@@ -299,7 +304,10 @@ class Export:
     def embedded(self, detail, name, scope, *, inline=False):
         if self.args.quick:
             return
-        storage = ((detail.get("body") or {}).get("storage") or {}).get("value")
+        storage, _ = confluence_storage(detail)
+        return self.embedded_storage(storage, name, scope, inline=inline)
+
+    def embedded_storage(self, storage, name, scope, *, inline=False):
         if not isinstance(storage, str) or not IMAGE_TAG.search(storage):
             return
         parser = Images()
@@ -378,8 +386,6 @@ class Export:
                        likes={"users": many("likes/users", route + "/likes/users"),
                               "count": read("likes/count", route + "/likes/count")})
         self.comment_list(kind, route + "/children", parent=(name, row["id"]))
-        if embedded := self.embedded(record, name, name, inline=True):
-            comment["embedded"] = embedded
         self.comment_rows.add(name, comment)
         self.history(kind, record, name, route, name, "storage")
 
@@ -422,7 +428,20 @@ class Export:
                 for item in listed:
                     if item != extras.get("detail"):
                         row.setdefault("listings", []).append(item)
-                yield relocate(parent, row)
+                yield key, row
+
+        def finish(pair):
+            # Later cursors can supply a newer body. Choose only after all listings arrive.
+            key, row = pair
+            storage, number = confluence_comment(row)
+            group = self.out.groups[key]
+            group["current_version"] = number
+            if number and number > group["visible_versions"] and key + "/history.jsonl" not in self.out.resources:
+                self.out.gap(key + "/history.jsonl", kind="jsonl", scope=key,
+                             reason=f"Only {group['visible_versions']} revisions visible through revision {number}")
+            if not self.args.quick and (embedded := self.embedded_storage(storage, key, key, inline=True)):
+                row["embedded"] = embedded
+            return row
 
         def revisions(parent):
             for key in owners.rows(parent):
@@ -434,7 +453,8 @@ class Export:
             for key in self.comment_rows.buckets():
                 owners.add(resolve(key), key)
             for parent in owners.buckets():
-                self.out.rows(parent + "/comments.jsonl", comments(parent), scope=parent)
+                rows = bounded_map(self.revision_pool, finish, comments(parent), self.out.workers)
+                self.out.rows(parent + "/comments.jsonl", (relocate(parent, row) for row in rows), scope=parent)
                 self.out.rows(parent + "/comments-history.jsonl", revisions(parent), scope=parent)
 
     def content(self, kind, row, name, route, scope):
@@ -462,7 +482,7 @@ class Export:
             self.out.rows(name + "/detail.jsonl", get_custom(), scope=scope)
         else:
             detail = self.one(name + "/detail", route, params, scope=scope,
-                              expected_id=row["id"] if kind in ("pages", "blogposts") else None,
+                              listed=row if kind in ("pages", "blogposts") else None,
                               attachment=row if attachment else None)
         record = {**row, **(detail or {})}
         self.embedded(record, name, scope)
@@ -506,7 +526,7 @@ class Export:
 
     def history(self, kind, row, name, route, scope, fmt, *, reads=None):
         attachment = kind == "attachments"
-        current = (row.get("version") or {}).get("number")
+        _, current = confluence_storage(row)
         if attachment:
             self.attachment_file(row, name, scope, current, True)
         params = {"body-format": fmt} if fmt else {}
@@ -607,7 +627,11 @@ class Export:
         else:
             self.out.rows(member, rows(), scope=scope)
         complete = member not in self.out.resources or self.out.resources[member]["status"] == "read"
-        latest = max(seen | ({current} if type(current) is int else set()), default=0)
+        newest = max(seen, default=0)
+        latest = max(newest, current or 0)
+        if kind in ("pages", "blogposts") and current and newest > current:
+            self.out.gap(name + "/detail.jsonl", kind="jsonl", scope=scope,
+                         reason=f"Current revision {current} precedes visible revision {newest}")
         if latest and len(seen) < latest and complete:
             self.out.gap(member, kind="jsonl", scope=scope,
                          reason=f"Only {len(seen)} distinct revisions visible in range 1..{latest}; revisions may be purged or hidden")

@@ -1,6 +1,7 @@
 """Guard atomic replacement without loading the old ZIP directory for ordinary refreshes."""
 from collections import Counter
 from contextlib import contextmanager
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -168,9 +169,11 @@ _TRACKED = {
     "jira": r"issues|(?:archived-)?projects|projects/[^/]+/(?:history|issue-details)|development/pull-requests",
     "mattermost": r"channels|posts|calls|channels/[^/]+/(?:history|reactions)|inventory/post/[^/]+/(?:edit_history|reactions)",
     "trello": r"boards|workspaces|boards/[^/]+/cards|(?:boards|workspaces)/[^/]+/history",
-    "youtrack": r"projects|issues|articles|(?:issues|articles)/activities|(?:issues|articles)/[^/]+/comments|issues/[^/]+/activities|"
+    "youtrack": r"projects|issues|articles|workItems|issues/[^/]+/timeTracking/workItems|"
+                r"(?:issues|articles)/activities|(?:issues|articles)/[^/]+/comments|issues/[^/]+/activities|"
                 r"(?:projects/[^/]+|issues/unassigned)/history",
     "confluence": r"spaces-(?:current|archived)|(?:pages|blogposts)(?:-archived|-trashed|-deleted)?|attachments|"
+                  r"(?:pages|blogposts)/[^/]+/detail|"
                   r"databases/[^/]+/(?:fields|views|entries)|"
                   r"(?:[^/]+/[^/]+|unassigned-comments)/comments(?:-history)?|(?:attachments|custom-content)/[^/]+/history|"
                   r"(?:footer-comments|inline-comments|custom-content|attachments)/[^/]+/versions(?:/[^/]+/content)?",
@@ -181,6 +184,29 @@ _TRACKED = {service: re.compile(r"(?:" + paths + r")\.jsonl") for service, paths
 
 def tracked(service, path):
     return service in _TRACKED and _TRACKED[service].fullmatch(path)
+
+
+def _retained(before, now, *, unordered=False):
+    """New fields are allowed. Known values must stay on the same object."""
+    if before is None or before == now:
+        return True
+    if isinstance(before, dict) and isinstance(now, dict):
+        return all(_retained(v, now.get(k), unordered=unordered) for k, v in before.items())
+    if not isinstance(before, list) or not isinstance(now, list) or len(before) != len(now):
+        return False
+    if not unordered:
+        return all(_retained(a, b) for a, b in zip(before, now))
+    # Match specific values first, so an anonymous period gaining minutes
+    # cannot mask a lost known duration. Each match consumes one occurrence.
+    remaining = now.copy()
+    for item in sorted(before, key=lambda x: len(x) if isinstance(x, dict) else 0, reverse=True):
+        for i, candidate in enumerate(remaining):
+            if _retained(item, candidate, unordered=True):
+                remaining.pop(i)
+                break
+        else:
+            return False
+    return True
 
 
 class ActivityChecks:
@@ -206,19 +232,21 @@ class ActivityChecks:
 
     @staticmethod
     def fingerprint(value):
-        # Activity values are immutable, embedded profiles and their order are not.
+        # IDs identify the value; they do not replace its immutable contents.
+        # Display names and period presentations can change independently.
         if isinstance(value, str):
             return hashlib.sha256(value.encode()).hexdigest()
         if value is None or value == []:
             return None
         if isinstance(value, dict):
-            return "id:" + str(value["id"]) if value.get("id") is not None else True
+            parts = {k: ActivityChecks.fingerprint(value[k])
+                     for k in ("value", "duration", "date", "text", "markdownText", "minutes")
+                     if value.get(k) is not None}
+            if value.get("id") is not None:
+                parts["id"] = str(value["id"])
+            return parts
         if isinstance(value, list):
-            if len(value) == 1 and isinstance(value[0], dict) and value[0].get("id") is not None:
-                return "one:" + str(value[0]["id"])
-            # Preserve multiplicity even for entries without an ID.
-            keys = sorted(str(ActivityChecks.fingerprint(item)) for item in value)
-            return "list:" + hashlib.sha256(json.dumps(keys).encode()).hexdigest()
+            return sorted(map(ActivityChecks.fingerprint, value), key=str)
         return "value:" + json.dumps(value)
 
     def add(self, path, row):
@@ -238,7 +266,7 @@ class ActivityChecks:
             fail(f"Missing previously saved activity in {path}: {key}")
         for field, value in zip(("added", "removed"), current):
             before = self.fingerprint(event.get(field))
-            if before is not None and (value is None or before is not True and before != value):
+            if not _retained(before, value, unordered=True):
                 fail(f"Changed or missing {field} for event {event['id']} in {path}")
 
 
@@ -289,30 +317,59 @@ def _jira_details(path, row, inventory):
                 yield _partial_detail(identity, value)
 
 
-def _geometry(root, version, document):
-    """Keep bounded fingerprints for node structure, text and optional geometry."""
+FIGMA_PAINTS = ("fills", "strokes", "background", "backgrounds")
+_PATHS = ("fillGeometry", "strokeGeometry")
+_VISUALS = (*FIGMA_PAINTS, "name", "backgroundColor", "styleOverrideTable")
+
+
+def _keeps_visuals(archive, identity, row):
+    """Only reopen a design when a fixed revision has different visual data."""
+    kind, root, version, *_ = identity
+    member = "/document.jsonl" if kind == "current geometry" else "/history.jsonl"
+    with archive.open(root + member) as stream:
+        for line in stream:
+            data = json.loads(line)
+            if member == "/document.jsonl" or data["version"]["id"] == version:
+                break
+            del data, line
+        else:
+            return False
+    old = row.get("file", row)["document"]
+    new = data.get("file", data)["document"]
+    pending = [(old, new)]
+    while pending:
+        before, now = pending.pop()
+        if any(before.get(k) and not _retained(before[k], now.get(k)) for k in _VISUALS):
+            return False
+        pending.extend(zip(before.get("children") or (), now.get("children") or ()))
+    return True  # Node identities, order and child counts have their own digest.
+
+
+def _geometry(root, version, document, kind="geometry"):
+    """Keep one digest per populated field, not a second index of every node."""
+    encode = json.JSONEncoder(ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode
     digests = {}
+    def update(field, value):
+        if field not in digests:
+            digests[field] = hashlib.sha256()
+        digests[field].update(encode(value).encode())
+
     pending = [document]
     while pending:
         node = pending.pop()
         children = node.get("children") or ()
         pending.extend(children)
         if version is not None and (node.get("id") or children or "characters" in node):
-            if "nodes/text" not in digests:
-                digests["nodes/text"] = hashlib.sha256()
-            digests["nodes/text"].update(json.dumps(
-                [node.get("id"), node.get("type"), len(children), node.get("characters")],
-                ensure_ascii=False, separators=(",", ":")).encode())
-        for field in ("fillGeometry", "strokeGeometry"):
-            paths = node.get(field)
-            if not paths:
-                continue
-            if field not in digests:
-                digests[field] = hashlib.sha256()
-            digests[field].update(json.dumps([node.get("id"), paths], sort_keys=True,
-                                              separators=(",", ":")).encode())
+            update("nodes/text", [node.get("id"), node.get("type"), len(children), node.get("characters")])
+        if version is not None:
+            visual = {k: node[k] for k in _VISUALS if node.get(k)}
+            if visual:
+                update("appearance", [node.get("id"), visual])
+        for field in _PATHS:
+            if node.get(field):
+                update(field, [node.get("id"), node[field]])
     for field, digest in digests.items():
-        yield "geometry", root, version, field, digest.hexdigest()
+        yield kind, root, version, field, digest.hexdigest()
 
 
 def _edit_ids(post, edits, occurrences):
@@ -325,8 +382,38 @@ def _edit_ids(post, edits, occurrences):
         yield (*identity, occurrences[identity])
 
 
+def confluence_storage(item):
+    version = item.get("version")
+    number = version.get("number") if isinstance(version, dict) else None
+    body = item.get("body")
+    storage = body.get("storage") if isinstance(body, dict) else None
+    text = storage.get("value") if isinstance(storage, dict) else None
+    return (text if isinstance(text, str) else None,
+            number if type(number) is int and number > 0 else None)
+
+
+def confluence_comment(row):
+    """Only a listing of the current revision can stand in for a missing detail body."""
+    newest = value = None
+    for item in (row.get("detail"), *(row.get("listings") or ())):
+        if not isinstance(item, dict) or item.get("status") == "draft":
+            continue
+        if "id" in item and str(item["id"]) != str(row["comment_id"]):
+            continue
+        text, number = confluence_storage(item)
+        if newest is not None and (number is None or number < newest):
+            continue
+        if number != newest:
+            newest, value = number, None
+        if text is not None and not value:
+            value = text
+    return value, newest
+
+
 def comment_text(service, row):
     """Read the native comment field without coercing nulls or malformed values."""
+    if service == "confluence":
+        return confluence_comment(row)[0]
     if service == "trello":
         data = row.get("data")
         value = data.get("text") if isinstance(data, dict) else None
@@ -335,34 +422,203 @@ def comment_text(service, row):
     return value if isinstance(value, str) else None
 
 
-# Retained IDs are JSON arrays, so this prefix cannot collide with a real ID.
-NO_COMMENT_TEXT = "no-text:"
+def missing_comment_text(service, row):
+    return (comment_text(service, row) is None and row.get("deleted") is not True
+            and not row.get("attachments") and not row.get("media"))
 
 
-def missing_comment_text(service, identity, row):
-    if service == "trello":
-        return (identity[0] in ("boards action", "workspaces action")
-                and row.get("type") in (None, "commentCard") and not comment_text(service, row))
-    return (service in ("youtrack", "figma") and identity[0] == "comment"
-            and row.get("deleted") is not True and not comment_text(service, row))
+def _text_state(value):
+    """True: populated. False: explicitly empty. None: omitted or malformed."""
+    return bool(value) if isinstance(value, str) else None
 
 
-def identities(service, path, row, full, *, inventory=None, replacing=True, legacy_edits=None):
+def _description_state(service, fields):
+    value = fields.get("description")
+    if value is None and "description" in fields:
+        return False  # Jira and YouTrack both allow an explicit null description.
+    return jira_text_state(value) if service == "jira" else _text_state(value)
+
+
+def jira_text_state(value):
+    """Classify both plain Jira text and Atlassian documents, including media-only ones."""
+    if not isinstance(value, dict) or value.get("type") != "doc":
+        return _text_state(value)
+    # Jira Cloud can return a document containing only media or mentions.
+    nodes = value.get("content")
+    if not isinstance(nodes, list):
+        return None
+    pending = list(nodes)
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, dict) or not node.get("type"):
+            return None
+        if node["type"] == "text":
+            if not isinstance(node.get("text"), str):
+                return None
+            if node["text"]:
+                return True
+        elif "content" in node:
+            if not isinstance(node["content"], list):
+                return None
+            pending.extend(node["content"])
+        elif node.get("attrs") or node["type"] == "rule":
+            return True
+    return False
+
+
+def _edit_date(value):
+    # Jira also sends offsets such as +0300. Python 3.10 expects +03:00.
+    if re.search(r"[+-][0-9]{4}$", value):
+        value = value[:-2] + ":" + value[-2:]
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def _newer(current, previous):
+    if type(current) is int and type(previous) is int:
+        return current > previous >= 0
+    if isinstance(current, str) and isinstance(previous, str):
+        try:
+            return _edit_date(current) > _edit_date(previous)
+        except (ValueError, TypeError):
+            pass  # An invalid date or mixed naive/aware pair doesn't prove an edit.
+    return False
+
+
+def _content(service, identity, row):
+    """Protected fields and the revision that can substantiate an explicit clear."""
+    kind = identity[0]
+    if service == "youtrack" and row.get("deleted") is True:
+        return
+    if kind == "issues" and service in ("jira", "youtrack"):
+        fields = (row.get("fields") or {}) if service == "jira" else row
+        prefix = "fields." if service == "jira" else ""
+        yield prefix + "summary", _text_state(fields.get("summary")), None
+        yield prefix + "description", _description_state(service, fields), fields.get("updated")
+    elif service == "jira" and kind == "comment":
+        yield "body", jira_text_state(row.get("body")), None
+    elif service == "jira" and kind == "worklog":
+        seconds = row.get("timeSpentSeconds")
+        yield "timeSpentSeconds", type(seconds) is int and seconds >= 0, None
+        yield "started", _text_state(row.get("started")), None
+        yield "comment", jira_text_state(row.get("comment")), row.get("updated")
+    elif service == "jira" and kind in ("comments", "reviews", "review_comments", "note"):
+        yield "body", _text_state(row.get("body")), None
+    elif service == "youtrack" and kind == "work item":
+        duration = row.get("duration")
+        minutes = duration.get("minutes") if isinstance(duration, dict) else None
+        yield "duration.minutes", type(minutes) is int and minutes >= 0, None
+        yield "date", type(row.get("date")) is int, None
+        yield "text", _text_state(row.get("text")), row.get("updated")
+    elif service == "youtrack" and kind == "articles":
+        yield "summary", _text_state(row.get("summary")), None
+        yield "content", _text_state(row.get("content")), row.get("updated")
+    elif service == "trello" and kind == "cards":
+        yield "name", _text_state(row.get("name")), None
+        yield "desc", _text_state(row.get("desc")), row.get("dateLastActivity")
+    elif service == "mattermost" and kind == "call":
+        for field in ("date", "started_at", "ended_at"):
+            yield field, _text_state(row.get(field)), None
+        duration = row.get("duration_seconds")
+        yield "duration_seconds", type(duration) in (int, float) and duration >= 0, None
+    elif service == "mattermost" and kind == "posts":
+        if type(row.get("delete_at")) is int and row["delete_at"] > 0:
+            return
+        state = _text_state(row.get("message"))
+        # A reaction can advance update_at without editing the message.
+        revision = row.get("edit_at")
+        if state and not revision:
+            revision = row.get("update_at") or row.get("create_at")
+        yield "message", state, revision
+    elif service == "confluence" and kind == "page detail":
+        text, revision = confluence_storage(row)
+        yield "title", _text_state(row.get("title")), None
+        yield "body.storage.value", _text_state(text), revision
+    elif service == "confluence" and len(identity) == 2 and kind in ("footer-comments", "inline-comments"):
+        text, revision = confluence_comment(row)
+        yield "body.storage.value", _text_state(text), revision
+    elif service in ("youtrack", "figma") and kind == "comment" and row.get("deleted") is not True:
+        yield "comment text", _text_state(comment_text(service, row)), None
+    elif service == "trello" and kind in ("boards action", "workspaces action") and row.get("type") in (None, "commentCard"):
+        yield "comment text", _text_state(comment_text(service, row)), None
+
+
+class RetainedIds(IdSet):
+    """Keep extra state only for omissions and versioned Confluence bodies."""
+    def __init__(self, service):
+        super().__init__()
+        self.service = service
+        self.details = Index()
+
+    def remember(self, batch, key, identity, row):
+        if self.service == "mattermost" and identity[0] == "reaction":
+            return  # Only the per-channel duplicate check needs these IDs.
+        checks = {field: (state, revision) for field, state, revision in _content(self.service, identity, row)
+                  if not state or field == "body.storage.value"}
+        if checks:
+            self.details[key] = checks
+        else:
+            batch.append(key)
+
+    def check_content(self, key, identity, row, path, fail):
+        checks = self.details.get(key)
+        if checks is None:
+            return False
+        for field, state, revision in _content(self.service, identity, row):
+            if field not in checks:
+                continue
+            present, current = checks[field]
+            if field == "body.storage.value" and revision and (current or 0) < revision:
+                fail(f"Revision regressed in {path} for {identity[-1]}: {revision} to {current}")
+            if not state or present:
+                continue
+            # YouTrack projections without timestamps use an explicit empty
+            # string for a blank article. Never infer this from null or omission.
+            unversioned = (self.service == "youtrack" and field == "content"
+                           and current is None and revision is None)
+            if present is False and (unversioned or _newer(current, revision)):
+                continue
+            label = row.get("key") or row.get("idReadable") or identity[-1]
+            fail(f"Missing previously saved {field} in {path}: {label}")
+        return True
+
+
+def checked_records(service, path, row, full, *, inventory=None, replacing=True, legacy_edits=None):
+    """Keep nested records next to their IDs. None uses the parent without pinning large designs."""
+    for identity in _identities(service, path, row, full, inventory, replacing, legacy_edits):
+        yield identity, None
+    if service != "jira":
+        return
+    if full and path == "issues.jsonl":
+        key = str(row.get("id") or row.get("key"))
+        fields = row.get("fields") or {}
+        for field in ("comment", "worklog"):
+            group = fields.get(field)
+            if isinstance(group, dict):
+                for item in group.get(field + "s") or ():
+                    if item.get("id") is not None:
+                        yield (field, key, str(item["id"])), item
+    elif path == "development/pull-requests.jsonl":
+        for field in ("comments", "reviews", "review_comments", "discussions"):
+            for entry in row.get(field, ()):
+                yield (field, row["url"], str(entry["id"])), entry
+                if field == "discussions":
+                    for note in entry["notes"]:
+                        yield ("note", row["url"], str(note["id"])), note
+
+
+def _identities(service, path, row, full, inventory, replacing, legacy_edits):
     """Yield stable IDs and distinguish a saved revision body from metadata alone."""
     root, _, leaf = path.removesuffix(".jsonl").rpartition("/")
     key = row.get("id") or row.get("key")
+    if service == "youtrack" and leaf == "workItems":
+        if key is not None:
+            yield "work item", root, str(key)
+        return
     if not root and leaf != "calls":
         if key is not None:
             yield leaf.removeprefix("archived-").partition("-")[0], str(key)
         if service != "jira" or leaf != "issues" or not full:
             return
-        fields = row.get("fields") or {}
-        for field, collection in (("comment", "comments"), ("worklog", "worklogs")):
-            group = fields.get(field)
-            if isinstance(group, dict):
-                for item in group.get(collection) or ():
-                    if item.get("id") is not None:
-                        yield field, str(key), str(item["id"])
         # Older archives included the changelog on the issue itself.
     if service == "jira":
         if path == "development/pull-requests.jsonl":
@@ -370,12 +626,6 @@ def identities(service, path, row, full, *, inventory=None, replacing=True, lega
             yield "pull request", url
             for issue in row["issues"]:
                 yield "linked issue", url, issue
-            for field in ("comments", "reviews", "review_comments", "discussions"):
-                for entry in row.get(field, ()):
-                    yield field, url, str(entry["id"])
-                    if field == "discussions":
-                        for note in entry["notes"]:
-                            yield "note", url, str(note["id"])
             if (row.get("diff") or {}).get("status") == "saved":
                 yield "complete diff", url
             if not row.get("gaps"):
@@ -407,6 +657,10 @@ def identities(service, path, row, full, *, inventory=None, replacing=True, lega
                     yield "participant", post, user
             for group in ("recordings", "transcriptions", "captions"):
                 for item in row.get(group) or ():
+                    if group == "recordings" and item.get("job_id") and item.get("transcription_id"):
+                        yield "call link", post, item["job_id"], item["transcription_id"]
+                    if group == "transcriptions" and item.get("job_id") and item.get("recording_id"):
+                        yield "call link", post, item["recording_id"], item["job_id"]
                     for field in ("job_id", "file_id"):
                         if item.get(field):
                             yield group, field, item[field]
@@ -417,6 +671,9 @@ def identities(service, path, row, full, *, inventory=None, replacing=True, lega
     elif service == "youtrack":
         yield "comment", root, key
     elif service == "confluence":
+        if leaf == "detail":
+            yield "page detail", root
+            return
         if root.startswith("databases/") and leaf in ("fields", "views", "entries"):
             if key is not None:
                 yield "database", root, leaf, str(key)
@@ -456,9 +713,10 @@ def identities(service, path, row, full, *, inventory=None, replacing=True, lega
         if leaf == "document":
             if replacing and isinstance(row.get("document"), dict):
                 version = row.get("version")
+                if isinstance(version, str) and version.strip():
+                    yield "versioned document", root
                 yield "current version", root, version
-                for _, owner, version, field, digest in _geometry(root, version, row["document"]):
-                    yield "current geometry", owner, version, field, digest
+                yield from _geometry(root, version, row["document"], "current geometry")
         elif leaf == "versions":
             yield "version", root, row["id"]
         elif root.count("/") == 2 and root.endswith("/versions"):
@@ -697,7 +955,7 @@ class FailedSections:
             path = path.rsplit("/", 1)[-1]
         return path if path in self.members else None
 
-    def identities(self, member, row):
+    def identities(self, member, row, *, candidate=False):
         def watched(key):
             return self.fields.get(json.dumps([member, key]), ())
 
@@ -736,6 +994,11 @@ class FailedSections:
                     value = value.get(part) if isinstance(value, dict) else None
                 if _filled(value):
                     yield _partial_detail(("section", key, field), value)
+                elif candidate and self.service == "confluence" and field == "detail":
+                    # A failed detail read may still leave the exact same object
+                    # in the current listing. A match on text alone isn't enough.
+                    for listed in row.get("listings") or ():
+                        yield _partial_detail(("section", key, field), listed)
 
 
 def protect_refresh(output, new, service, checkpoint, *, retained=None, full=True, report=None, sections=None,
@@ -763,7 +1026,8 @@ def protect_refresh(output, new, service, checkpoint, *, retained=None, full=Tru
                     continue
                 # Combined files have per-record protection below. A missing
                 # profile, for instance, need not invalidate a whole directory.
-                if path in ("users.jsonl", "channels.jsonl") or tracked(service, path):
+                if path in ("users.jsonl", "channels.jsonl") or (
+                        tracked(service, path) and not path.endswith("workItems.jsonl")):
                     continue
                 fail(f"Incomplete previously saved collection: {path} ({gap['reason']})")
             collections = _COLLECTIONS.get(service)
@@ -779,7 +1043,9 @@ def protect_refresh(output, new, service, checkpoint, *, retained=None, full=Tru
                     if member is None or (not member.file_size and not moved_cards):
                         fail(f"Previously populated collection is now empty: {path}")
                 group = sections.group(path) if sections else None
-                protected = tracked(service, path)
+                # Check duplicates in today's reactions but allow users to remove yesterday's.
+                protected = tracked(service, path) and not (
+                    service == "mattermost" and path.endswith("/reactions.jsonl"))
                 if retained is not None and (protected or group):
                     activity = activities and activities.matches(path)
                     legacy_edits = Counter() if path.endswith("/edit_history.jsonl") else None
@@ -799,13 +1065,14 @@ def protect_refresh(output, new, service, checkpoint, *, retained=None, full=Tru
                             if activity:
                                 activities.check_previous(path, row, fail)
                                 continue
-                            for identity in identities(service, path, row, full, legacy_edits=legacy_edits):
+                            for identity, record in checked_records(service, path, row, full, legacy_edits=legacy_edits):
                                 key = json.dumps(identity)
                                 if key not in retained:
-                                    if NO_COMMENT_TEXT + key in retained:
-                                        if not comment_text(service, row) or row.get("deleted") is True:
-                                            continue
-                                        fail(f"Missing previously saved comment text in {path}: {identity[-1]}")
+                                    if retained.check_content(key, identity, record if record is not None else row, path, fail):
+                                        continue
+                                    if identity[0] == "work item":
+                                        # A successful listing can confirm deletion. Failed reads are checked above.
+                                        continue
                                     if identity[0] == "call asset":
                                         if corrected_calls is None:
                                             corrected_calls = _corrected_call_assets(old, new)
@@ -823,18 +1090,19 @@ def protect_refresh(output, new, service, checkpoint, *, retained=None, full=Tru
                                         continue
                                     if identity[0] == "current geometry":
                                         key = identity[1].split("/")[1]
-                                        if identity[3] != "nodes/text" and (report or {}).get("groups", {}).get(key, {}).get("geometry_unavailable"):
+                                        if identity[3] in _PATHS and (report or {}).get("groups", {}).get(key, {}).get("geometry_unavailable"):
                                             fail(f"Missing current vector geometry for {key}")
                                         version = ("current version", *identity[1:3])
                                         if json.dumps(version) not in retained:
                                             continue  # An edited design can legitimately have different paths.
+                                    if identity[0] in ("geometry", "current geometry"):
+                                        if identity[3] == "appearance" and _keeps_visuals(new, identity, row):
+                                            continue
                                         fail(f"Changed or missing {identity[3]} for {identity[1]} version {identity[2]}")
                                     if identity[0] == "issue detail":
                                         value = _jira_sections(row)[identity[2]]
                                         if json.dumps(_partial_detail(identity, value)) in retained:
                                             continue
-                                    if identity[0] == "geometry":
-                                        fail(f"Changed or missing {identity[3]} for {identity[1]} version {identity[2]}")
                                     fail(f"Missing previously saved record in {path}: {identity}")
                             del row, line
             saved = IdSet()

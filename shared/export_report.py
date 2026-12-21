@@ -196,9 +196,15 @@ class Gaps(Records):
                     self.add(f"channels/{key}", state if state != "read" else recheck, critical=True)
                 if group.get("deleted_posts_access_error"):
                     self.add(f"channels/{key}/deleted", group["deleted_posts_access_error"])
+                if group.get("missing_message_text"):
+                    self.add(f"channels/{group.get('directory', key)}/posts.jsonl#message", "Missing message text",
+                             count=group["missing_message_text"])
                 if group.get("unmatched_call_assets"):
                     self.add(f"channels/{key}/calls", "Missing parent call for recording or transcript",
                              count=group["unmatched_call_assets"])
+                if group.get("missing_call_times"):
+                    self.add(f"calls.jsonl#{key}", "Missing or inconsistent call timestamps",
+                             count=group["missing_call_times"])
         for key, entries in report.get("unavailable", {}).items():
             for e in entries:
                 self.add(f"issues/{key}/{e['resource']}", e.get("note") or str(e["status"]), **e)
