@@ -1,8 +1,8 @@
 """Compact cross-service indexes populated while records are available."""
-import json
 from threading import RLock
 
 from .export_index import Index
+from .json_stream import json_line
 
 
 class Catalogs:
@@ -92,7 +92,7 @@ class Catalogs:
                     path = item.get("archive_path")
                     if path:
                         item["size"] = archive.getinfo(path).file_size
-                    out.write((json.dumps(item, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
+                    out.write(json_line(item).encode())
         write_rows("users.jsonl", self.users)
         if "files.jsonl" not in archive.NameToInfo and report["mode"] == "full":
             write_rows("files.jsonl", self.files)

@@ -21,6 +21,7 @@ import zlib
 import struct
 from contextvars import ContextVar
 from urllib.parse import urlsplit
+from weakref import WeakValueDictionary
 from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED, ZIP_STORED
 
 from .http_support import PackedJSON, _SIGNED_LINK, unpack_json
@@ -72,13 +73,8 @@ def scoped(variable, value):
 @contextmanager
 def archive_only(enabled=True, *, asset=None):
     """The consumer only needs the size until packing, never the staged bytes."""
-    token = _archive_only.set(enabled)
-    identity = _asset.set(asset)
-    try:
+    with scoped(_archive_only, enabled), scoped(_asset, asset):
         yield
-    finally:
-        _asset.reset(identity)
-        _archive_only.reset(token)
 
 
 class RetryPrior(Exception):
@@ -93,6 +89,22 @@ def validate_prefix(check):
 def validate_download(check):
     """Check service-specific content before committing a shared download."""
     return scoped(_validation, check)
+
+
+def checked_download(fetch, target, validate):
+    """Validate before caching, or here when an alternate client writes the file directly."""
+    checked = False
+
+    def check(path, size):
+        nonlocal checked
+        validate(path, size)
+        checked = True
+
+    with validate_download(check):
+        size = fetch(target)
+    if not checked:
+        validate(target, size)
+    return size
 
 
 def _index_prior(archive):
@@ -210,13 +222,11 @@ def retry_export(client, operation):
                 raise
             checkpoint.stream_prior = False
             print("Previous file failed validation. Retrying with staged downloads.", file=sys.stderr)
-            checkpoint.replay()
         except RetryPages:
             if not checkpoint.retry_pages:
                 raise
             checkpoint.retry_pages = False
             print("Invalid pagination. Reading affected pages again.", file=sys.stderr)
-            checkpoint.replay()
         except RetryGaps as exc:
             if type(exc) in checkpoint.retried:
                 raise
@@ -224,7 +234,7 @@ def retry_export(client, operation):
             label = "missing revisions" if isinstance(exc, RetryHistory) else "temporary gaps"
             print(f"Retrying {label} using completed reads.", file=sys.stderr)
             checkpoint.retrying = True
-            checkpoint.replay()
+        checkpoint.replay()
         client.progress.phase("retrying reads")
 
 
@@ -505,7 +515,7 @@ class Checkpoint:
         self.progress = progress
         self.lock = Lock()
         self.thread = local()
-        self.active_files = {}
+        self.active_files = WeakValueDictionary()
         self.object_tags = Index()
         self.hits = self.resumed_bytes = 0
         self.saved = 0
@@ -667,21 +677,10 @@ class Checkpoint:
                 self.db.execute("INSERT OR REPLACE INTO volatile VALUES (?,?)", (key, data))
         return result
 
-    @contextmanager
     def file_lock(self, key):
+        # Holders and waiters keep the lock alive; finished downloads leave no entry.
         with self.lock:
-            lock, refs = self.active_files.get(key, (Lock(), 0))
-            self.active_files[key] = (lock, refs + 1)
-        try:
-            with lock:
-                yield
-        finally:
-            with self.lock:
-                _, refs = self.active_files[key]
-                if refs == 1:
-                    del self.active_files[key]
-                else:
-                    self.active_files[key] = (lock, refs - 1)
+            return self.active_files.setdefault(key, Lock())
 
     def file_row(self, key):
         with self.lock:
@@ -747,18 +746,19 @@ class Checkpoint:
                 data = b"DEX1" + bytes.fromhex(key) + tag.encode("ascii")
                 info.extra += struct.pack("<HH", 0xDAE1, len(data)) + data
 
+    def _staged(self, local):
+        # A previously packed file may have freed this inode for an unrelated download.
+        row = self.db.execute("SELECT key,source,etag FROM staged JOIN files USING(key) WHERE inode=?",
+                              (str(local.stat().st_ino),)).fetchone()
+        if row:
+            cached = self.path / row[0]
+            if cached.exists() and cached.samefile(local):
+                return row
+
     def validator(self, local):
         with self.lock:
-            row = self.db.execute("SELECT key,source,etag FROM staged JOIN files USING(key) WHERE inode=?",
-                                  (str(local.stat().st_ino),)).fetchone()
-            if not row:
-                return b""
-            key, source, tag = row
-            # A previously packed file may have freed this inode for an unrelated download.
-            cached = self.path / key
-            if not cached.exists() or not cached.samefile(local):
-                return b""
-        return self.extra(key, source, tag)
+            row = self._staged(local)
+        return self.extra(*row) if row else b""
 
     def extra(self, key, source, tag):
         if not source or not tag or len(tag) > 1024 or not _STRONG_ETAG.fullmatch(tag):
@@ -771,19 +771,16 @@ class Checkpoint:
         if local.stat().st_size < _SYNC_BYTES:
             return
         with self.lock:
-            row = self.db.execute("SELECT key FROM staged WHERE inode=?", (str(local.stat().st_ino),)).fetchone()
+            row = self._staged(local)
             if not row:
                 return
-            key, = row
-            cached = self.path / key
-            if not cached.exists() or not cached.samefile(local):
-                return
+            key = row[0]
             archive.fp.flush()
             if not self.packed.exists():
                 os.link(archive.filename, self.packed)
             self.db.execute("INSERT OR REPLACE INTO packed VALUES (?,?)", (key, offset))
             self.db.commit()
-            cached.unlink()
+            (self.path / key).unlink()
 
     def _recover_packed(self):
         # A previous attempt can stop before the ZIP central directory is written.

@@ -14,7 +14,7 @@ from urllib.parse import quote, unquote, urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from shared.export_guard import missing_comment_text
 from shared.export_index import EncodedRow, GroupedRows, IdSet, Index
-from shared.export_run import ItemProgress, checked_pages, downloaded, history_reads, validate_download
+from shared.export_run import ItemProgress, checked_pages, downloaded, history_reads, checked_download
 from shared.export_support import WorkPool
 from shared.http_support import TruncatedJSON, _SIGNED_LINK
 from shared.service_export import ApiError, InvalidDownload, discovery_request, field_recovery, read_object, run_cli, segment
@@ -583,16 +583,13 @@ class Export:
         def fetch(target):
             download = self.api.external_download if external else self.api.download
             try:
-                with validate_download(validate):
-                    count = download(source, target)
+                return checked_download(lambda dest: download(source, dest), target, validate)
             except (ConnectionError, TimeoutError, IncompleteRead) as exc:
                 raise InvalidDownload(f"Interrupted attachment: {type(exc).__name__}") from exc
             except InvalidDownload:
                 raise
             except ValueError as exc:
                 raise InvalidDownload(f"Invalid attachment response at {prefix}") from exc
-            validate(target, count)
-            return count
 
         member = prefix + "/" + segment(record.get("name") or "attachment")
         if attempted is not None:

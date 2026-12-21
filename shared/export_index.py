@@ -6,6 +6,11 @@ import sqlite3
 from threading import RLock
 from typing import NamedTuple
 
+from .json_stream import encode_record
+
+
+_MISSING = object()
+
 
 class Index(MutableMapping):
     """Values are snapshots; assign again after mutating a record."""
@@ -64,12 +69,15 @@ class Index(MutableMapping):
     def __len__(self):
         return len(self.small) if self.db is None else self.size
 
-    def insert(self, key, value):
-        """Store only new keys without a separate lookup in the common case."""
+    def insert(self, key, value, *, overwrite=False):
+        """Store a snapshot; return whether this was a new key."""
         with self.lock:
             if self.db is None:
                 before = len(self.small)
-                self.small.setdefault(key, value)
+                if overwrite:
+                    self.small[key] = value
+                else:
+                    self.small.setdefault(key, value)
                 added = len(self.small) != before
                 if len(self.small) > self.limit:
                     self._spill()
@@ -77,20 +85,12 @@ class Index(MutableMapping):
             data = "jnull" if value is None else self._encode(value)
             added = self.db.execute("INSERT OR IGNORE INTO entries VALUES (?,?)", (key, data)).rowcount
             self.size += added
+            if not added and overwrite:
+                self.db.execute("UPDATE entries SET value=? WHERE key=?", (data, key))
             return bool(added)
 
     def __setitem__(self, key, value):
-        with self.lock:
-            if self.db is None:
-                self.small[key] = value
-                if len(self.small) > self.limit:
-                    self._spill()
-                return
-            data = self._encode(value)
-            if self.db.execute("INSERT OR IGNORE INTO entries VALUES (?,?)", (key, data)).rowcount:
-                self.size += 1
-            else:
-                self.db.execute("UPDATE entries SET value=? WHERE key=?", (data, key))
+        self.insert(key, value, overwrite=True)
 
     def __contains__(self, key):
         with self.lock:
@@ -107,14 +107,17 @@ class Index(MutableMapping):
                 return self._decode(row[0])
             raise KeyError(key)
 
-    def __delitem__(self, key):
+    def discard(self, key):
         with self.lock:
             if self.db is None:
-                del self.small[key]
-            elif self.db.execute("DELETE FROM entries WHERE key=?", (key,)).rowcount:
-                self.size -= 1
-            else:
-                raise KeyError(key)
+                return self.small.pop(key, _MISSING) is not _MISSING
+            removed = self.db.execute("DELETE FROM entries WHERE key=?", (key,)).rowcount
+            self.size -= removed
+            return bool(removed)
+
+    def __delitem__(self, key):
+        if not self.discard(key):
+            raise KeyError(key)
 
     def items(self, *, ordered=False):
         # Iterate only after the workers have joined.
@@ -156,17 +159,6 @@ class IdSet(Index):
                 self.size += self.db.executemany("INSERT OR IGNORE INTO entries VALUES (?, 'jnull')",
                                                 ((key,) for key in keys)).rowcount
 
-    def discard(self, key):
-        with self.lock:
-            if self.db is None:
-                return self.small.pop(key, False) is None
-            removed = self.db.execute("DELETE FROM entries WHERE key=?", (key,)).rowcount
-            self.size -= removed
-            return bool(removed)
-
-    def remove(self, key):
-        del self[key]
-
     def issuperset(self, keys):
         return all(key in self for key in keys)
 
@@ -207,7 +199,7 @@ class GroupedRows:
                 old = self.db.execute("SELECT data FROM records WHERE bucket=? AND id=?", (bucket, key)).fetchone()
                 if old:
                     row = merge(json.loads(old[0]), row)
-            data = json.dumps(row, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            data = encode_record(row)
             self.db.execute("INSERT INTO records(rowid,bucket,id,data) VALUES (?,?,?,?) "
                             "ON CONFLICT(bucket,id) DO UPDATE SET data=excluded.data", (position, bucket, key, data))
 

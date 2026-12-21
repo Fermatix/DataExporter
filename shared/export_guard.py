@@ -544,12 +544,30 @@ def _content(service, identity, row):
 
 class RetainedIds(IdSet):
     """Keep extra state only for omissions and versioned Confluence bodies."""
-    def __init__(self, service):
+    def __init__(self, service, report):
         super().__init__()
         self.service = service
         self.details = Index()
+        self.report = report
+        self.sections = FailedSections(service, report)
+        self.batch = []
+        self.corrected_calls = None
+        self.assets = IdSet()
 
-    def remember(self, batch, key, identity, row):
+    def flush(self):
+        self.add_many(self.batch)
+        self.batch.clear()
+
+    def _queue(self, key):
+        self.batch.append(key)
+        if len(self.batch) >= 1024:
+            self.flush()
+
+    def capture_section(self, group, row):
+        for identity in self.sections.identities(group, row, candidate=True):
+            self._queue(json.dumps(identity))
+
+    def remember(self, key, identity, row):
         if self.service == "mattermost" and identity[0] == "reaction":
             return  # Only the per-channel duplicate check needs these IDs.
         checks = {field: (state, revision) for field, state, revision in _content(self.service, identity, row)
@@ -557,7 +575,7 @@ class RetainedIds(IdSet):
         if checks:
             self.details[key] = checks
         else:
-            batch.append(key)
+            self._queue(key)
 
     def check_content(self, key, identity, row, path, fail):
         checks = self.details.get(key)
@@ -581,15 +599,139 @@ class RetainedIds(IdSet):
             fail(f"Missing previously saved {field} in {path}: {label}")
         return True
 
+    def check_member(self, old, new, info, path, activities, fail):
+        group = self.sections.group(path)
+        # Reactions may disappear when a user removes them.
+        protected = tracked(self.service, path) and not (
+            self.service == "mattermost" and path.endswith("/reactions.jsonl"))
+        if not (protected or group):
+            return
+        activity = activities and activities.matches(path)
+        legacy_edits = Counter() if path.endswith("/edit_history.jsonl") else None
+        with old.open(info) as stream:
+            for line in stream:
+                row = json.loads(line)
+                if group:
+                    self.check_section(group, row, path, fail)
+                if protected:
+                    if activity:
+                        activities.check_previous(path, row, fail)
+                    else:
+                        self.check_row(old, new, path, row, legacy_edits, fail)
+                del row, line
+
+    def check_section(self, group, row, path, fail):
+        for identity in self.sections.identities(group, row):
+            if json.dumps(identity) not in self:
+                kind, *parts = identity
+                if kind in ("reaction", "section"):
+                    parts.pop()  # Internal digest, not a record ID.
+                detail = " / ".join(str(p) for p in parts if p is not None and p != path)
+                fail(f"Incomplete previously saved {kind} in {path}: {detail}")
+
+    def check_row(self, old, new, path, row, legacy_edits, fail):
+        full = self.report["mode"] == "full"
+        for identity, record in checked_records(self.service, path, row, full, legacy_edits=legacy_edits):
+            key = json.dumps(identity)
+            if key in self or self.check_content(key, identity, record, path, fail):
+                continue
+            kind = identity[0]
+            if kind in ("work item", "current version"):
+                continue  # Work items can be deleted and the current design can change.
+            if kind == "call asset":
+                if self.corrected_calls is None:
+                    self.corrected_calls = _corrected_call_assets(old, new)
+                _, post, group, field, value = identity
+                if any(item.get(field) == value and
+                       json.dumps([post, group, field, value, item.get("post_id")]) in self.corrected_calls
+                       for item in row[group]):
+                    continue
+            if kind == "changelog" and len(identity) > 3:
+                fail(f"Changed or missing changelog items in {path} for issue {identity[1]}, "
+                     f"event {identity[2]}")
+            if self.service == "confluence" and len(identity) > 3 and identity[3] == "body":
+                fail(f"Changed or missing revision body in {path}: {identity[:3]}")
+            if kind == "current geometry":
+                key = identity[1].split("/")[1]
+                if identity[3] in _PATHS and self.report.get("groups", {}).get(key, {}).get("geometry_unavailable"):
+                    fail(f"Missing current vector geometry for {key}")
+                version = ("current version", *identity[1:3])
+                if json.dumps(version) not in self:
+                    continue  # An edited design can legitimately have different paths.
+            if kind in ("geometry", "current geometry"):
+                if identity[3] == "appearance" and _keeps_visuals(new, identity, row):
+                    continue
+                fail(f"Changed or missing {identity[3]} for {identity[1]} version {identity[2]}")
+            if kind == "issue detail":
+                value = _jira_sections(row)[identity[2]]
+                if json.dumps(_partial_detail(identity, value)) in self:
+                    continue
+            fail(f"Missing previously saved record in {path}: {identity}")
+
 
 def checked_records(service, path, row, full, *, inventory=None, replacing=True, legacy_edits=None):
-    """Keep nested records next to their IDs. None uses the parent without pinning large designs."""
-    for identity in _identities(service, path, row, full, inventory, replacing, legacy_edits):
-        yield identity, None
-    if service != "jira":
+    """Pair each stable ID with its record, including nested Jira records."""
+    root, _, leaf = path.removesuffix(".jsonl").rpartition("/")
+    key = row.get("id") or row.get("key")
+    if service == "youtrack" and leaf == "workItems":
+        if key is not None:
+            yield ("work item", root, str(key)), row
         return
-    if full and path == "issues.jsonl":
-        key = str(row.get("id") or row.get("key"))
+    if not root and leaf != "calls":
+        if key is not None:
+            yield (leaf.removeprefix("archived-").partition("-")[0], str(key)), row
+        if service != "jira" or leaf != "issues" or not full:
+            return
+
+    if service == "jira":
+        yield from _jira_records(path, leaf, row, key, inventory, replacing)
+        return
+    if service == "mattermost":
+        identities = _mattermost_ids(root, leaf, row, legacy_edits)
+    elif service == "confluence":
+        identities = _confluence_ids(root, leaf, row, key, replacing)
+    elif service == "figma":
+        identities = _figma_ids(root, leaf, row, key, replacing)
+    elif service == "trello":
+        yield ("cards" if leaf == "cards" else root.partition("/")[0] + " action", key), row
+        return
+    else:  # YouTrack activity streams are handled by ActivityChecks.
+        yield ("comment", root, key), row
+        return
+    for identity in identities:
+        yield identity, row
+
+
+def _jira_records(path, leaf, row, key, inventory, replacing):
+    if path == "development/pull-requests.jsonl":
+        url = row["url"]
+        yield ("pull request", url), row
+        for issue in row["issues"]:
+            yield ("linked issue", url, issue), row
+        if (row.get("diff") or {}).get("status") == "saved":
+            yield ("complete diff", url), row
+        if not row.get("gaps"):
+            yield ("complete review", url), row
+        for field in ("comments", "reviews", "review_comments", "discussions"):
+            for entry in row.get(field, ()):
+                yield (field, url, str(entry["id"])), entry
+                if field == "discussions":
+                    for note in entry["notes"]:
+                        yield ("note", url, str(note["id"])), note
+        return
+    if leaf == "issue-details":
+        if replacing:
+            for identity in _jira_details(path, row, inventory):
+                yield identity, row
+        return
+    # Older archives included the changelog on the issue itself.
+    key = str(key)
+    for item in (row.get("changelog") or {}).get("histories") or ():
+        identity = ("changelog", key, str(item["id"]))
+        yield identity, row
+        if replacing and item.get("items"):
+            yield _partial_detail((*identity, "items"), item["items"]), row
+    if path == "issues.jsonl":
         fields = row.get("fields") or {}
         for field in ("comment", "worklog"):
             group = fields.get(field)
@@ -597,143 +739,101 @@ def checked_records(service, path, row, full, *, inventory=None, replacing=True,
                 for item in group.get(field + "s") or ():
                     if item.get("id") is not None:
                         yield (field, key, str(item["id"])), item
-    elif path == "development/pull-requests.jsonl":
-        for field in ("comments", "reviews", "review_comments", "discussions"):
-            for entry in row.get(field, ()):
-                yield (field, row["url"], str(entry["id"])), entry
-                if field == "discussions":
-                    for note in entry["notes"]:
-                        yield ("note", row["url"], str(note["id"])), note
 
 
-def _identities(service, path, row, full, inventory, replacing, legacy_edits):
-    """Yield stable IDs and distinguish a saved revision body from metadata alone."""
-    root, _, leaf = path.removesuffix(".jsonl").rpartition("/")
-    key = row.get("id") or row.get("key")
-    if service == "youtrack" and leaf == "workItems":
-        if key is not None:
-            yield "work item", root, str(key)
+def _mattermost_ids(root, leaf, row, legacy_edits):
+    post = row.get("post_id")
+    if leaf == "edit_history":
+        original = row.get("original_id") or root.split("/")[-1].removeprefix("id-")
+        yield from _edit_ids(original, (row,), legacy_edits if legacy_edits is not None else Counter())
+    elif leaf == "history":
+        yield from _edit_ids(post, row["edit_history"], Counter())
+    elif leaf == "reactions":
+        yield "reaction", post, row.get("user_id"), row.get("emoji_name")
+    elif leaf == "calls":
+        if not row.get("unmatched"):
+            yield "call", post
+            for user in row.get("participants") or ():
+                yield "participant", post, user
+        for group in ("recordings", "transcriptions", "captions"):
+            for item in row.get(group) or ():
+                if group == "recordings" and item.get("job_id") and item.get("transcription_id"):
+                    yield "call link", post, item["job_id"], item["transcription_id"]
+                if group == "transcriptions" and item.get("job_id") and item.get("recording_id"):
+                    yield "call link", post, item["recording_id"], item["job_id"]
+                for field in ("job_id", "file_id"):
+                    if item.get(field):
+                        yield group, field, item[field]
+                        if not row.get("unmatched"):
+                            yield "call asset", post, group, field, item[field]
+
+
+def _confluence_ids(root, leaf, row, key, replacing):
+    if leaf == "detail":
+        yield "page detail", root
         return
-    if not root and leaf != "calls":
+    if root.startswith("databases/") and leaf in ("fields", "views", "entries"):
         if key is not None:
-            yield leaf.removeprefix("archived-").partition("-")[0], str(key)
-        if service != "jira" or leaf != "issues" or not full:
+            yield "database", root, leaf, str(key)
+        return
+    if leaf in ("versions", "content"):
+        # v2 split revision bodies into separate members.
+        owner = root.partition("/versions/")[0]
+        kind, target = owner.split("/")
+        version = row if leaf == "versions" else row["version"]
+        if version.get("status") == "draft" or row.get("status") == "draft":
             return
-        # Older archives included the changelog on the issue itself.
-    if service == "jira":
-        if path == "development/pull-requests.jsonl":
-            url = row["url"]
-            yield "pull request", url
-            for issue in row["issues"]:
-                yield "linked issue", url, issue
-            if (row.get("diff") or {}).get("status") == "saved":
-                yield "complete diff", url
-            if not row.get("gaps"):
-                yield "complete review", url
+        row = {"version": version, "content": row if leaf == "content" else None}
+        leaf = "history"
+        root = owner
+        if kind in ("inline-comments", "footer-comments"):
+            row.update(comment_type=kind, comment_id=target)
+            leaf = "comments-history"
+    if leaf == "history":
+        identity = ("version", root, row["version"]["number"])
+        entity = row.get("content") or row["version"].get("custom") or {}
+    else:
+        comment = (row["comment_type"], str(row["comment_id"]))
+        if leaf == "comments":
+            yield comment
             return
-        if leaf == "issue-details":
+        identity = (*comment, row["version"]["number"])
+        entity = row.get("content") or row["version"].get("comment") or {}
+    yield identity
+    for fmt, body in (entity.get("body") or {}).items():
+        if isinstance(body, dict) and isinstance(body.get("value"), str):
             if replacing:
-                yield from _jira_details(path, row, inventory)
-            return
-        for item in (row.get("changelog") or {}).get("histories") or ():
-            identity = ("changelog", str(key), str(item["id"]))
-            yield identity
-            if replacing and item.get("items"):
-                # The search preview may retain an ID but omit its actual changes.
-                yield _partial_detail((*identity, "items"), item["items"])
-    elif service == "mattermost":
-        post = row.get("post_id")
-        if leaf == "edit_history":
-            original = row.get("original_id") or root.split("/")[-1].removeprefix("id-")
-            yield from _edit_ids(original, (row,), legacy_edits if legacy_edits is not None else Counter())
-        elif leaf == "history":
-            yield from _edit_ids(post, row["edit_history"], Counter())
-        elif leaf == "reactions":
-            yield "reaction", post, row.get("user_id"), row.get("emoji_name")
-        elif leaf == "calls":
-            if not row.get("unmatched"):
-                yield "call", post
-                for user in row.get("participants") or ():
-                    yield "participant", post, user
-            for group in ("recordings", "transcriptions", "captions"):
-                for item in row.get(group) or ():
-                    if group == "recordings" and item.get("job_id") and item.get("transcription_id"):
-                        yield "call link", post, item["job_id"], item["transcription_id"]
-                    if group == "transcriptions" and item.get("job_id") and item.get("recording_id"):
-                        yield "call link", post, item["recording_id"], item["job_id"]
-                    for field in ("job_id", "file_id"):
-                        if item.get(field):
-                            yield group, field, item[field]
-                            if not row.get("unmatched"):
-                                yield "call asset", post, group, field, item[field]
-    elif service == "trello":
-        yield ("cards" if leaf == "cards" else root.split("/")[0] + " action"), key
-    elif service == "youtrack":
+                yield (*identity, "body", fmt, hashlib.sha256(body["value"].encode()).hexdigest())
+            else:
+                yield (*identity, "body")
+                break
+
+
+def _figma_ids(root, leaf, row, key, replacing):
+    if leaf == "document":
+        if replacing and isinstance(row.get("document"), dict):
+            version = row.get("version")
+            if isinstance(version, str) and version.strip():
+                yield "versioned document", root
+            yield "current version", root, version
+            yield from _geometry(root, version, row["document"], "current geometry")
+    elif leaf == "versions":
+        yield "version", root, row["id"]
+    elif root.count("/") == 2 and root.endswith("/versions"):
+        yield "document", root.removesuffix("/versions"), row["version"]
+        if replacing and isinstance(row.get("document"), dict):
+            yield from _geometry(root.removesuffix("/versions"), row["version"], row["document"])
+    elif leaf == "history":
+        version = row["version"]["id"]
+        yield "version", root, version
+        if isinstance((row.get("file") or {}).get("document"), dict):
+            yield "document", root, version
+            if replacing:
+                yield from _geometry(root, version, row["file"]["document"])
+    elif leaf == "comments":
         yield "comment", root, key
-    elif service == "confluence":
-        if leaf == "detail":
-            yield "page detail", root
-            return
-        if root.startswith("databases/") and leaf in ("fields", "views", "entries"):
-            if key is not None:
-                yield "database", root, leaf, str(key)
-            return
-        if leaf in ("versions", "content"):
-            # v2 split revision bodies into separate members.
-            owner = root.partition("/versions/")[0]
-            kind, target = owner.split("/")
-            version = row if leaf == "versions" else row["version"]
-            if version.get("status") == "draft" or row.get("status") == "draft":
-                return
-            row = {"version": version, "content": row if leaf == "content" else None}
-            leaf = "history"
-            root = owner
-            if kind in ("inline-comments", "footer-comments"):
-                row.update(comment_type=kind, comment_id=target)
-                leaf = "comments-history"
-        if leaf == "history":
-            identity = ("version", root, row["version"]["number"])
-            entity = row.get("content") or row["version"].get("custom") or {}
-        else:
-            comment = (row["comment_type"], str(row["comment_id"]))
-            if leaf == "comments":
-                yield comment
-                return
-            identity = (*comment, row["version"]["number"])
-            entity = row.get("content") or row["version"].get("comment") or {}
-        yield identity
-        for fmt, body in (entity.get("body") or {}).items():
-            if isinstance(body, dict) and isinstance(body.get("value"), str):
-                if replacing:
-                    yield (*identity, "body", fmt, hashlib.sha256(body["value"].encode()).hexdigest())
-                else:
-                    yield (*identity, "body")
-                    break
-    elif service == "figma":
-        if leaf == "document":
-            if replacing and isinstance(row.get("document"), dict):
-                version = row.get("version")
-                if isinstance(version, str) and version.strip():
-                    yield "versioned document", root
-                yield "current version", root, version
-                yield from _geometry(root, version, row["document"], "current geometry")
-        elif leaf == "versions":
-            yield "version", root, row["id"]
-        elif root.count("/") == 2 and root.endswith("/versions"):
-            yield "document", root.removesuffix("/versions"), row["version"]
-            if replacing and isinstance(row.get("document"), dict):
-                yield from _geometry(root.removesuffix("/versions"), row["version"], row["document"])
-        elif leaf == "history":
-            version = row["version"]["id"]
-            yield "version", root, version
-            if isinstance((row.get("file") or {}).get("document"), dict):
-                yield "document", root, version
-                if replacing:
-                    yield from _geometry(root, version, row["file"]["document"])
-        elif leaf == "comments":
-            yield "comment", root, key
-        else:
-            yield ("file" if leaf == "files" else "folder"), key
+    else:
+        yield ("file" if leaf == "files" else "folder"), key
 
 
 def _current_name(service, path):
@@ -1001,8 +1101,44 @@ class FailedSections:
                         yield _partial_detail(("section", key, field), listed)
 
 
-def protect_refresh(output, new, service, checkpoint, *, retained=None, full=True, report=None, sections=None,
-                    activities=None):
+def _check_gaps(old, new, service, gaps, fail):
+    # Compare failed reads against actual previously saved data. A
+    # successful empty response, or a gap that was already empty, is OK.
+    for gap in gaps:
+        path = gap["path"]
+        if path not in old.NameToInfo or not path.endswith((".json", ".jsonl")):
+            continue
+        prior = old.getinfo(path)
+        current = new.NameToInfo.get(path)
+        if not prior.file_size or (current and (prior.file_size, prior.CRC) == (current.file_size, current.CRC)):
+            continue
+        # Combined files have per-record protection below. A missing
+        # profile, for instance, need not invalidate a whole directory.
+        if path in ("users.jsonl", "channels.jsonl") or (
+                tracked(service, path) and not path.endswith("workItems.jsonl")):
+            continue
+        fail(f"Incomplete previously saved collection: {path} ({gap['reason']})")
+
+
+def _check_files(old, new, service, saved, fail):
+    if saved is None:  # Standalone layout check without a preceding verification.
+        saved = IdSet()
+        for path in new.NameToInfo:
+            if key := binary_key(service, path):
+                saved.add(key)
+    personal = _personal_only(old) if service == "mattermost" else None
+    missing = IdSet()
+    for path in old.NameToInfo:
+        if (key := binary_key(service, path)) and key not in saved and not _retired(service, path, personal):
+            if service == "confluence" and "/embedded/" in path:
+                missing.add(path)
+                continue
+            fail(f"Missing previously saved file: {path}")
+    if missing and (path := _lost_image(old, new, missing)):
+        fail(f"Missing previously saved file: {path}")
+
+
+def protect_refresh(output, new, service, checkpoint, *, retained=None, activities=None):
     if not output.is_file() or service not in _PRIMARY:
         return
     primary = re.compile("|".join(re.escape(s).replace(r"\*", "[^/]+") for s in _PRIMARY[service]))
@@ -1014,24 +1150,10 @@ def protect_refresh(output, new, service, checkpoint, *, retained=None, full=Tru
 
     try:
         with ZipFile(output) as old:
-            # Compare failed reads against actual previously saved data. A
-            # successful empty response, or a gap that was already empty, is OK.
-            for gap in (report or {}).get("gaps", ()):
-                path = gap["path"]
-                if path not in old.NameToInfo or not path.endswith((".json", ".jsonl")):
-                    continue
-                prior = old.getinfo(path)
-                current = new.NameToInfo.get(path)
-                if not prior.file_size or (current and (prior.file_size, prior.CRC) == (current.file_size, current.CRC)):
-                    continue
-                # Combined files have per-record protection below. A missing
-                # profile, for instance, need not invalidate a whole directory.
-                if path in ("users.jsonl", "channels.jsonl") or (
-                        tracked(service, path) and not path.endswith("workItems.jsonl")):
-                    continue
-                fail(f"Incomplete previously saved collection: {path} ({gap['reason']})")
+            if retained is not None:
+                retained.flush()
+                _check_gaps(old, new, service, retained.report.get("gaps", ()), fail)
             collections = _COLLECTIONS.get(service)
-            corrected_calls = None
             for info in old.infolist():
                 path = _current_name(service, info.filename)
                 if info.file_size and collections and collections.fullmatch(path) and path not in new.NameToInfo:
@@ -1042,83 +1164,9 @@ def protect_refresh(output, new, service, checkpoint, *, retained=None, full=Tru
                     moved_cards = service == "trello" and path.endswith("/cards.jsonl") and retained is not None
                     if member is None or (not member.file_size and not moved_cards):
                         fail(f"Previously populated collection is now empty: {path}")
-                group = sections.group(path) if sections else None
-                # Check duplicates in today's reactions but allow users to remove yesterday's.
-                protected = tracked(service, path) and not (
-                    service == "mattermost" and path.endswith("/reactions.jsonl"))
-                if retained is not None and (protected or group):
-                    activity = activities and activities.matches(path)
-                    legacy_edits = Counter() if path.endswith("/edit_history.jsonl") else None
-                    with old.open(info) as stream:
-                        for line in stream:
-                            row = json.loads(line)
-                            if group:
-                                for identity in sections.identities(group, row):
-                                    if json.dumps(identity) not in retained:
-                                        kind, *parts = identity
-                                        if kind in ("reaction", "section"):
-                                            parts.pop()  # Internal digest, not a record ID.
-                                        detail = " / ".join(str(p) for p in parts if p is not None and p != path)
-                                        fail(f"Incomplete previously saved {kind} in {path}: {detail}")
-                            if not protected:
-                                continue
-                            if activity:
-                                activities.check_previous(path, row, fail)
-                                continue
-                            for identity, record in checked_records(service, path, row, full, legacy_edits=legacy_edits):
-                                key = json.dumps(identity)
-                                if key not in retained:
-                                    if retained.check_content(key, identity, record if record is not None else row, path, fail):
-                                        continue
-                                    if identity[0] == "work item":
-                                        # A successful listing can confirm deletion. Failed reads are checked above.
-                                        continue
-                                    if identity[0] == "call asset":
-                                        if corrected_calls is None:
-                                            corrected_calls = _corrected_call_assets(old, new)
-                                        _, post, group, field, value = identity
-                                        if any(item.get(field) == value and
-                                               json.dumps([post, group, field, value, item.get("post_id")]) in corrected_calls
-                                               for item in row[group]):
-                                            continue
-                                    if identity[0] == "changelog" and len(identity) > 3:
-                                        fail(f"Changed or missing changelog items in {path} for issue {identity[1]}, "
-                                             f"event {identity[2]}")
-                                    if service == "confluence" and len(identity) > 3 and identity[3] == "body":
-                                        fail(f"Changed or missing revision body in {path}: {identity[:3]}")
-                                    if identity[0] == "current version":
-                                        continue
-                                    if identity[0] == "current geometry":
-                                        key = identity[1].split("/")[1]
-                                        if identity[3] in _PATHS and (report or {}).get("groups", {}).get(key, {}).get("geometry_unavailable"):
-                                            fail(f"Missing current vector geometry for {key}")
-                                        version = ("current version", *identity[1:3])
-                                        if json.dumps(version) not in retained:
-                                            continue  # An edited design can legitimately have different paths.
-                                    if identity[0] in ("geometry", "current geometry"):
-                                        if identity[3] == "appearance" and _keeps_visuals(new, identity, row):
-                                            continue
-                                        fail(f"Changed or missing {identity[3]} for {identity[1]} version {identity[2]}")
-                                    if identity[0] == "issue detail":
-                                        value = _jira_sections(row)[identity[2]]
-                                        if json.dumps(_partial_detail(identity, value)) in retained:
-                                            continue
-                                    fail(f"Missing previously saved record in {path}: {identity}")
-                            del row, line
-            saved = IdSet()
-            for path in new.NameToInfo:
-                if key := binary_key(service, path):
-                    saved.add(key)
-            personal = _personal_only(old) if service == "mattermost" else None
-            missing = IdSet()
-            for path in old.NameToInfo:
-                if (key := binary_key(service, path)) and key not in saved and not _retired(service, path, personal):
-                    if service == "confluence" and "/embedded/" in path:
-                        missing.add(path)
-                        continue
-                    fail(f"Missing previously saved file: {path}")
-            if missing and (path := _lost_image(old, new, missing)):
-                fail(f"Missing previously saved file: {path}")
+                if retained is not None:
+                    retained.check_member(old, new, info, path, activities, fail)
+            _check_files(old, new, service, retained.assets if retained is not None else None, fail)
     except BadZipFile:
         if checkpoint:
             fail("Cannot verify previous archive")

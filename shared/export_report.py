@@ -6,79 +6,12 @@ import re
 
 from .export_index import Index, Records
 from .export_guard import stamp
+from .json_stream import JsonStream, write_container
 
 EXPORTER_VERSION = "3.0.0"
 
 
-class _ReportReader:
-    """Stream the large maps and arrays emitted by write_json, one entry at a time."""
-    def __init__(self, stream):
-        self.stream = stream
-        self.decoder = json.JSONDecoder()
-        self.data = ""
-        self.pos = 0
-
-    def fill(self):
-        chunk = self.stream.read(64 * 1024)
-        self.data = self.data[self.pos:] + chunk
-        self.pos = 0
-        return bool(chunk)
-
-    def peek(self):
-        while True:
-            while self.pos < len(self.data):
-                char = self.data[self.pos]
-                if char not in " \t\r\n":
-                    return char
-                self.pos += 1
-            if not self.fill():
-                return ""
-
-    def expect(self, char):
-        if self.peek() != char:
-            raise ValueError(f"Invalid report.json: expected {char!r}")
-        self.pos += 1
-
-    def value(self, *, raw=False):
-        self.peek()
-        while True:
-            try:
-                value, end = self.decoder.raw_decode(self.data, self.pos)
-            except json.JSONDecodeError as exc:
-                # Strings, escapes and keywords can straddle block boundaries.
-                if exc.pos < len(self.data) - 8 and not exc.msg.startswith("Unterminated string"):
-                    raise
-                if not self.fill():
-                    raise
-                continue
-            # A number can end at a block boundary or just before a split exponent.
-            if type(value) in (int, float) and (end == len(self.data) or self.data[end] in ".eE"):
-                if self.fill():
-                    continue
-                raise ValueError("Invalid number at end of report.json")
-            if raw:
-                value = self.data[self.pos:end]
-            self.pos = end
-            return value
-
-    def entries(self, opening):
-        """Yield each key (None for arrays); the caller consumes its value."""
-        closing = "}" if opening == "{" else "]"
-        self.expect(opening)
-        if self.peek() != closing:
-            while True:
-                key = None
-                if opening == "{":
-                    if self.peek() != '"':
-                        raise ValueError("Expected object key in report.json")
-                    key = self.value()
-                    self.expect(":")
-                yield key
-                if self.peek() == closing:
-                    break
-                self.expect(",")
-        self.expect(closing)
-
+class _ReportReader(JsonStream):
     def read(self, replacing):
         report = {}
         for name in self.entries("{"):
@@ -86,7 +19,7 @@ class _ReportReader:
                 report[name] = self.value()
             elif name == "resources":
                 report[name] = Index.from_json((key, self.value(raw=True)) for key in self.entries("{"))
-            elif name == "groups" or name == "inventory":
+            elif name in ("groups", "inventory"):
                 report[name] = index = Index()
                 for key in self.entries("{"):
                     if name == "inventory" and key == "objects" and self.peek() == "[":
@@ -104,23 +37,11 @@ class _ReportReader:
                 report[name] = gaps = Records()
                 for _ in self.entries("["):
                     gaps.append(self.value())
-            elif self.peek() == "{":
-                for _ in self.entries("{"):
-                    if self.peek() == "[":
-                        self.skip_array()
-                    else:
-                        self.value()
-            elif self.peek() == "[":
-                self.skip_array()
             else:
-                self.value()
+                self.skip()
         if self.peek():
             raise ValueError("Extra data after report.json")
         return report
-
-    def skip_array(self):
-        for _ in self.entries("["):
-            self.value()
 
 
 def read_large_report(archive, replacing):
@@ -259,27 +180,18 @@ def write_json(archive, report):
     if "selection" in report:
         archive.comment = stamp(report["source"], report["mode"], report["selection"])
     # Avoid materializing large indexes or a second copy of the complete report.
+    encode = json.JSONEncoder(ensure_ascii=False, allow_nan=False).encode
+
+    def scalar(value):
+        out.write(encode(value))
+
     def emit(value):
-        if isinstance(value, (Index, dict)):
-            out.write("{")
-            for n, (key, item) in enumerate(value.items()):
-                if n:
-                    out.write(",")
-                out.write(json.dumps(str(key), ensure_ascii=False) + ":")
-                if isinstance(value, Index):
-                    out.write(json.dumps(item, ensure_ascii=False, allow_nan=False))
-                else:
-                    emit(item)
-            out.write("}")
-        elif isinstance(value, Records):
-            out.write("[")
-            for n, gap in enumerate(value.rows.values()):
-                if n:
-                    out.write(",")
-                out.write(json.dumps(gap, ensure_ascii=False))
-            out.write("]")
+        if isinstance(value, dict):
+            write_container(out, value, emit)
+        elif isinstance(value, (Index, Records)):
+            write_container(out, value, scalar)
         else:
-            out.write(json.dumps(value, ensure_ascii=False, allow_nan=False))
+            scalar(value)
 
     with archive.open("report.json", "w", force_zip64=True) as binary:
         with TextIOWrapper(binary, encoding="utf-8", newline="\n") as out:

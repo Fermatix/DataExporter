@@ -15,17 +15,18 @@ from contextlib import closing, contextmanager, nullcontext
 from functools import lru_cache
 from zipfile import ZIP_DEFLATED, ZipFile
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from mm_calls import ChannelCalls, write_index
 from mm_client import Client, ExportError, is_unsupported, site_url
 from mm_inventory import Inventory, RESERVED, id_component, is_unavailable
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from shared.export_support import DEFAULT_WORKERS, Report, StagedMembers, archive_binary, archive_options, archive_path, csv_formatter, prefetch, worker_count
 from shared.http_support import AdaptiveLimit
 from shared.export_run import ItemProgress, archive_only, export_run, history_reads, retry_export, RetryGaps
 from shared.export_index import IdSet, Index
-from shared.export_guard import selection, check_selection
-from shared.export_verify import verify_replacement
+from shared.export_guard import selection
+from shared.export_verify import publish_export
+from shared.json_stream import json_line
 
 
 COLUMNS = ("id", "channel_id", "user_id", "root_id", "type", "create_at",
@@ -57,10 +58,6 @@ def filename(name: str) -> str:
         stem, suffix = leaf, ""
         suffix_bytes = 0
     return (bounded(stem, 240 - suffix_bytes) + suffix).rstrip(" .")
-
-
-def json_line(handle, record: dict) -> None:
-    handle.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
 
 
 @contextmanager
@@ -170,7 +167,7 @@ class AttachmentQueue:
             row.update(status="saved", archive_path=path)
         row.update(source="mattermost", name=row["metadata"].get("name"),
                    size=self.archive.getinfo(row["archive_path"]).file_size if "archive_path" in row else None)
-        json_line(self.manifest, row)
+        self.manifest.write(json_line(row))
 
     def finish(self):
         while self.pending:
@@ -200,7 +197,7 @@ def spool_channel(client, directory, channel, full, include_deleted, *, fresh=Fa
                 for post in posts():
                     if not seen.add(post["id"]):
                         raise ExportError("Repeated post ID within a channel.")
-                    json_line(spool, post)
+                    spool.write(json_line(post))
                     if progress:
                         progress.advance(objects=1)
                 break
@@ -356,7 +353,7 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
                 if inventory:
                     extra = inventory.admin_channels.pop(channel_id, {})
                     channel = {**extra, **channel, "export_status": state}
-                json_line(channels, channel)
+                channels.write(json_line(channel))
                 def save_refs(refs, post_id=None):
                     stats["file_references"] += sum(len(ref["file_ids"]) for ref in refs)
                     files.add(refs, post_id)
@@ -413,7 +410,7 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
                             (call.get("status") == "ended" or call.get("ended_at"))
                             and call.get("duration_seconds") is None):
                         stats["missing_call_times"] = stats.get("missing_call_times", 0) + 1
-                    json_line(calls, call)
+                    calls.write(json_line(call))
                 spool.replace(channel_dir / "posts.jsonl")
                 add_post_outputs(archive, channel_dir, f"channels/{id_component(channel_id)}/")
                 if progress:
@@ -425,15 +422,15 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
                             for e in inventory.coverage["objects"])):
                     raise RetryGaps
                 for channel in inventory.admin_channels.values():
-                    json_line(channels, dict(channel, export_status="directory_only"))
+                    channels.write(json_line(dict(channel, export_status="directory_only")))
                 paths, denied = files.finish()
                 for info in archive.infolist():
                     if info.filename.startswith("emoji/") and info.filename != "emoji/emoji.jsonl":
                         leaf = info.filename.split("/")[-1]
                         key = leaf.rsplit(".", 1)[0]
-                        json_line(manifest, dict(source="mattermost", file_id=key, origin_kind="emoji",
-                                                 origin_id=key, name=leaf, size=info.file_size,
-                                                 status="saved", archive_path=info.filename))
+                        manifest.write(json_line(dict(source="mattermost", file_id=key, origin_kind="emoji",
+                                                      origin_id=key, name=leaf, size=info.file_size,
+                                                      status="saved", archive_path=info.filename)))
         if progress:
             progress.advance(force=True)
             progress.phase("writing calls and channel files")
@@ -479,21 +476,10 @@ def export_archive(client: Client, output: Path, *, full: bool = False,
         report = build_zip(client, directory, target, full, worker_count(workers),
                            replacing=overwrite and os.path.lexists(output))
         target.chmod(0o600)
-        if checkpoint:
-            checkpoint.check_publication(target, output, report)
-        if overwrite and checkpoint:
-            checkpoint.close_archive()
-            if checkpoint.selection is not None:
-                check_selection(output, "mattermost", "full" if full else "quick", checkpoint.selection)
-        verify_replacement(target, output if overwrite else None, checkpoint, report, getattr(client, "progress", None))
-        if overwrite:
-            os.replace(target, output)
-        else:
-            # Atomically publish without clobbering a concurrent export.
-            try:
-                os.link(target, output)
-            except FileExistsError:
-                raise ExportError(exists_message) from None
+        try:
+            publish_export(target, output, overwrite, checkpoint, report, getattr(client, "progress", None))
+        except FileExistsError:
+            raise ExportError(exists_message) from None
 
 
 def main(argv: list[str] | None = None) -> int:

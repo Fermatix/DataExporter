@@ -1,5 +1,5 @@
 """HTTP helpers for read-only exporters. One pool per authenticated API origin."""
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager, nullcontext
 import codecs
 import json
 import mmap
@@ -14,14 +14,11 @@ from threading import Condition, local
 import zlib
 
 from .export_stop import active_connection, check_stop, pause
+from .json_stream import JsonStream, UnexpectedEnd
 
 
 DEFAULT_TIMEOUT = 600
 RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
-
-
-class _UnterminatedArray(ValueError):
-    """A large JSON array ended before its closing bracket."""
 
 
 class TruncatedJSON(IncompleteRead):
@@ -123,48 +120,14 @@ class PackedJSON:
 
 def _objects(stream):
     """Decode a top-level array of objects, retaining no full-array string."""
-    decoder = json.JSONDecoder()
-    reader = codecs.getreader("utf-8")(stream)
-    buf = reader.read(256 * 1024).lstrip()
-    pos = 1
-    space = re.compile(r"[ \t\r\n]*")
-
-    def skip():
-        nonlocal buf, pos
-        while True:
-            pos = space.match(buf, pos).end()
-            if pos < len(buf):
-                return buf[pos]
-            buf = reader.read(256 * 1024)
-            pos = 0
-            if not buf:
-                raise _UnterminatedArray("Unterminated array")
-
+    reader = JsonStream(codecs.getreader("utf-8")(stream), block=256 * 1024)
     rows = []
-    while True:
+    for _ in reader.entries("["):
         check_stop()
-        if skip() != "{":
-            raise ValueError("Expected object")
-        while True:
-            try:
-                row, pos = decoder.raw_decode(buf, pos)
-            except json.JSONDecodeError:
-                more = reader.read(max(len(buf) - pos, 256 * 1024))
-                if not more:
-                    raise
-                buf = buf[pos:] + more
-                pos = 0
-            else:
-                rows.append(row)
-                break
-        delimiter = skip()
-        pos += 1
-        if delimiter == "]":
-            if buf[pos:].strip() or reader.read().strip():
-                raise ValueError("Unexpected data after JSON")
-            return rows
-        if delimiter != ",":
-            raise ValueError("Expected array separator")
+        rows.append(reader.value(object_only=True))
+    if reader.peek():
+        raise ValueError("Unexpected data after JSON")
+    return rows
 
 
 def _large_json(stream, data):
@@ -197,18 +160,24 @@ def unpack_json(body):
             tmp.write(decoder.decompress(chunk, limit))
         if decoder.unused_data or offset < len(body):
             raise ValueError("Unexpected data after checkpoint")
-        size = tmp.tell()
-        tmp.seek(0)
-        if size <= limit:
-            return json.loads(tmp.read())
-        with mmap.mmap(tmp.fileno(), 0, access=mmap.ACCESS_READ) as data:
-            return _large_json(tmp, data)
+        return _decode_spool(tmp, pack=False)
+
+
+def _decode_spool(tmp, *, pack):
+    size = tmp.tell()
+    tmp.seek(0)
+    if size <= 1024 * 1024:
+        raw = tmp.read()
+        return (json.loads(raw), raw) if pack else json.loads(raw)
+    with mmap.mmap(tmp.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        value = _large_json(tmp, data)
+        return (value, PackedJSON(data)) if pack else value
 
 
 def json_response(response, progress=None):
     try:
         return _json_response(response, progress)
-    except _UnterminatedArray:
+    except UnexpectedEnd:
         raise TruncatedJSON() from None
     except json.JSONDecodeError as exc:
         if exc.doc.lstrip().startswith(("{", "[")) and (
@@ -225,27 +194,27 @@ def _json_response(response, progress):
             or (encoding == "identity" and isinstance(length, int) and length < 1024 * 1024)):
         raw = json_body(response, progress)
         return json.loads(raw), raw
-    source = _MeteredBody(response, progress) if progress else response
-    with ExitStack() as stack:
-        if encoding == "gzip":
-            source = stack.enter_context(gzip.GzipFile(fileobj=source))
-        tmp = stack.enter_context(tempfile.SpooledTemporaryFile(max_size=1024 * 1024))
-        try:
+    with tempfile.SpooledTemporaryFile(max_size=1024 * 1024) as tmp:
+        with _body_stream(response, progress, encoding) as source:
             while chunk := source.read(256 * 1024):
                 check_stop()
                 tmp.write(chunk)
-        except (gzip.BadGzipFile, EOFError, zlib.error) as error:
-            raise IncompleteRead(b"") from error
-        if getattr(response, "length", None):
-            raise IncompleteRead(b"", response.length)
-        size = tmp.tell()
-        tmp.seek(0)
-        if size <= 1024 * 1024:
-            raw = tmp.read()
-            return json.loads(raw), raw
-        with mmap.mmap(tmp.fileno(), 0, access=mmap.ACCESS_READ) as data:
-            packed = PackedJSON(data)
-            return _large_json(tmp, data), packed
+        return _decode_spool(tmp, pack=True)
+
+
+@contextmanager
+def _body_stream(response, progress, encoding):
+    if encoding not in ("gzip", "identity"):
+        raise ValueError("Unexpected JSON content encoding")
+    source = _MeteredBody(response, progress) if progress else response
+    try:
+        with gzip.GzipFile(fileobj=source) if encoding == "gzip" else nullcontext(source) as stream:
+            yield stream
+    except (gzip.BadGzipFile, EOFError, zlib.error) as error:
+        raise IncompleteRead(b"") from error
+    # Sized reads (including gzip) may reach EOF before Content-Length.
+    if getattr(response, "length", None):
+        raise IncompleteRead(b"", response.length)
 
 
 def json_body(response, progress=None):
@@ -255,18 +224,8 @@ def json_body(response, progress=None):
         if progress:
             progress.advance(received=len(data))
         return data
-    if encoding.lower() != "gzip":
-        raise ValueError("Unexpected JSON content encoding")
-    try:
-        source = _MeteredBody(response, progress) if progress else response
-        with gzip.GzipFile(fileobj=source) as stream:
-            data = stream.read()
-    except (gzip.BadGzipFile, EOFError, zlib.error) as error:
-        raise IncompleteRead(b"") from error
-    # GzipFile uses sized reads, which may return EOF without validating Content-Length.
-    if getattr(response, "length", None):
-        raise IncompleteRead(b"", response.length)
-    return data
+    with _body_stream(response, progress, encoding.lower()) as stream:
+        return stream.read()
 
 
 def error_preview(response, limit):

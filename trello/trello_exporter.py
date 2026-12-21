@@ -14,7 +14,7 @@ from urllib.parse import quote, unquote, urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from shared.export_support import WorkPool, bounded_map, independent_reads
 from shared.export_index import GroupedRows, IdSet, Index
-from shared.export_run import checked_pages, validate_download
+from shared.export_run import checked_pages, checked_download
 from shared.service_export import download_asset, read_object, ApiError, InvalidDownload, run_cli, segment
 
 
@@ -105,10 +105,7 @@ def optional_file(out, scope, path, writer, expected=None, *, direct=False):
 
     def fetch(target):
         try:
-            with validate_download(validate):
-                size = writer(target)
-            validate(target, size)
-            return size
+            return checked_download(writer, target, validate)
         except (socket.gaierror, ssl.SSLError, ConnectionError, TimeoutError, HTTPException) as exc:
             raise InvalidDownload("binary transfer failed") from exc
         except InvalidDownload:

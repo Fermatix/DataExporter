@@ -14,6 +14,7 @@ from typing import TypedDict
 from zipfile import ZipFile
 
 from shared.export_index import IdSet, Index, Records
+from shared.json_stream import json_line
 from shared.export_support import StagedMembers, prefetch
 
 if __package__:
@@ -198,7 +199,7 @@ class Inventory:
 
     @staticmethod
     def _line(out, data):
-        out.write((json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
+        out.write(json_line(data).encode())
 
     def _load_teams(self):
         if self._teams_loaded:

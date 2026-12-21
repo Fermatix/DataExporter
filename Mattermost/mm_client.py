@@ -155,30 +155,27 @@ def _listed_posts(data: object) -> Iterator[dict]:
         yield post
 
 
-def _copy_file(resp: HTTPResponse, target: BinaryIO, size: int, progress=None) -> None:
+def _copy_file(resp: HTTPResponse, target: BinaryIO, progress) -> None:
     length = resp.getheader("Content-Length")
-    if length is not None and (not re.fullmatch(r"[0-9]+", length)
-                               or (length.lstrip("0") or "0") != str(size)):
-        raise ExportError("File Content-Length does not match Mattermost metadata.")
-    if resp.getheader("Content-Encoding", "identity").lower() != "identity":
+    if length is not None and not re.fullmatch(r"[0-9]{1,19}", length):
+        raise ExportError("Invalid Content-Length for Mattermost emoji.")
+    size = int(length) if length is not None else None
+    if size is not None and resp.getheader("Content-Encoding", "identity").lower() != "identity":
         raise ExportError("Unexpected content encoding for file download.")
-    # A retry starts at zero. No attempt ever writes beyond the expected size.
-    try:
-        target.seek(0)
-    except OSError:
-        raise ExportError("Could not seek in temporary file.") from None
     received = 0
     while chunk := resp.read(_CHUNK):
         received += len(chunk)
         if progress:
             progress.advance(received=len(chunk))
-        if received > size:
+        if size is not None and received > size:
             raise ExportError("Downloaded file exceeds the expected size.")
         try:
             target.write(chunk)
         except OSError:
+            if size is None:
+                raise
             raise ExportError("Could not write downloaded file.") from None
-    if received != size:
+    if size is not None and received != size:
         # HTTPResponse.read(n) can return early EOF without raising.
         raise IncompleteRead(b"", size - received)
 
@@ -385,16 +382,7 @@ class Client:
         def copy(resp: HTTPResponse) -> str:
             target.seek(0)
             target.truncate()
-            length = resp.getheader("Content-Length")
-            if length is None:
-                while chunk := resp.read(_CHUNK):
-                    target.write(chunk)
-                    if self.progress:
-                        self.progress.advance(received=len(chunk))
-            elif re.fullmatch(r"[0-9]{1,19}", length):
-                _copy_file(resp, target, int(length), self.progress)
-            else:
-                raise ExportError("Invalid Content-Length for Mattermost emoji.")
+            _copy_file(resp, target, self.progress)
             if not target.tell():
                 raise ExportError("Empty Mattermost emoji image.")
             target.seek(0)

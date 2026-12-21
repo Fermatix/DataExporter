@@ -33,8 +33,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from jira_attachments import save_attachments
 from jira_details import enrich_issue, with_histories
 from shared.export_index import IdSet, Index
-from shared.export_guard import selection, check_selection
-from shared.export_verify import verify_replacement
+from shared.export_guard import selection
+from shared.export_verify import publish_export
+from shared.json_stream import json_line
 from jira_errors import ExportError, JiraHTTPError
 from jira_inventory import JiraInventory
 from jira_reviews import Reviews, configure_reviews
@@ -632,10 +633,6 @@ def issue_row(issue: dict[str, Any], url: str, extra_fields: list[str]) -> dict[
     return {name: safe_cell(value) for name, value in row.items()}
 
 
-def json_line(issue: dict[str, Any]) -> str:
-    return json.dumps(issue, ensure_ascii=False, separators=(",", ":")) + "\n"
-
-
 @contextmanager
 def open_pair(stem: Path, formatter, append: bool = False):
     mode = "a" if append else "w"
@@ -1083,6 +1080,7 @@ def export_issues(
                                               delimiter, full, worker_count(workers),
                                               replacing=overwrite and os.path.lexists(output))
             else:
+                report = None
                 count = write_single(client, jql, dest, file_format, fields, extra_fields, delimiter, worker_count(workers))
         except KeyboardInterrupt as stop:
             if getattr(stop, "partial_archive", False):
@@ -1090,21 +1088,10 @@ def export_issues(
                 print(f"\nЧастичный архив сохранён: {partial.resolve()}. Это неполная выгрузка, список дочитанных проектов в report.txt.",
                       file=sys.stderr)
             raise
-        if file_format == "zip" and client.checkpoint:
-            client.checkpoint.check_publication(dest, output, report)
-        if overwrite and client.checkpoint:
-            client.checkpoint.close_archive()
-            if client.checkpoint.selection is not None:
-                check_selection(output, "jira", "full" if full else "quick", client.checkpoint.selection)
-        if file_format == "zip":
-            verify_replacement(dest, output if overwrite else None, client.checkpoint, report, client.progress)
-        if overwrite:
-            os.replace(dest, output)
-        else:
-            try:
-                os.link(dest, output)
-            except FileExistsError:
-                raise ExportError(f"Файл уже существует: {output}. Выберите другое имя или добавьте --overwrite.") from None
+        try:
+            publish_export(dest, output, overwrite, client.checkpoint, report, client.progress)
+        except FileExistsError:
+            raise ExportError(f"Файл уже существует: {output}. Выберите другое имя или добавьте --overwrite.") from None
         return count
 
 

@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from shared.export_guard import confluence_comment, confluence_storage
 from shared.export_index import GroupedRows, Index
 from shared.export_support import WorkPool, independent_reads, bounded_map
-from shared.export_run import history_reads, validate_download
+from shared.export_run import history_reads, checked_download
 from shared.service_export import download_asset, read_object, ApiError, InvalidDownload, run_cli, segment
 from confluence.confluence_reads import ATTACHMENT_PARENTS, IncompleteListing, Jobs, check_attachment, pages
 
@@ -282,21 +282,16 @@ class Export:
                 if row.get("status"):
                     params["status"] = row["status"]
                 try:
-                    size = self.api.download(path, target, params)
+                    return self.api.download(path, target, params)
                 except ApiError as exc:
                     if exc.status not in (403, 404) or not matching_link:
                         raise
-                    size = self.file_link(link, target)
-            else:
-                size = self.file_link(link, target)
-            validate(target, size)
-            return size
+            return self.file_link(link, target)
 
         if not parent and not matching_link:
             self.out.gap(member, kind="file", scope=scope, reason=f"No version-specific download route for {version}")
         else:
-            with validate_download(validate):
-                self.out.file(member, fetch, scope=scope, direct=True)
+            self.out.file(member, lambda t: checked_download(fetch, t, validate), scope=scope, direct=True)
         if current and link and not matching_link and self.out.resources[member]["status"] == "unavailable":
             # Keep bytes still obtainable from the live link without labelling them as revision N.
             self.out.file(f"{name}/files/current-observed/{filename}", lambda t: self.file_link(link, t), scope=scope, direct=True)

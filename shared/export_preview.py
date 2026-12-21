@@ -1,7 +1,8 @@
 """Read-only, bounded capability probes. Never infer absence from a refused probe."""
 from http.client import HTTPException
-import json
 from urllib.parse import quote
+
+from .json_stream import json_line
 
 
 def preview(service, client, args, api_error, query=None):
@@ -24,7 +25,7 @@ def preview(service, client, args, api_error, query=None):
         if total is None and isinstance(result, dict) and result.get("isLast") is True:
             total = len(rows)
         print(f"  {label}: accessible; {total if total is not None else 'sample '+str(len(rows))} records")
-        sample = sum(len(json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode()) + 1 for row in rows)
+        sample = sum(len(json_line(row).encode()) for row in rows)
         print(f"    Sample metadata: {sample:,} bytes (uncompressed, selected fields only)")
         sizes = []
         for row in rows:

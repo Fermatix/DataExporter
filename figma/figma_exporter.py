@@ -18,7 +18,7 @@ import zlib
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from shared.export_guard import FIGMA_PAINTS
 from shared.export_support import WorkPool
-from shared.export_run import checked_pages, validate_download
+from shared.export_run import checked_pages, checked_download
 from shared.export_stop import check_stop
 from shared.service_export import download_asset, read_object, ApiError, InvalidDownload, run_cli, segment
 
@@ -179,16 +179,7 @@ def _validate_png(path, size):
 
 
 def _png(api, url, target):
-    checked = False
-    def validate(path, size):
-        nonlocal checked
-        _validate_png(path, size)
-        checked = True
-    with validate_download(validate):
-        size = api.external_download(url, target)
-    if not checked:
-        validate(target, size)
-    return size
+    return checked_download(lambda dest: api.external_download(url, dest), target, _validate_png)
 
 
 def _render(api, url, target, fmt):
@@ -206,10 +197,7 @@ def _render(api, url, target, fmt):
                 return
         raise InvalidDownload(f"Invalid {fmt.upper()} response")
 
-    with validate_download(validate):
-        size = api.external_download(url, target)
-    validate(target, size)
-    return size
+    return checked_download(lambda dest: api.external_download(url, dest), target, validate)
 
 
 def render_urls(api, key, nodes, version, fmt="png"):

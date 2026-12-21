@@ -5,6 +5,8 @@ from datetime import datetime, timezone
 import json
 import re
 
+from shared.json_stream import json_line
+
 
 def call_timestamp(ms):
     """Format the server timestamp in the export machine's zone, including its offset."""
@@ -136,6 +138,6 @@ def write_index(archive, spool, paths, denied):
                     item["archive_path"] = paths.get(key)
                     item["status"] = ("saved" if key in paths else "unavailable" if key in denied else
                                       "not_requested" if key else "no_file")
-            out.write((json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
+            out.write(json_line(row).encode())
             count += not row.get("unmatched")
     return count

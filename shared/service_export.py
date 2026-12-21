@@ -25,9 +25,10 @@ from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile
 import zlib
 
 from .export_catalog import Catalogs
+from .json_stream import encode_record, write_container
 from .export_index import EncodedRow, IdSet, Index
-from .export_guard import ActivityChecks, binary_key, selection, check_selection, missing_comment_text, lost_history, segment
-from .export_verify import design_version, verify_replacement
+from .export_guard import ActivityChecks, binary_key, selection, missing_comment_text, lost_history, segment
+from .export_verify import design_version, publish_export
 from .export_report import EXPORTER_VERSION, finalize, write_json
 from .export_support import DEFAULT_WORKERS, archive_binary, archive_options, archive_path, timestamp
 from .export_stop import pause as wait_retry
@@ -316,15 +317,14 @@ class Api:
             request_headers.update(transfer.headers(u.geturl()))
         if public:
             # CDN requests never share connections or credentials with the API.
-            with self._public_pool(u).request(path, request_headers) as response:
-                yield response
+            pool = nullcontext(self._public_pool(u))
         else:
             request_headers.update(self.headers)
             request_headers.update(headers or {})
             timeout = _probe_timeout.get()
             pool = closing(self._api_pool(1, min(timeout, self.timeout))) if timeout else nullcontext(self.connections)
-            with pool as connections, connections.request(path, request_headers) as response:
-                yield response
+        with pool as connections, connections.request(path, request_headers) as response:
+            yield response
 
     def _read(self, url, transfer, headers, external=False):
         if not self.checkpoint:
@@ -339,6 +339,65 @@ class Api:
                 self.denied[key] = (exc.status, str(exc))
             raise
 
+    def _redirect(self, resp, current, public, transfer):
+        location = resp.getheader("Location")
+        if not location:
+            raise http_error(resp.status, current)
+        target = urljoin(current, location)
+        dest = _url(target)
+        if public:
+            return target, True  # Never reattach credentials after a CDN redirect.
+        if _origin(dest) == _origin(self.base):
+            self._local(target, None)
+            return target, False
+        if not transfer:
+            raise ApiError(resp.status, "Cross-origin API redirect refused.")
+        return target, True
+
+    def _retry_delay(self, resp, u, bucket, attempt, retries):
+        status, url = resp.status, u.geturl()
+        if status == 500 and (_field_recovery.get() or (
+                u.hostname == "api.figma.com" and u.path.startswith("/v1/images/"))):
+            # The caller retries with smaller field sets or batches of nodes.
+            raise http_error(status, url)
+        self.slots.retry(status)
+        delay = resp.getheader("Retry-After")
+        if delay:
+            try:
+                pause = int(delay) if delay.isdecimal() else max(0, parsedate_to_datetime(delay).timestamp() - time.time())
+            except (ValueError, TypeError, OverflowError):
+                raise http_error(status, url) from None
+        elif status == 429 and u.hostname == "api.trello.com":
+            pause = 10  # Trello's rate limit window.
+        else:
+            pause = min(2 ** attempt, 30)
+        if pause <= 900 and attempt < retries:
+            return pause
+        # A long wait or exhausted retry budget also constrains the final pass.
+        if delay or status == 429:
+            with self.rate_lock:
+                now = time.monotonic()
+                if status == 429 and bucket:
+                    self.blocked_until[bucket] = now + min(pause, 86400)
+                self.retry_after = max(self.retry_after, now + pause)
+        raise http_error(status, url, retry_after=pause)
+
+    def _read_json(self, resp, u):
+        try:
+            data, body = json_response(resp, self.progress)
+            # Preserve a header-only continuation on replay as well.
+            link = resp.getheader("Link")
+            if link and isinstance(data, dict) and "results" in data:
+                match = re.search(r'<([^>]+)>\s*;[^,]*?\brel\s*=\s*"?next\b', link, re.I)
+                if match and not data.get("_links", {}).get("next"):
+                    data.setdefault("_links", {})["next"] = match[1]
+                    body = json.dumps(data, separators=(",", ":")).encode()
+            return data, body
+        except ValueError:
+            raise ValueError("Expected JSON but received another kind of response on GET "
+                             f"{u._replace(query='', fragment='').geturl()}. "
+                             "Check the server URL and its context path.") from None
+
     def _request(self, url, transfer, headers, external=False, *, validator=None):
         retries = 0 if _probe_timeout.get() or (self.checkpoint and self.checkpoint.retrying) else self.retries
         for attempt in range(retries + 1):
@@ -352,81 +411,30 @@ class Api:
                         with self.rate_lock:
                             if self.blocked_until.get(bucket, 0) > time.monotonic():
                                 raise http_error(429, current)
-                    with self.slots:
-                        request_headers = headers
-                        if validator and current == url and validator.get("previous"):
-                            request_headers = {**(headers or {}), "If-None-Match": validator["previous"]}
-                        with self._response(u, public, request_headers, transfer) as resp:
-                            if validator is not None and current == url:
-                                validator["etag"] = resp.getheader("ETag")
-                                if resp.status == 304 and validator.get("previous"):
-                                    return None
-                            if resp.status in (301,302,303,307,308) and validator is not None:
+                    request_headers = headers
+                    if validator and current == url and validator.get("previous"):
+                        request_headers = {**(headers or {}), "If-None-Match": validator["previous"]}
+                    with self.slots, self._response(u, public, request_headers, transfer) as resp:
+                        if validator is not None and current == url:
+                            validator["etag"] = resp.getheader("ETag")
+                            if resp.status == 304 and validator.get("previous"):
+                                return None
+                        if transfer:
+                            transfer.check_status(resp.status)
+                        if resp.status in (301, 302, 303, 307, 308):
+                            if validator is not None:
                                 validator.clear()
-                            if transfer:
-                                transfer.check_status(resp.status)
-                            if resp.status in (301,302,303,307,308):
-                                loc = resp.getheader("Location")
-                                if not loc:
-                                    raise http_error(resp.status, current)
-                                current = urljoin(current, loc)
-                                dest = _url(current)
-                                if not public:
-                                    if _origin(dest) == _origin(self.base):
-                                        self._local(current, None)
-                                    elif transfer:
-                                        public = True
-                                    else:
-                                        raise ApiError(resp.status, "Cross-origin API redirect refused.")
-                                continue
-                            if resp.status == 500 and (_field_recovery.get() or (
-                                    u.hostname == "api.figma.com" and u.path.startswith("/v1/images/"))):
-                                # These readers retry with smaller field sets or batches of nodes.
-                                raise http_error(resp.status, current)
-                            if resp.status in RETRYABLE_STATUSES:
-                                self.slots.retry(resp.status)
-                                limited = resp.status == 429
-                                delay = resp.getheader("Retry-After")
-                                if delay:
-                                    try:
-                                        pause = (int(delay) if delay.isdecimal() else
-                                                 max(0, parsedate_to_datetime(delay).timestamp()-time.time()))
-                                    except (ValueError,TypeError,OverflowError):
-                                        raise http_error(resp.status, current) from None
-                                elif resp.status == 429 and u.hostname == "api.trello.com":
-                                    pause = 10  # Trello limits per 10-second window and sends no Retry-After.
-                                else:
-                                    pause = min(2 ** attempt, 30)
-                                # Honour a long Retry-After (Atlassian: up to the hourly reset; Figma: per-minute
-                                # tiers) rather than silently turning the rest of the run into gaps.
-                                if resp.status == 429 and bucket and (pause > 900 or attempt == retries):
-                                    with self.rate_lock:
-                                        self.blocked_until[bucket] = time.monotonic() + min(pause, 86400)
-                                if pause > 900 or attempt == retries:
-                                    if delay or limited:
-                                        with self.rate_lock:
-                                            self.retry_after = max(self.retry_after, time.monotonic() + pause)
-                                    raise http_error(resp.status, current, retry_after=pause)
-                                break
-                            if transfer and resp.status in (200, 206, 304):
-                                return transfer.receive(resp, u.geturl())
-                            if resp.status != 200:
-                                raise http_error(resp.status, current, error_preview(resp, 300))
-                            try:
-                                data, body = json_response(resp, self.progress)
-                                # Preserve a header-only continuation on replay as well.
-                                link = resp.getheader("Link")
-                                if link and isinstance(data, dict) and "results" in data:
-                                    match = re.search(r'<([^>]+)>\s*;[^,]*?\brel\s*=\s*"?next\b', link, re.I)
-                                    if match and not data.get("_links", {}).get("next"):
-                                        data.setdefault("_links", {})["next"] = match[1]
-                                        body = json.dumps(data, separators=(",", ":")).encode()
-                                return data, body
-                            except ValueError:
-                                u2 = urlsplit(current)
-                                raise ValueError("Expected JSON but received another kind of response on GET "
-                                                 f"{urlunsplit((u2.scheme, u2.netloc, u2.path, '', ''))}. "
-                                                 "Check the server URL and its context path.") from None
+                            current, public = self._redirect(resp, current, public, transfer)
+                            continue
+                        if resp.status in RETRYABLE_STATUSES:
+                            limited = resp.status == 429
+                            pause = self._retry_delay(resp, u, bucket, attempt, retries)
+                            break
+                        if transfer and resp.status in (200, 206, 304):
+                            return transfer.receive(resp, u.geturl())
+                        if resp.status != 200:
+                            raise http_error(resp.status, current, error_preview(resp, 300))
+                        return self._read_json(resp, u)
                 else:
                     raise ValueError("Too many HTTP redirects.")
             except (TimeoutError, ConnectionError, IncompleteRead) as exc:
@@ -542,8 +550,6 @@ class Api:
 
 def _write_design(row, stream):
     """Use the fast JSON encoder per bounded subtree, never for a whole large design."""
-    options = dict(ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-
     def fits(value):
         # Bound both many small geometry objects and long text/path values.
         budget = 256 * 1024
@@ -556,9 +562,7 @@ def _write_design(row, stream):
                     return False
                 if isinstance(item, dict):
                     pending.extend(item.values())
-                    pending.extend(item)
-                else:
-                    pending.extend(item)
+                pending.extend(item)
             elif isinstance(item, str):
                 budget -= len(item)
                 if budget < 0:
@@ -567,23 +571,9 @@ def _write_design(row, stream):
 
     def write(value):
         if not isinstance(value, (dict, list)) or fits(value):
-            stream.write(json.dumps(value, **options))
-        elif isinstance(value, list):
-            stream.write("[")
-            for i, child in enumerate(value):
-                if i:
-                    stream.write(",")
-                write(child)
-            stream.write("]")
+            stream.write(encode_record(value))
         else:
-            stream.write("{")
-            for i, (key, child) in enumerate(value.items()):
-                if i:
-                    stream.write(",")
-                stream.write(json.dumps(key, **options))
-                stream.write(":")
-                write(child)
-            stream.write("}")
+            write_container(stream, value, write)
 
     write(row)
 
@@ -708,7 +698,7 @@ class Archive:
                     document = self.service == "figma" and isinstance(row, dict) and ("document" in row or "file" in row)
                     if not document:
                         if line is None:
-                            line = json.dumps(row, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+                            line = encode_record(row)
                         if digest is not None:
                             self.activities.add(path, row)
                             digest.update(line.encode("utf-8"))
@@ -781,16 +771,14 @@ class Archive:
         try:
             with archive_only(direct, asset=binary_key(self.service, path)):
                 n = fetch(local)
-        except InvalidDownload as exc:
+        except (ApiError, InvalidDownload) as exc:
             entry.update(status="unavailable", reason=str(exc))
-            if retry:
+            if isinstance(exc, ApiError):
+                entry["http_status"] = exc.status
+                if exc.status not in self.optional and exc.status not in recoverable:
+                    raise
+            elif retry:
                 entry["retryable"] = True
-            self._end(path)
-            return 0
-        except ApiError as exc:
-            entry.update(status="unavailable", http_status=exc.status, reason=str(exc))
-            if exc.status not in self.optional and exc.status not in recoverable:
-                raise
             self._end(path)
             return 0
         if self.checkpoint and (prior := self.checkpoint.deferred.get(str(local))):
@@ -883,16 +871,7 @@ class Archive:
                     line(note)
         self.small.path.unlink(missing_ok=True)
         zpath.chmod(0o600)
-        if self.checkpoint:
-            self.checkpoint.check_publication(zpath, output, report)
-        if overwrite and "selection" in report:
-            check_selection(output, self.service, self.mode, report["selection"])
-        verify_replacement(zpath, output if overwrite else None, self.checkpoint, report, self.progress,
-                           activities=self.activities)
-        if overwrite:
-            os.replace(zpath, output)
-        else:
-            os.link(zpath, output)
+        publish_export(zpath, output, overwrite, self.checkpoint, report, self.progress, activities=self.activities)
 
 
 def run_cli(service, export_fn, argv=None, configure=None, prepare=None):
