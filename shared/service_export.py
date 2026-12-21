@@ -24,7 +24,7 @@ from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile
 import zlib
 
 from .export_catalog import Catalogs
-from .export_index import IdSet, Index
+from .export_index import EncodedRow, IdSet, Index
 from .export_guard import selection, check_selection, lost_history, segment
 from .export_verify import verify_replacement
 from .export_report import EXPORTER_VERSION, finalize, write_json
@@ -601,12 +601,16 @@ class Archive:
             small = bytearray()
             try:
                 for row in iterable:
+                    line = None
+                    if isinstance(row, EncodedRow):
+                        row, line = row
                     self.catalogs.observe(path, row)
                     if self.progress:
                         self.progress.advance(objects=1)
                     document = self.service == "figma" and isinstance(row, dict) and ("document" in row or "file" in row)
                     if not document:
-                        line = json.dumps(row, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+                        if line is None:
+                            line = json.dumps(row, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
                         if f is None and len(small) + len(line) < 8192:
                             encoded = line.encode("utf-8")
                             if len(small) + len(encoded) < 8192:

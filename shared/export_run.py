@@ -360,12 +360,16 @@ class Download:
             raise _RestartDownload
 
 
+def download_key(key):
+    return _digest(["file", key])
+
+
 def download_file(client, key, target, fetch, expected=None, *, replace=False):
     """Only publish a complete file. Repeated references may share one cached path."""
     if not replace and os.path.lexists(target):
         raise FileExistsError(target)
     checkpoint = client.checkpoint
-    key = _digest(["file", key])
+    key = download_key(key)
     with ExitStack() as stack:
         if checkpoint:
             stack.enter_context(checkpoint.file_lock(key))

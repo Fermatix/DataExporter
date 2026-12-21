@@ -38,6 +38,7 @@ from shared.export_guard import selection, check_selection
 from shared.export_verify import verify_replacement
 from jira_errors import ExportError, JiraHTTPError
 from jira_inventory import JiraInventory
+from jira_reviews import Reviews, configure_reviews
 
 from shared.export_support import DEFAULT_WORKERS, Report, StagedMembers, archive_binary, archive_options, archive_path, bounded_map, csv_formatter, prefetch, worker_count
 from shared.http_support import AdaptiveLimit, ConnectionPool, json_response, request_settings
@@ -188,6 +189,7 @@ class JiraClient:
         self.service_projects = set()
         self.parallel_projects = False
         self.search_checks = {}
+        self.review_sources = {}
         if not token:
             raise ExportError("Не задан токен Jira. Используйте JIRA_TOKEN или введите его при запуске.")
         if auth == "auto":
@@ -207,6 +209,8 @@ class JiraClient:
 
     def close(self):
         self.opener.close()
+        for source in self.review_sources.values():
+            source.opener.close()
 
     @property
     def api_url(self) -> str:
@@ -664,15 +668,14 @@ def prepare_issue(client, issue, staging, histories=None):
     # large comments, histories and worklogs owned only by the bounded worker queue.
     if isinstance(issue.get("fields"), dict):
         issue = {**issue, "fields": issue["fields"].copy()}
-    local = Path(tempfile.mkdtemp(dir=staging))
     try:
         skipped = []
         enrich_issue(client, issue, skipped, histories)
-        save_attachments(client, issue, local, skipped)
+        local = save_attachments(client, issue, staging, skipped, isolated=True)
         spool = IssueInventory()
         inventory = JiraInventory(client, spool)
         try:
-            inventory.issue(issue)
+            spool.review_links = inventory.issue(issue)
         except BaseException:
             spool.data.close()
             raise
@@ -686,6 +689,11 @@ def quick_project_reads(groups, staging, workers):
     if workers == 1:
         yield groups
         return
+    groups = iter(groups)
+    first = list(islice(groups, 2))
+    if len(first) < 2:
+        yield first
+        return
 
     # Pages within each query depend on one another. Fetch separate projects in
     # parallel and spool their rows to disk so the writer retains project order.
@@ -696,7 +704,7 @@ def quick_project_reads(groups, staging, workers):
                 out.write(json_line(issue))
         return key, Path(out.name)
 
-    with prefetch(fetch, groups, workers) as results:
+    with prefetch(fetch, chain(first, groups), workers) as results:
         def read_groups():
             for key, path in results:
                 with path.open(encoding="utf-8") as source:
@@ -758,6 +766,7 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
     r = report.data
     seen_issues = Index()
     details = Index()
+    reviews = Reviews(client) if full and getattr(client, "review_sources", None) else None
     query_counts = {}
     r["unavailable"] = Index()
     projects = staging / "projects"
@@ -859,6 +868,8 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
                                     location = f"projects/{stems[key]}/issue-details.jsonl#"
                                     for path, entry in coverage.items():
                                         details[location + path.removeprefix("issues/")] = entry
+                                    if reviews:
+                                        reviews.collect(ref.get("key") or identity, spool.review_links, details)
                                 f = issue.get("fields") or {}
                                 if full:
                                     for item in f.get("attachment") or []:
@@ -871,7 +882,8 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
                                         stats["files"] += 1
                                         stats["file_bytes"] += archive.getinfo(name).file_size
                                     spool.publish(extra, ref)
-                                    shutil.rmtree(local)
+                                    if local is not None:
+                                        shutil.rmtree(local)
                                 stats["issues"] += 1
                                 for column, collection, member in (
                                         ("comments", f.get("comment"), "comments"),
@@ -955,6 +967,16 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
             r["inventory"] = details
             r["checks"]["details"] = "Read comment, worklog and history pages through total or final-page marker. Unavailable or truncated collections retain retrieved pages or previews and are listed in unavailable."
             r["checks"]["files"] = f'{r["counts"]["files"]} attachment sizes matched server metadata.'
+            if reviews:
+                reviews.write(archive, staging, report, details, workers)
+                r["checks"]["development"] = (
+                    "Jira Development and remote links: " + ", ".join(client.review_sources)
+                    + ". See development/pull-requests.jsonl for linked discussions and diff paths.")
+                r["not_verified"].append("Reviews cover visible comments and the current API diff, "
+                                         "not deleted text, prior pushes or binary file contents.")
+            else:
+                r["checks"]["development"] = ("Jira Development panel only. See issue-details.jsonl and inventory "
+                                              "for each issue's coverage. No direct source-control requests.")
             if jql is not None:
                 r["not_verified"].append("Site-wide inventory was not requested for this filtered export.")
         else:
@@ -1109,8 +1131,12 @@ def main(argv: list[str] | None = None) -> int:
                 return preview("jira", client, args, ExportError, jql)
             if os.path.lexists(output) and not args.overwrite:
                 raise ExportError(f"Файл уже существует: {output}. Используйте REFRESH=1 или --overwrite.")
+            if not args.quick:
+                configure_reviews(client, JiraTransport)
             scope = (client.url, client.api_url, client.authorization, client.jira_type, jql, client.page_size,
                      not args.quick, "zip", args.extra_fields, ";")
+            if client.review_sources:
+                scope += (tuple(source.cache_scope for source in client.review_sources.values()),)
             selected = selection(client.url, getattr(client, "account_id", None), cloud_id=args.cloud_id or None,
                                  deployment=client.jira_type,
                                  project=args.project, jql=jql if not args.project else None)

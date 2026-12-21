@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import sqlite3
 from threading import RLock
+from typing import NamedTuple
 
 
 class Index(MutableMapping):
@@ -165,6 +166,12 @@ class Records:
         return self.rows.values()
 
 
+class EncodedRow(NamedTuple):
+    """Unmodified staged JSON, paired with its fields for catalog collection."""
+    data: dict
+    line: str
+
+
 class GroupedRows:
     """Collect rows from parallel readers, then stream one JSONL per parent."""
     def __init__(self):
@@ -190,10 +197,17 @@ class GroupedRows:
     def count(self, bucket):
         return self.db.execute("SELECT COUNT(*) FROM records WHERE bucket=?", (bucket,)).fetchone()[0]
 
-    def rows(self, bucket):
+    def _lines(self, bucket):
         # Called only by the coordinator after workers have joined.
         for data, in self.db.execute("SELECT data FROM records WHERE bucket=? ORDER BY rowid", (bucket,)):
-            yield json.loads(data)
+            yield data
+
+    def rows(self, bucket):
+        return map(json.loads, self._lines(bucket))
+
+    def encoded(self, bucket):
+        for line in self._lines(bucket):
+            yield EncodedRow(json.loads(line), line)
 
     def buckets(self):
         for name, in self.db.execute("SELECT DISTINCT bucket FROM records ORDER BY bucket"):

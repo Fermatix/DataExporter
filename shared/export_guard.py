@@ -154,7 +154,7 @@ _PRIMARY = {
 # Only these JSONL members need to be read from the previous archive. A stable
 # identity belongs to the underlying object, not its position in a listing.
 _TRACKED = {
-    "jira": r"issues|(?:archived-)?projects|projects/[^/]+/(?:history|issue-details)",
+    "jira": r"issues|(?:archived-)?projects|projects/[^/]+/(?:history|issue-details)|development/pull-requests",
     "mattermost": r"channels|posts|calls|channels/[^/]+/(?:history|reactions)|inventory/post/[^/]+/(?:edit_history|reactions)",
     "trello": r"boards|workspaces|boards/[^/]+/cards|(?:boards|workspaces)/[^/]+/history",
     "youtrack": r"projects|issues|articles|(?:issues|articles)/[^/]+/comments|issues/[^/]+/activities|"
@@ -174,7 +174,8 @@ def tracked(service, path):
 
 def _jira_sections(row):
     sections = {"watchers.json": row.get("watchers"), "votes.json": row.get("votes"),
-                "remote-links.jsonl": row.get("remoteLinks"), "properties.jsonl": row.get("properties")}
+                "remote-links.jsonl": row.get("remoteLinks"), "properties.jsonl": row.get("properties"),
+                "development.json": row.get("development")}
     for field, value in (row.get("service") or {}).items():
         suffix = "json" if field == "request" else "jsonl"
         sections[f"service/{field}.{suffix}"] = value
@@ -201,6 +202,12 @@ def _jira_details(path, row, inventory):
                 continue
             if field == "votes.json" and not (value.get("voters") or value.get("votes")):
                 continue
+            if field == "development.json" and not any(
+                    values for name, values in value.items() if name != "summary"):
+                # Empty panels can have a nonempty summary of zero counters.
+                if not any(isinstance(section, dict) and (section.get("overall") or section).get("count")
+                           for section in value.get("summary", {}).values()):
+                    continue
             yield identity
         else:
             status = inventory.get(prefix + field, {}).get("status")
@@ -249,6 +256,22 @@ def identities(service, path, row, full, *, inventory=None, replacing=True):
                         yield field, str(key), str(item["id"])
         # Older archives included the changelog on the issue itself.
     if service == "jira":
+        if path == "development/pull-requests.jsonl":
+            url = row["url"]
+            yield "pull request", url
+            for issue in row["issues"]:
+                yield "linked issue", url, issue
+            for field in ("comments", "reviews", "review_comments", "discussions"):
+                for entry in row.get(field, ()):
+                    yield field, url, str(entry["id"])
+                    if field == "discussions":
+                        for note in entry["notes"]:
+                            yield "note", url, str(note["id"])
+            if (row.get("diff") or {}).get("status") == "saved":
+                yield "complete diff", url
+            if not row.get("gaps"):
+                yield "complete review", url
+            return
         if leaf == "issue-details":
             if replacing:
                 yield from _jira_details(path, row, inventory)
@@ -355,6 +378,8 @@ def _current_name(service, path):
 
 def binary_key(service, path):
     """Match saved attachments by stable ID across display-name changes."""
+    if service == "jira" and path.startswith("development/diffs/"):
+        return path
     if service == "jira" and path.startswith("attachments/"):
         return path.partition("-")[0]
     if service == "mattermost" and path.startswith("inventory/emoji/"):

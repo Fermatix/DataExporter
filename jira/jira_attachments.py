@@ -13,6 +13,7 @@ from http.client import HTTPException
 from pathlib import Path
 import re
 import ssl
+import tempfile
 import time
 import unicodedata
 from typing import TYPE_CHECKING, Any
@@ -145,11 +146,12 @@ def _download(client: JiraClient, url: str, transfer) -> None:
         pause(client._retry_delay(headers, attempt))
 
 
-def save_attachments(client: JiraClient, issue: dict[str, Any], staging: Path, skipped=None) -> None:
+def save_attachments(client: JiraClient, issue: dict[str, Any], staging: Path, skipped=None,
+                     *, isolated=False) -> Path | None:
     """Download all visible attachments; publish relative POSIX paths only on success.
 
-    staging is an existing private export directory. The caller owns the files
-    after return and may remove them once they have been added to the archive.
+    In isolated mode create and return a private subdirectory only for a
+    nonempty attachment list. The caller removes it after packing the files.
     JiraClient must use its normal TLS-verifying, non-redirecting opener.
     """
     fields = issue.get("fields", {})
@@ -169,18 +171,23 @@ def save_attachments(client: JiraClient, issue: dict[str, Any], staging: Path, s
             return
     if not isinstance(items, list):
         raise ExportError("Поле attachment не содержит списка вложений Jira.")
+    if not items:
+        fields["attachment"] = items
+        issue["fields"] = fields
+        return
 
     saved = []
     seen = set()
-    directory = staging / "attachments"
     try:
+        if staging.is_symlink() or not staging.is_dir():
+            raise ExportError("Некорректный временный каталог выгрузки.")
+        if isolated:
+            staging = Path(tempfile.mkdtemp(dir=staging))
+        directory = staging / "attachments"
         with ExitStack() as cleanup:
-            if items:
-                if staging.is_symlink() or not staging.is_dir():
-                    raise ExportError("Некорректный временный каталог выгрузки.")
-                directory.mkdir(mode=0o700, exist_ok=True)
-                if directory.is_symlink() or not directory.is_dir():
-                    raise ExportError("Небезопасный каталог для вложений.")
+            directory.mkdir(mode=0o700, exist_ok=True)
+            if directory.is_symlink() or not directory.is_dir():
+                raise ExportError("Небезопасный каталог для вложений.")
             jobs = []
             for item in items:
                 if not isinstance(item, dict):
@@ -228,6 +235,7 @@ def save_attachments(client: JiraClient, issue: dict[str, Any], staging: Path, s
             fields["attachment"] = items
             issue["fields"] = fields
             cleanup.pop_all()
+            return staging if isolated else None
     except FileExistsError:
         raise ExportError("Путь вложения уже занят; файл не перезаписан.") from None
     except OSError:

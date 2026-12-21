@@ -27,6 +27,7 @@ else:
 TEAM = "id name display_name type create_at update_at delete_at"
 MEMBER = "user_id team_id channel_id roles scheme_admin scheme_user scheme_guest delete_at"
 PROFILE = "id username email first_name last_name nickname position locale create_at update_at delete_at is_bot"
+PROFILE_FIELDS = PROFILE.split()
 EMOJI = "id name creator_id create_at update_at delete_at"
 BOOKMARK = ("id channel_id owner_id file_id display_name type emoji sort_order "
             "link_url image_url target_id create_at update_at delete_at original_id parent_id file")
@@ -167,6 +168,11 @@ class Inventory:
                     self.admin_channels[selected["id"]] = selected
                 elif self.catalogs:
                     self.catalogs.user(selected, profile=True)
+                    # The directory may omit profile fields due to permissions.
+                    # Keep individual reads for missing or incomplete records.
+                    if (kind == "users" and selected.get("username") and selected.get("email")
+                            and all(selected.get(field) is not None for field in PROFILE_FIELDS)):
+                        self._profiles.add(selected["id"])
             return
         if scope == "post":
             history = kind == "edit_history"
@@ -296,9 +302,8 @@ class Inventory:
                     refs.append(ref)
 
         author = post.get("user_id")
-        if author and author not in self._profiles:
+        if author and self._profiles.add(author):
             requests.append(("profile", "user", author, lambda: [self.client.user(author)], PROFILE, None))
-            self._profiles.add(author)
         if post.get("has_reactions") or (post.get("metadata") or {}).get("reactions"):
             requests.append(("reactions", "post", key, lambda: self.client.reactions(key), REACTION, None))
         else:

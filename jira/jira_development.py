@@ -1,0 +1,170 @@
+"""Read the optional Jira Development panel using only the configured Jira client."""
+from __future__ import annotations
+
+from urllib.parse import urlencode
+
+from jira_errors import ExportError, JiraHTTPError
+from shared.export_run import history_reads
+
+
+# The private dev-status API uses singular summary keys and plural detail
+# collections. A provider can return several collections in a single detail.
+_COLLECTIONS = {
+    "pullrequest": "pullRequests", "branch": "branches", "repository": "repositories",
+    "build": "builds", "deployment-environment": "deployments", "review": "reviews",
+    "deployment": "deployments", "commit": "commits",
+}
+_ALIASES = {"mergeRequests": "pullRequests", "deploymentEnvironments": "deployments",
+            "environments": "deployments", "buildPlans": "builds"}
+
+
+def _read(client, version, resource, **params):
+    query = urlencode(params)
+    for candidate in (version, "1.0" if version == "latest" else "latest"):
+        try:
+            data = client.request(f"/rest/dev-status/{candidate}/issue/{resource}?{query}")
+        except JiraHTTPError as exc:
+            if candidate != version or exc.status not in (404, 405, 410):
+                raise
+        else:
+            return candidate, data
+
+
+def _count(section):
+    if isinstance(section, dict):
+        value = section.get("count")
+        if type(value) is int and value >= 0:
+            return value
+    return None
+
+
+def _queries(summary, gaps):
+    for kind, section in summary.items():
+        if not isinstance(section, dict):
+            gaps.append(f"{kind}: invalid summary")
+            continue
+        total = _count(section.get("overall", section))
+        providers = section.get("byInstanceType")
+        if not isinstance(providers, dict):
+            providers = {}
+        if section.get("isStale"):
+            gaps.append(f"{kind}: stale summary")
+        active = [(provider, _count(info)) for provider, info in providers.items()
+                  if provider and _count(info) != 0]
+        if not active and total == 0:
+            continue
+        if not active:
+            gaps.append(f"{kind}: no provider in summary")
+            continue
+        if kind not in _COLLECTIONS:
+            gaps.append(f"{kind}: unsupported detail type")
+            continue
+        if total is not None and all(n is not None for _, n in active) and sum(n for _, n in active) != total:
+            gaps.append(f"{kind}: provider counts differ from summary")
+        for provider, count in active:
+            yield kind, provider, count if count is not None or len(active) > 1 else total
+
+
+def _record(item, provider, instance, collection):
+    row = dict(item)
+    row.setdefault("provider", provider)
+    if instance:
+        row.setdefault("_instance", instance)
+    if collection == "pullRequests":
+        for side in ("source", "destination"):
+            branch = row.get(side)
+            if isinstance(branch, dict) and branch.get("branch"):
+                row.setdefault(side + "Branch", branch["branch"])
+    return row
+
+
+def _detail(data, result, kind, provider, expected, gaps, seen):
+    label = f"{provider}/{kind}"
+    if data.get("errors") or data.get("errorMessages") or data.get("isLast") is False:
+        gaps.append(f"{label}: incomplete response")
+    groups = data.get("detail")
+    if not isinstance(groups, list):
+        gaps.append(f"{label}: invalid detail")
+        return
+    found = 0
+    for group in groups:
+        if not isinstance(group, dict):
+            gaps.append(f"{label}: invalid instance")
+            continue
+        instance = group.get("_instance")
+        extra = {}
+        for field, values in group.items():
+            if field == "_instance":
+                continue
+            collection = _ALIASES.get(field, field)
+            if collection not in _COLLECTIONS.values() or not isinstance(values, list):
+                extra[field] = values
+                continue
+            for item in values:
+                if not isinstance(item, dict):
+                    gaps.append(f"{label}: invalid {field} record")
+                    continue
+                row = _record(item, provider, instance, collection)
+                # Branch and PR responses can include each other's records.
+                # Keep different repositories, providers and richer variants.
+                key = str(item.get("url") or item.get("id") or item.get("name") or "")
+                matches = seen.setdefault((provider, collection, key), [])
+                if row not in matches:
+                    matches.append(row)
+                    result.setdefault(collection, []).append(row)
+                if collection == _COLLECTIONS[kind]:
+                    found += 1
+        if extra:
+            result.setdefault("other", []).append(dict(provider=provider, dataType=kind,
+                                                       _instance=instance, data=extra))
+    # Repository totals represent commits, not the number of repositories.
+    if not found or (kind in ("pullrequest", "branch", "review") and expected and found < expected):
+        gaps.append(f"{label}: received {found}, expected {expected or 'records'}")
+
+
+def _failure(exc):
+    return f"HTTP {exc.status}" if isinstance(exc, JiraHTTPError) else "Jira request failed"
+
+
+def development(client, issue_id, cloud, entry):
+    """Keep good responses even when one integration is unavailable."""
+    version = "latest" if cloud else "1.0"
+    with history_reads() as reads:
+        try:
+            version, data = _read(client, version, "summary", issueId=issue_id)
+        except ExportError as exc:
+            entry.update(status="skipped", reason=_failure(exc))
+            if isinstance(exc, JiraHTTPError):
+                entry["http_status"] = exc.status
+            return None
+        summary = data.get("summary")
+        if not isinstance(summary, dict) or not summary and (data.get("errors") or data.get("errorMessages")):
+            entry.update(status="skipped", reason="Missing Jira development summary")
+            if reads:
+                client.checkpoint.forget_reads(reads)
+            return None
+        gaps = []
+        if data.get("errors") or data.get("errorMessages") or data.get("configErrors"):
+            gaps.append("Jira reported errors in development summary")
+        queries = list(_queries(summary, gaps))
+        if gaps and reads:
+            client.checkpoint.forget_reads(reads)
+
+    result = dict(summary=summary, repositories=[], branches=[], pullRequests=[], builds=[], deployments=[])
+    seen = {}
+    for kind, provider, count in queries:
+        with history_reads() as reads:
+            try:
+                _, details = _read(client, version, "detail", issueId=issue_id,
+                                   applicationType=provider, dataType=kind)
+            except ExportError as exc:
+                gaps.append(f"{provider}/{kind}: {_failure(exc)}")
+                continue
+            before = len(gaps)
+            _detail(details, result, kind, provider, count, gaps, seen)
+            if len(gaps) != before and reads:
+                client.checkpoint.forget_reads(reads)
+    if gaps:
+        entry.update(status="partial", reason="; ".join(gaps))
+    entry["count"] = sum(len(rows) for rows in result.values() if isinstance(rows, list))
+    return result

@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from zipfile import ZipFile
 
+from jira_development import development
 from jira_errors import ExportError, JiraHTTPError
 from shared.export_run import checked_pages
 from shared.export_support import StagedMembers, prefetch
@@ -578,8 +579,21 @@ class JiraInventory:
                         or not all(isinstance(user, dict) for user in users)):
                     raise _Incomplete(f"Visible {member} list is missing or does not match {counter}")
             self._object(f"{root}/{endpoint}.json", f"{path}/{endpoint}", check=count_users)
-        self._rows(f"{root}/remote-links.jsonl", self._array(path + "/remotelink"))
+        links = []
+        def remember_link(link):
+            obj = link.get("object")
+            if isinstance(obj, dict) and obj.get("url"):
+                links.append((obj["url"], None))
+        self._rows(f"{root}/remote-links.jsonl", self._array(path + "/remotelink"),
+                   visit=remember_link if getattr(self.client, "review_sources", None) else None)
         self._properties(root, path)
+        name = f"{root}/development.json"
+        with self._resource(name) as entry:
+            data = development(self.client, _numeric_id(issue.get("id")), self.cloud, entry)
+            if data is not None:
+                self.archive.writestr(name, _bytes(data))
+                links.extend((pr.get("url"), pr.get("provider", "")) for pr in data["pullRequests"])
+        return links
 
     def _properties(self, root, path):
         prop_url = path + "/properties"

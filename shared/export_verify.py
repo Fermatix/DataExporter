@@ -4,6 +4,7 @@ from collections import Counter
 import hashlib
 import json
 from pathlib import Path
+import sqlite3
 import zlib
 from zipfile import ZipFile, BadZipFile
 
@@ -11,16 +12,57 @@ from .export_guard import binary_key, identities, protect_refresh, segment, stam
 from .export_index import IdSet, Index
 
 
-class _CopyIndex(Index):
-    """Store the two presence bits and raw SHA-256 digest as one SQLite BLOB."""
-    @staticmethod
-    def _encode(value):
-        state, digest = value
-        return bytes((state,)) + digest
+class _Presence:
+    """Accumulate required sections by ID. A zero bit records a reference only."""
+    def __init__(self):
+        self.batch = {}
+        self.db = None
 
-    @staticmethod
-    def _decode(raw):
-        return raw[0], raw[1:]
+    def add(self, key, bit, digest=None):
+        flags, previous = self.batch.get(key, (0, digest))
+        if flags & bit:
+            raise ValueError(f"Duplicate ID: {key}")
+        if previous != digest:
+            raise ValueError(f"Root and grouped records differ for {key}")
+        self.batch[key] = (flags | bit, digest)
+        if len(self.batch) > Index.limit:
+            self.flush()
+
+    def flush(self):
+        if self.db is None:
+            self.db = sqlite3.connect("")
+            self.db.execute("PRAGMA journal_mode=OFF")
+            self.db.execute("PRAGMA cache_size=-512")
+            self.db.execute("CREATE TABLE seen (id TEXT PRIMARY KEY, flags INTEGER, digest BLOB) WITHOUT ROWID")
+        # Merge a whole batch without SELECT per ID. Negative states preserve
+        # conflicts across batches until the final scan, including later writes.
+        self.db.executemany("""
+            INSERT INTO seen VALUES (?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET flags = CASE
+                WHEN flags < 0 THEN flags
+                WHEN flags & excluded.flags THEN -1
+                WHEN digest IS NOT excluded.digest THEN -2
+                ELSE flags | excluded.flags END
+        """, ((key, flags, digest) for key, (flags, digest) in self.batch.items()))
+        self.batch.clear()
+
+    def missing(self, expected):
+        if self.db is None:
+            for key, (flags, _) in self.batch.items():
+                if flags != expected:
+                    yield key
+            return
+        self.flush()
+        for key, flags in self.db.execute("SELECT id, flags FROM seen WHERE flags != ?", (expected,)):
+            if flags == -1:
+                raise ValueError(f"Duplicate ID: {key}")
+            if flags == -2:
+                raise ValueError(f"Root and grouped records differ for {key}")
+            yield key
+
+    def __del__(self):
+        if self.db is not None:
+            self.db.close()
 
 
 class HistoryLinks:
@@ -29,20 +71,14 @@ class HistoryLinks:
         self.source = report["source"].lower()
         self.full = report["mode"] == "full"
         self.report = report
-        self.links = Index()
-        self.copies = _CopyIndex()
-        self.parents = Index()
+        self.links = _Presence()
+        self.copies = _Presence()
+        self.parents = _Presence()
         self.counts = Counter()
         self.groups = report.get("groups", {})
 
     def parent(self, kind, key, *, present=False):
-        token = json.dumps([kind, key])
-        if present:
-            if self.parents.get(token):
-                raise ValueError(f"Duplicate {kind} ID: {key}")
-            self.parents[token] = True
-        else:
-            self.parents.setdefault(token, False)
+        self.parents.add(json.dumps([kind, key]), int(present))
 
     def copy(self, name, row, line, grouped):
         key = row.get("id") or row.get("key")
@@ -51,12 +87,7 @@ class HistoryLinks:
         key = str(key)
         digest = hashlib.sha256(line.strip()).digest()
         bit = 2 if grouped else 1
-        state, expected = self.copies.get(key, (0, digest))
-        if state & bit:
-            raise ValueError(f"{name}: duplicate ID {key}")
-        if expected != digest:
-            raise ValueError(f"{name}: root and grouped records differ for {key}")
-        self.copies[key] = (state | bit, digest)
+        self.copies.add(key, bit, digest)
         if self.source == "mattermost":
             if grouped:
                 channel = row.get("channel_id")
@@ -79,6 +110,24 @@ class HistoryLinks:
         parts = name.split("/")
         leaf = parts[-1]
         if self.source == "jira":
+            if name == "issues.jsonl" and self.report.get("counts", {}).get("pull_requests"):
+                self.parent("issue", row.get("key") or row["id"], present=True)
+            if name == "development/pull-requests.jsonl":
+                if not row.get("issues"):
+                    raise ValueError(f"{name}: missing Jira issue links")
+                for issue in row["issues"]:
+                    self.parent("issue", issue)
+                self.counts["review_entries"] += (
+                    sum(len(row.get(field, ())) for field in ("comments", "reviews", "review_comments"))
+                    + sum(len(d["notes"]) for d in row.get("discussions", ())))
+                if diff := row.get("diff"):
+                    target = diff["archive_path"]
+                    if not target.startswith("development/diffs/") or not target.endswith(".diff"):
+                        raise ValueError(f"{name}: invalid diff path")
+                    self.parent("diff", target, present=True)
+                    self.counts["diffs"] += 1
+                    self.counts["diff_bytes"] += diff["size"]
+                    yield target
             if name == "issues.jsonl" or (len(parts) == 3 and parts[0] == "projects" and leaf == "issues.jsonl"):
                 self.copy(name, row, line, len(parts) == 3)
             # Quick exports keep any changelog returned by search on the issue.
@@ -137,42 +186,47 @@ class HistoryLinks:
             bit = {"issues.jsonl": 1, "history.jsonl": 2, "issue-details.jsonl": 4}.get(filename)
             if bit:
                 key = json.dumps([parent, row.get("id"), row.get("key")])
-                previous = self.links.get(key, 0)
-                if previous & bit or not (row.get("id") or row.get("key")):
+                if not (row.get("id") or row.get("key")):
                     raise ValueError(f"{name}: duplicate or missing issue identity")
-                self.links[key] = previous | bit
+                self.links.add(key, bit)
         if self.source == "mattermost" and kind == "channels":
             if filename in ("history.jsonl", "reactions.jsonl"):
-                self.links.setdefault(json.dumps([parent, row["post_id"]]), False)
+                self.links.add(json.dumps([parent, row["post_id"]]), 0)
             elif filename == "posts.jsonl":
-                self.links[json.dumps([parent, row["id"]])] = True
+                self.links.add(json.dumps([parent, row["id"]]), 1)
 
     def check(self, totals, archive):
         if self.full and self.source == "jira":
+            counts = self.report.get("counts", {})
+            if "pull_requests" in counts or "development/pull-requests.jsonl" in totals:
+                self.counts["pull_requests"] = totals.get("development/pull-requests.jsonl", 0)
+                for field in ("pull_requests", "diffs", "diff_bytes", "review_entries"):
+                    if self.counts[field] != counts.get(field):
+                        raise ValueError(f"{field}: count differs from report")
             for name in totals:
                 if name.startswith("projects/") and name.endswith("/issues.jsonl"):
                     for child in ("history.jsonl", "issue-details.jsonl"):
                         if name.rsplit("/", 1)[0] + "/" + child not in totals:
                             raise ValueError(f"{name}: missing {child}")
-        for key, state in self.links.items():
-            if self.source == "jira" and state != 7:
+        for key in self.links.missing(7 if self.source == "jira" else 1):
+            if self.source == "jira":
                 raise ValueError(f"Unmatched issue, history or details: {key}")
-            if self.source == "mattermost" and not state:
-                raise ValueError(f"Reference to missing post: {key}")
-        for key, (state, _) in self.copies.items():
-            if state != 3:
-                raise ValueError(f"Root/grouped JSONL mismatch for ID {key}")
-        for key, present in self.parents.items():
-            if not present:
-                kind, ident = json.loads(key)
-                if self.source == "youtrack" and kind in ("issue", "article"):
-                    collection = kind + "s.jsonl"
-                    missing = collection + "#" + segment(ident)
-                    resources = self.report.get("resources", {})
-                    if (missing in resources or resources.get(collection, {}).get("status") in
-                            ("partial", "unavailable")):
-                        continue
-                raise ValueError(f"Reference to missing {kind}: {ident}")
+            raise ValueError(f"Reference to missing post: {key}")
+        for key in self.copies.missing(3):
+            raise ValueError(f"Root/grouped JSONL mismatch for ID {key}")
+        if self.source == "mattermost":
+            for key in self.groups:
+                self.parent("channel", key)
+        for key in self.parents.missing(1):
+            kind, ident = json.loads(key)
+            if self.source == "youtrack" and kind in ("issue", "article"):
+                collection = kind + "s.jsonl"
+                missing = collection + "#" + segment(ident)
+                resources = self.report.get("resources", {})
+                if (missing in resources or resources.get(collection, {}).get("status") in
+                        ("partial", "unavailable")):
+                    continue
+            raise ValueError(f"Reference to missing {kind}: {ident}")
         if self.source not in ("jira", "mattermost"):
             return
         jira = self.source == "jira"
@@ -196,8 +250,6 @@ class HistoryLinks:
             if not jira and self.full:
                 for child in ("history", "reactions"):
                     archive.getinfo(f"{root}/{directory}/{child}.jsonl")
-            if not jira and not self.parents.get(json.dumps(["channel", key])):
-                raise ValueError(f"Missing channel {key}")
         for column in (("issues", "projects", "comments", "worklogs", "histories") if jira else
                        ("posts", "calls", "deleted_posts", "replies", "channels_discovered", "channels_read")):
             if self.report["counts"][column] != self.counts[column]:
@@ -337,7 +389,9 @@ def verify(path, *, previous=None, checkpoint=None, prepared=None, progress=None
                                     retained_batch.clear()
                     if links:
                         for target in links.observe(name, data, line):
-                            archive.getinfo(target)
+                            linked = archive.getinfo(target)
+                            if source == "jira" and linked.file_size != data["diff"]["size"]:
+                                raise ValueError(f"{name}:{i}: wrong diff size")
                     if name == "files.jsonl" and data.get("status") == "saved":
                         asset = archive.getinfo(data["archive_path"])
                         if asset.filename == "files.jsonl":

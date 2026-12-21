@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-from collections import deque
 import json
 import os
 from pathlib import Path
@@ -11,8 +10,9 @@ import sys
 import tempfile
 import time
 import unicodedata
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing, contextmanager, nullcontext
+from functools import lru_cache
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from mm_calls import ChannelCalls, write_index
@@ -89,7 +89,9 @@ class AttachmentQueue:
         self.client, self.archive, self.directory = client, archive, directory
         self.manifest, self.groups, self.pool = manifest, groups, pool
         self.paths, self.denied = Index(), Index()
-        self.pending = deque()
+        self.pending = {}
+        self.ready = Index()
+        self.next_ref = 0
         self.active = set()
         self.window = workers * 2 if pool else 1
         self.sequence = 0
@@ -105,36 +107,62 @@ class AttachmentQueue:
                 row = dict(file_id=key, post_id=post_id, channel_id=ref["channel_id"],
                            origin=ref["origin_kind"], origin_id=ref["origin_id"],
                            metadata=dict(metadata.get(key, {})))
-                local = job = None
-                if key not in self.active and key not in self.paths and key not in self.denied:
-                    self.active.add(key)
-                    self.sequence += 1
-                    local = self.directory / f"download-{self.sequence}"
-                    if self.pool:
-                        job = self.pool.submit(self.download, key, local)
-                self.pending.append((row, local, job))
-                if len(self.pending) >= self.window:
-                    self.publish()
+                position = self.sequence
+                self.sequence += 1
+                if key in self.active or key in self.paths or key in self.denied:
+                    # Repeated references alone may never fill the download window.
+                    if self.pending and next(iter(self.pending)).done():
+                        self.drain()
+                    self.record(position, row)
+                    continue
+                self.active.add(key)
+                local = self.directory / f"download-{position}"
+                if self.pool:
+                    job = self.pool.submit(self.download, key, local)
+                    self.pending[job] = position, row, local
+                    if len(self.pending) >= self.window:
+                        self.drain()
+                else:
+                    self.publish(position, row, local, None)
 
-    def publish(self):
-        row, local, job = self.pending.popleft()
+    def drain(self):
+        done, _ = wait(self.pending, return_when=FIRST_COMPLETED)
+        for job in sorted(done, key=lambda j: self.pending[j][0]):
+            self.publish(*self.pending.pop(job), job)
+
+    def publish(self, position, row, local, job):
         key = row["file_id"]
-        if local is not None:
-            self.active.remove(key)
-            try:
-                row["metadata"].update(job.result() if job else self.download(key, local))
-            except ExportError as exc:
-                if not (is_unavailable(exc) or is_unsupported(exc)):
-                    raise
-                self.denied[key] = str(exc)
-            else:
-                leaf = filename(row["metadata"].get("name") or "attachment")
-                self.paths[key] = f"files/{id_component(key)}/{leaf}"
-                archive_binary(self.archive, local, self.paths[key], getattr(self.client, "checkpoint", None))
-                local.unlink(missing_ok=True)
-                self.groups[row["channel_id"]]["files_saved_first_here"] += 1
-                if progress := getattr(self.client, "progress", None):
-                    progress.advance(objects=1)
+        self.active.remove(key)
+        try:
+            row["metadata"].update(job.result() if job else self.download(key, local))
+        except ExportError as exc:
+            if not (is_unavailable(exc) or is_unsupported(exc)):
+                raise
+            self.denied[key] = str(exc)
+        else:
+            leaf = filename(row["metadata"].get("name") or "attachment")
+            path = f"files/{id_component(key)}/{leaf}"
+            archive_binary(self.archive, local, path, getattr(self.client, "checkpoint", None))
+            self.paths[key] = path
+            local.unlink(missing_ok=True)
+            self.groups[row["channel_id"]]["files_saved_first_here"] += 1
+            if progress := getattr(self.client, "progress", None):
+                progress.advance(objects=1)
+        self.record(position, row)
+
+    def record(self, position, row):
+        # A slow download holds up only the manifest. Out-of-order references
+        # spill to SQLite; their binaries can already be packed and released.
+        if position != self.next_ref:
+            self.ready[str(position)] = row
+            return
+        while row is not None:
+            self.write_ref(row)
+            self.next_ref += 1
+            row = self.ready.pop(str(self.next_ref), None) if self.ready else None
+
+    def write_ref(self, row):
+        key = row["file_id"]
         if key in self.denied:
             row.update(status="unavailable", reason=self.denied[key])
         else:
@@ -146,7 +174,7 @@ class AttachmentQueue:
 
     def finish(self):
         while self.pending:
-            self.publish()
+            self.drain()
         return self.paths, self.denied
 
 
@@ -237,6 +265,8 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
     paths: dict[str, str] = {}
     denied = {}
     report = Report("Mattermost", full, workers, "Channels returned for the authenticated account")
+    # Cache only ID references. Profile updates still go directly to the catalog.
+    remember_author = lru_cache(maxsize=1024)(report.catalogs.user)
     r = report.data
     client.network_slots = AdaptiveLimit(workers)
 
@@ -311,7 +341,11 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
                         metadata = post.get("metadata") or {}
                         file_ids = list(dict.fromkeys([*(post.get("file_ids") or []),
                             *(f["id"] for f in metadata.get("files") or [] if isinstance(f, dict) and f.get("id"))]))
-                        report.catalogs.user(post.get("user_id"))
+                        author = post.get("user_id")
+                        if isinstance(author, str):
+                            remember_author(author)
+                        else:
+                            report.catalogs.user(author)
                         call_files = call_index.observe(post, file_ids)
                         row = {key: post.get(key) for key in COLUMNS}
                         row.update(channel_id=channel_id, file_ids=json.dumps(file_ids))

@@ -117,9 +117,12 @@ def save(out, scope, name, rows, visit=None, *, extra=False):
     return out.rows(path, chain([head], remaining()) if head is not None else (), scope=scope)
 
 
-def resources(api, out, scope, base, endpoints):
-    for name, params in endpoints:
+def resources(api, out, scope, base, endpoints, pool=None):
+    def fetch(endpoint):
+        name, params = endpoint
         save(out, scope, name, objects(api, f"{base}/{name}", params), extra=True)
+    for _ in (pool.ordered(fetch, endpoints) if pool else map(fetch, endpoints)):
+        pass
 
 
 def optional_file(out, scope, path, writer, expected=None, *, direct=False):
@@ -233,7 +236,7 @@ def actions(api, out, store, scope, base, cid=None):
         store.add(member, item, item["id"], merge=combine)
 
 
-def export_board(api, out, board_id):
+def export_board(api, out, board_id, pool):
     scope = f"boards/{segment(board_id)}"
     base = f"1/boards/{part(board_id)}"
     save(out, scope, "board", map(board_record, single(api, base, {
@@ -245,7 +248,7 @@ def export_board(api, out, board_id):
                          "orgMemberType": "true"}),
         ("customFields", None), ("checklists", {**ALL, "checkItems": "all", "checkItem_fields": "all"}),
         ("boardPlugins", None), ("plugins", None),
-    ])
+    ], pool)
     labels = save(out, scope, "labels", objects(api, base + "/labels", {**ALL, "limit": 1000}), extra=True)
     if labels == 1000:
         out.note(f"{scope}: labels reached Trello's 1000-label limit; there is no documented cursor.")
@@ -311,11 +314,11 @@ def export_card(api, out, listing, boards, files, store):
 
 
 def export_trello(api, out, args):
-    with closing(GroupedRows()) as store, closing(GroupedRows()) as cards:
-        export_workspaces(api, out, args, store, cards)
+    with closing(GroupedRows()) as store, closing(GroupedRows()) as cards, WorkPool(args.workers) as pool:
+        export_workspaces(api, out, args, store, cards, pool)
 
 
-def export_workspaces(api, out, args, store, cards):
+def export_workspaces(api, out, args, store, cards, pool):
     boards, workspaces = set(), set()
 
     def remember_board(row):
@@ -345,7 +348,7 @@ def export_workspaces(api, out, args, store, cards):
         resources(api, out, scope, base, [
             ("members", ALL), ("memberships", {"filter": "all", "member": "true"}),
             ("tags", None), ("pluginData", None), ("exports", None),
-        ])
+        ], pool)
         save(out, scope, "history", pages(api, base + "/actions", ACTIONS), extra=True)
         out.groups[scope] = {"workspace_id": oid}
 
@@ -355,7 +358,7 @@ def export_workspaces(api, out, args, store, cards):
         out.note("Binary downloads disabled by --quick.")
     # Finish discovery before dispatching each unique card once. Keep listings
     # on disk, separate from the store the card workers populate concurrently.
-    with closing(GroupedRows()) as listings, WorkPool(args.workers) as pool:
+    with closing(GroupedRows()) as listings:
         def discover(bid):
             discover_cards(api, out, bid, store, listings)
 
@@ -371,7 +374,7 @@ def export_workspaces(api, out, args, store, cards):
         def process(job):
             position, (bid, listing) = job
             if bid is not None:
-                return export_board(api, out, bid)
+                return export_board(api, out, bid, pool)
             member, row = export_card(api, out, listing, boards, not args.quick, store)
             cards.add(member, row, row["id"], position=position)
 
@@ -389,12 +392,12 @@ def export_workspaces(api, out, args, store, cards):
                 out.progress.advance(steps=1)
 
     for member in ("boards.jsonl", "workspaces.jsonl"):
-        out.rows(member, store.rows(member))
+        out.rows(member, store.encoded(member))
     for bid in sorted(boards):
         scope = "boards/" + segment(bid)
         for name, records in (("cards", cards), ("history", store)):
             member = f"{scope}/{name}.jsonl"
-            out.rows(member, records.rows(member), scope=scope)
+            out.rows(member, records.encoded(member), scope=scope)
 
 
 def main(argv=None):

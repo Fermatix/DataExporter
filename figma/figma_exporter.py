@@ -317,14 +317,14 @@ def export(api, out, args):
                 out.note(f"{key}: full geometry rejected (HTTP {exc.status}); saved document without vector paths.")
             if not isinstance(data.get("document"),dict):
                 raise ValueError("Figma returned no document.")
-            current.update(data)
+            stats["name"] = data.get("name")
+            stats["version"] = data.get("version")
+            stats["editor_type"] = data.get("editorType")
+            if not args.quick:
+                current.update(data)
             branches.extend(valid_key(item["key"]) for item in data.get("branches") or [])
             return data
         one("document", document)
-        if current:
-            stats["name"] = current.get("name")
-            stats["version"] = current.get("version")
-            stats["editor_type"] = current.get("editorType")
         def renders(nodes, version, fmt):
             for offset in range(0, len(nodes), 40):
                 batch = nodes[offset:offset+40]
@@ -356,7 +356,7 @@ def export(api, out, args):
                                     kind="file", scope=key, reason=result.get("error", "Null render"))
                     yield result
 
-        if current and not args.quick:
+        if current:
             thumbnail = current.get("thumbnailUrl")
             nodes = list(render_targets(current["document"]))
             current.clear()

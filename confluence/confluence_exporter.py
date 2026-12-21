@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import closing
+from functools import partial
 from html.parser import HTMLParser
 from hashlib import sha256
 from http.client import HTTPException
@@ -171,21 +172,26 @@ class Export:
         mode = self.one("site/space-role-mode", self.v2 + "space-role-mode")
         self.roles = bool(mode and mode.get("mode") in ("ROLES", "ROLES_TRANSITION"))
 
-    def site(self):
-        self.many("tasks", self.v2 + "tasks", {**STORAGE, "include-blank-tasks": "true"})
-        self.many("labels", self.v2 + "labels", {})
-        self.many("site/audit", self.v1 + "audit", offset=True)
-        for path in ("settings/systemInfo", "settings/lookandfeel", "audit/retention"):
+    def site(self, pool):
+        def setting(path):
             data = self.one("site/" + path, self.v1 + path)
             if path == "settings/systemInfo":
                 self.out.groups["knowledge_base_source"] = {
                     "source_url": self.api.base_url, "api": "Confluence Cloud v2/v1",
                     **{k: (data or {}).get(k) for k in ("cloudId", "commitHash", "edition")},
                 }
-        self.templates("site")
+        reads = [
+            partial(self.many, "tasks", self.v2 + "tasks", {**STORAGE, "include-blank-tasks": "true"}),
+            partial(self.many, "labels", self.v2 + "labels", {}),
+            partial(self.many, "site/audit", self.v1 + "audit", offset=True),
+            partial(self.templates, "site"),
+            *(partial(setting, path) for path in ("settings/systemInfo", "settings/lookandfeel", "audit/retention")),
+        ]
         if self.roles:
             for path in ("space-roles", "space-permissions"):
-                self.many("site/" + path, self.v2 + path)
+                reads.append(partial(self.many, "site/" + path, self.v2 + path))
+        for _ in pool.ordered(lambda read: read(), reads):
+            pass
 
     def file_link(self, url, target):
         # Space icons and parentless attachments can supply a site-context link.
@@ -407,8 +413,9 @@ class Export:
 
         def revisions(parent):
             for key in owners.rows(parent):
-                for item in self.comment_versions.rows(key):
-                    yield relocate(parent, item)
+                for staged in self.comment_versions.encoded(key):
+                    # Relocation changes the serialized image paths.
+                    yield relocate(parent, staged.data) if staged.data.get("embedded") else staged
 
         with closing(GroupedRows()) as owners:
             for key in self.comment_rows.buckets():
@@ -626,7 +633,7 @@ def export_fn(api, out, args):
         export.comment_rows, export.comment_versions = comments, revisions
         export.revision_pool = pool if args.workers > 1 else None
         export.inventory(pool)
-        site = pool.submit(export.site)
+        site = pool.submit(export.site, pool)
         for _ in independent_reads(export.process, jobs.take, pool):
             if out.progress:
                 out.progress.advance(steps=1)

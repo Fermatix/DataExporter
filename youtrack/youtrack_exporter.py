@@ -199,10 +199,11 @@ class Export:
             interrupted = exc
 
         recovered = 0
-        for key in self.membership[root]:
-            if key in listed:
-                continue
-            row = individual(key)
+        missing = (key for key in self.membership[root] if key not in listed)
+        # A recovered object can include a whole article. Consume the ordered,
+        # bounded results directly, without materializing the missing ID list.
+        recovered_rows = self.pool.ordered(individual, missing) if self.pool else map(individual, missing)
+        for row in recovered_rows:
             if row:
                 recovered += 1
                 yield row
@@ -321,7 +322,20 @@ class Export:
         saved, no_url, attempted = set(), set(), {}
 
         if root == PROJECTS:
-            self.read(template, path, directory + "/settings")
+            def project_section(child):
+                if child == "settings":
+                    self.read(template, path, directory + "/settings")
+                    return
+                def remember(item):
+                    self.membership[child][identifier(item)] = key
+                self.read(template + "/" + child, path + "/" + child, directory + "/" + child,
+                          remember if child in self.membership else None)
+
+            sections = ("settings", *CHILDREN[root])
+            reads = self.pool.ordered(project_section, sections) if self.pool else map(project_section, sections)
+            for _ in reads:
+                pass
+            return
         if root == "articles":
             self.article_revisions(path, directory)
             content = row.get("content")
@@ -370,9 +384,6 @@ class Export:
 
         for child in CHILDREN[root]:
             handler = {"attachments": binary, "comments": comment, "links": link}.get(child)
-            if root == PROJECTS and child in self.membership:
-                def handler(item):
-                    self.membership[child][identifier(item)] = key
             self.read(template + "/" + child, path + "/" + child, directory + "/" + child, handler)
         if root in ("issues", "articles"):
             self.out.rows(directory + "/reactions.jsonl", reactions(), scope=path)
@@ -473,7 +484,7 @@ def export_fn(api, out, args):
         for member in events.buckets():
             if member.startswith("issues/unassigned/"):
                 out.note("Some issues lack a visible project. Their events are in " + member)
-            out.rows(member, events.rows(member), scope=member.rsplit("/", 1)[0])
+            out.rows(member, events.encoded(member), scope=member.rsplit("/", 1)[0])
         if out.progress:
             out.progress.advance(steps=1)
 
