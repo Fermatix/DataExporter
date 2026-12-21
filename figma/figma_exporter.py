@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import struct
 import sys
+from threading import Lock
 from urllib.parse import urlsplit
 import zlib
 
@@ -236,6 +237,9 @@ def resolve_selection(args):
 def export(api, out, args):
     keys = list(map(file_key, args.file))
     folders = [container_id(folder, "folder") for folder in args.folder]
+    progress = out.progress
+    if progress:
+        progress.items("folders")
 
     def team_folders(team):
         found = []
@@ -293,7 +297,18 @@ def export(api, out, args):
             for children, found in pool.ordered(folder_contents, batch):
                 folders.extend(children)
                 keys.extend(found)
+                if progress:
+                    progress.advance(steps=1)
 
+    # Branches can appear inside documents and on multiple folder listings.
+    # Count them on discovery without resetting the rate between batches.
+    seen_files = set(keys)
+    discovery_lock = Lock()
+    if progress:
+        def context(p):
+            return (f"Folders: {len(visited)}\nVersions: {p.counts['versions']}"
+                    + ("" if args.quick else f"\nRenders saved: {p.counts['renders']}"))
+        progress.items("files", len(seen_files), context=context)
     def one_file(key):
         prefix = f"files/{segment(key)}/"
         path = f"/v1/files/{key}"
@@ -322,7 +337,14 @@ def export(api, out, args):
             stats["editor_type"] = data.get("editorType")
             if not args.quick:
                 current.update(data)
-            branches.extend(valid_key(item["key"]) for item in data.get("branches") or [])
+            with discovery_lock:
+                for item in data.get("branches") or []:
+                    branch = valid_key(item["key"])
+                    if branch not in seen_files:
+                        seen_files.add(branch)
+                        branches.append(branch)
+                if progress and branches:
+                    progress.advance(discovered=len(branches))
             return data
         one("document", document)
         def renders(nodes, version, fmt):
@@ -341,6 +363,8 @@ def export(api, out, args):
                         out.file(member, lambda t: _render(api, url, t, fmt), scope=key, recoverable=(500, 502, 503, 504))
                         if out.resources[member]["status"] == "saved":
                             result["requested_path"] = member
+                            if progress:
+                                progress.advance(count="renders")
                         else:
                             result["error"] = out.resources[member]["reason"]
                     return result
@@ -435,21 +459,24 @@ def export(api, out, args):
         def versions():
             listing = pages(api, path+"/versions", "versions", {"page_size":50})
             # A completed result holds an entire design: bound the lookahead.
-            yield from pool.ordered(version, listing, window=1 if args.quick else min(2, args.workers))
+            for record in pool.ordered(version, listing, window=1 if args.quick else min(2, args.workers)):
+                yield record
+                if progress:
+                    progress.advance(count="versions")
         rows("history", versions())
+        if progress:
+            progress.advance(steps=1)
         return branches
 
-    seen_files = set()
-    while batch := sorted(set(keys)-seen_files):
+    batch = sorted(seen_files)
+    while batch:
         keys = []
-        seen_files.update(batch)
-        if out.progress:
-            out.progress.phase("designs", len(batch))
         with WorkPool(args.workers) as pool:
             for branches in pool.ordered(one_file, batch):
                 keys.extend(branches)
-                if out.progress:
-                    out.progress.advance(steps=1)
+        batch = sorted(keys)
+    if progress:
+        progress.advance(force=True)
     if not args.quick:
         out.note("PNG: top-level objects, nested frames/components/sections/slides and nodes with export settings, at 1x. Null renders are counted per file.")
     out.note("Private plugin data and undiscovered teams/drafts are outside scope. Assets and comments can change during export.")

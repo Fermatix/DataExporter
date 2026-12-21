@@ -44,7 +44,7 @@ from shared.export_support import DEFAULT_WORKERS, Report, StagedMembers, archiv
 from shared.http_support import (DEFAULT_TIMEOUT, RETRYABLE_STATUSES, AdaptiveLimit, ConnectionPool,
                                  json_response, request_settings)
 from shared.export_stop import active_connection, pause
-from shared.export_run import checked_pages, export_run, retry_export
+from shared.export_run import ItemProgress, checked_pages, export_run, retry_export
 
 
 CSV_FIELDS = (
@@ -173,6 +173,18 @@ class JiraTransport:
         self.pool.close()
 
 
+class IssueProgress(ItemProgress):
+    """Only combine totals once every selected query has supplied its count."""
+    def __init__(self, projects):
+        self.queries = 1 if projects is None else projects
+        context = None if projects is None else lambda p: f"Projects: {p.counts['projects']}/{projects}"
+        super().__init__("issues", context)
+
+    def __call__(self, progress, now):
+        total = progress.total if progress.counts["queries"] == self.queries else None
+        return self.format(progress, now, total)
+
+
 class JiraClient:
     def __init__(
         self, url: str, token: str, email: str = "", jira_type: str = "auto",
@@ -188,7 +200,6 @@ class JiraClient:
         self.network_slots = AdaptiveLimit(DEFAULT_WORKERS)
         self.progress = self.checkpoint = None
         self.service_projects = set()
-        self.parallel_projects = False
         self.search_checks = {}
         self.review_sources = {}
         if not token:
@@ -433,15 +444,17 @@ class JiraClient:
             if not expected:
                 return
 
-    def project_groups(self, fields: list[str]) -> Iterator[tuple[str, Iterator[dict[str, Any]]]]:
-        projects = 0
-        for key in self.project_keys():
-            projects += 1
+    def project_groups(self, fields: list[str], archived=()) -> Iterator[tuple[str, Iterator[dict[str, Any]]]]:
+        projects = dict.fromkeys(self.project_keys())
+        projects.update(dict.fromkeys(sorted(archived)))
+        if self.progress:
+            self.progress.phase("issues", 0, render=IssueProgress(len(projects)))
+        for key in projects:
             yield key, self.project_issues(key, fields)
-        print(f"Обработано проектов: {projects}.", file=sys.stderr)
+        if not self.progress or not self.progress.tty:
+            print(f"Обработано проектов: {len(projects)}.", file=sys.stderr)
 
     def project_issues(self, key: str, fields: list[str]) -> Iterator[dict[str, Any]]:
-        print(f"Проект {key}: загружаю задачи…", file=sys.stderr)
         count = 0
         try:
             for issue in self.issues(project_jql(key), fields):
@@ -451,7 +464,8 @@ class JiraClient:
             raise JiraHTTPError(exc.status, f"Проект {key}: {exc}") from None
         except ExportError as exc:
             raise ExportError(f"Проект {key}: {exc}") from None
-        print(f"Проект {key}: задач {count}.", file=sys.stderr)
+        if not self.progress or not self.progress.tty:
+            print(f"Проект {key}: задач {count}.", file=sys.stderr)
 
     @checked_pages(ExportError)
     def issues(self, jql: str, fields: list[str]) -> Iterator[dict[str, Any]]:
@@ -461,6 +475,7 @@ class JiraClient:
         seen_tokens: set[str] = set()
         expected_total = None
         received = 0
+        track_total = self.progress and fields != ["key"]
         while True:
             payload: dict[str, Any] = {"jql": jql, "fields": fields, "maxResults": self.page_size}
             if jira_type == "cloud":
@@ -474,10 +489,11 @@ class JiraClient:
             batch = page.get("issues")
             if not isinstance(batch, list) or any(not isinstance(issue, dict) for issue in batch):
                 raise ExportError("Ответ Jira не содержит корректного списка issues.")
+            if track_total and type(page.get("total")) is int and page["total"] >= 0:
+                self.progress.advance(count="queries", discovered=page["total"])
+                track_total = False
             if jira_type == "server" and start == 0:
                 total = page.get("total")
-                if self.progress and type(total) is int and fields != ["key"] and not self.parallel_projects:
-                    self.progress.phase("query", total)
                 window = page.get("maxResultWindow")
                 window = window if type(window) is int and window > 0 else DEFAULT_RESULT_WINDOW
                 if type(total) is int and total > window:
@@ -522,6 +538,8 @@ class JiraClient:
 
         if expected_total is not None and received != expected_total:
             raise ExportError("Получены не все задачи, указанные в total Jira.")
+        if track_total:
+            self.progress.advance(count="queries", discovered=received)
         self.search_checks[jql] = {"rows": received, "server_total": expected_total,
                                    "check": "matched_total" if expected_total is not None else "pagination_only"}
 
@@ -772,12 +790,8 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
     r["unavailable"] = Index()
     projects = staging / "projects"
     projects.mkdir(parents=True)
-    if jql is None:
-        groups = client.project_groups(fields)
-    elif project is not None:
-        groups = [(project.strip(), client.issues(jql, fields))]
-    else:
-        groups = groupby(client.issues(jql, fields), key=issue_project)
+    if client.progress:
+        client.progress.phase("reading project directory")
 
     formatter = csv_formatter([*CSV_COLUMNS, *extra_fields], delimiter=delimiter)
     stems: dict[str, str] = {}
@@ -789,16 +803,14 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
         if inventory and jql is None:
             inventory.site()
             inventory.service_site()
-            def include_archived(live):
-                seen_projects = set()
-                for key, issues in live:
-                    seen_projects.add(key)
-                    yield key, issues
-                for key in sorted(inventory.archived_keys - seen_projects):
-                    yield key, client.project_issues(key, fields)
-            groups = include_archived(groups)
+        if jql is None:
+            groups = client.project_groups(fields, inventory.archived_keys if inventory else ())
+        else:
+            if client.progress:
+                client.progress.phase("issues", 0, render=IssueProgress(1 if project else None))
+            found = client.issues(jql, fields)
+            groups = [(project.strip(), found)] if project is not None else groupby(found, key=issue_project)
         project_workers = workers if jql is None else 1
-        client.parallel_projects = project_workers > 1
 
         def add_members():
             for directory in [staging, *(projects / name for name in stems.values())]:
@@ -908,6 +920,8 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
                                 count += 1
                                 if client.progress:
                                     client.progress.advance(objects=1, steps=1)
+                    if client.progress and not append:
+                        client.progress.advance(count="projects")
                     in_progress = None
         except KeyboardInterrupt as stop:
             # Ctrl+C: keep what was read. No further network requests; the files above are already closed.
@@ -923,12 +937,15 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
             report.write(archive)
             stop.partial_archive = True
             raise
+        if client.progress:
+            client.progress.advance(force=True)
+            client.progress.phase("packing project files")
         add_members()
         r["search_queries"] = dict(client.search_checks)
         if full:
             archived_queries = {project_jql(key) for key in inventory.archived_keys}
             if client.progress:
-                client.progress.phase("recheck", sum(query_counts.values()))
+                client.progress.items("issues", sum(query_counts.values()), context="Rechecking issue IDs")
             def recheck(item):
                 query, check = item
                 saved = query_counts.get(query, 0)
@@ -993,7 +1010,8 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
 
 def write_single(client, jql, dest, file_format, fields, extra_fields, delimiter, workers):
     client.network_slots = AdaptiveLimit(workers)
-    client.parallel_projects = jql is None and workers > 1
+    if client.progress and jql is not None:
+        client.progress.phase("issues", 0, render=IssueProgress(None))
     groups = client.project_groups(fields) if jql is None else [(None, client.issues(jql, fields))]
     count = 0
     with quick_project_reads(groups, dest.parent, workers if jql is None else 1) as groups, dest.open(
@@ -1016,8 +1034,12 @@ def write_single(client, jql, dest, file_format, fields, extra_fields, delimiter
                 count += 1
                 if client.progress:
                     client.progress.advance(objects=1, steps=1)
+            if client.progress and jql is None:
+                client.progress.advance(count="projects")
         if file_format == "json":
             handle.write("\n]\n")
+    if client.progress:
+        client.progress.advance(force=True)
     return count
 
 

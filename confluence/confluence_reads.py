@@ -1,4 +1,5 @@
 """Small adapters for Confluence's JSON contracts. The shared client owns all I/O."""
+from collections import Counter
 from contextlib import closing
 import json
 import sqlite3
@@ -75,6 +76,7 @@ class Jobs:
     """Disk-backed deduplication: global inventories, searches and replies overlap."""
     def __init__(self, path, progress=None):
         self.progress = progress
+        self.totals = Counter()
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.lock = Lock()
         self.db.execute("CREATE TABLE jobs (kind TEXT, id TEXT, data TEXT, UNIQUE(kind,id))")
@@ -100,8 +102,10 @@ class Jobs:
                 if owner and not any(previous.get(k) for k in owner):
                     self.db.execute("UPDATE jobs SET data=? WHERE kind=? AND id=?",
                                     (json.dumps({**previous, **owner}), kind, str(row["id"])))
-            if self.progress and inserted:
-                self.progress.advance(discovered=1)
+            if inserted:
+                self.totals[kind] += 1
+                if self.progress and kind == "pages":
+                    self.progress.advance(total=self.totals[kind])
             if kind == "attachments":
                 return owner
 

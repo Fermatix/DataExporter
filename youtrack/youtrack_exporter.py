@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-from collections import deque
 from contextlib import closing
 from http.client import IncompleteRead
 import sys
@@ -13,7 +12,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from shared.export_index import GroupedRows, IdSet, Index
-from shared.export_run import checked_pages, history_reads, validate_download
+from shared.export_run import ItemProgress, checked_pages, downloaded, history_reads, validate_download
 from shared.export_support import WorkPool
 from shared.http_support import TruncatedJSON
 from shared.service_export import ApiError, discovery_request, field_recovery, read_object, run_cli, segment
@@ -547,53 +546,19 @@ def load_plan(api, out):
     return plan, reason
 
 
-def downloaded(size):
-    return f"{size / 1e9:.2f} GB" if size >= 1e9 else f"{size / 1e6:.0f} MB"
-
-
-class IssueProgress:
+class IssueProgress(ItemProgress):
     """Project membership is an estimate until the global listing and recovery end."""
     def __init__(self, projects, known):
-        self.projects = projects
+        super().__init__("issues", projects)
         self.known = known
         self.listing = None
-        self.samples = deque()
-
-    def rate(self, progress, now):
-        # Sample only when rendering. Keep the last reading at or before the
-        # five-minute boundary as the baseline, or use the start of this phase.
-        if not self.samples:
-            self.samples.append((progress.since, 0))
-        if now > self.samples[-1][0]:
-            self.samples.append((now, progress.done))
-        while len(self.samples) > 1 and self.samples[1][0] <= now - 300:
-            self.samples.popleft()
-        start, previous = self.samples[0]
-        if now > start:
-            return (progress.done - previous) * 60 / (now - start)
-        return 0
 
     def __call__(self, progress, now):
-        done = progress.done
         listing = self.listing
         known = self.known if listing is None else listing["status"] == "read"
-        total = progress.total if known else None
-        lines = [self.projects, f"Issues: {done}/{total if total is not None else '?'}"]
-        if total:
-            lines[-1] += f" ({done / total:.2%})"
-        size = f"Downloaded: {downloaded(progress.bytes)}"
-        if listing is not None and done >= listing["count"]:
-            return "\n".join([*lines, size, "Reading remaining collections"])
-        rate = self.rate(progress, now)
-        speed = eta = "--"
-        if rate:
-            speed = f"{rate:.0f}" if rate >= 1 else f"{rate:.2f}"
-            if total and done < total:
-                minutes = round((total - done) / rate)
-                eta = f"{minutes // 60}h {minutes % 60:02}m" if minutes else "<1m"
-        elif now - progress.since >= 300:
-            speed = "0"
-        return "\n".join([*lines, f"Speed: {speed} issues/min", size, f"ETA issues: {eta}"])
+        finished = listing is not None and progress.done >= listing["count"]
+        return self.format(progress, now, progress.total if known else None,
+                           "Reading remaining collections" if finished else None)
 
 
 def export_fn(api, out, args):

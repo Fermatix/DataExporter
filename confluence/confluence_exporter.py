@@ -618,26 +618,41 @@ class Export:
             self.space(row, name, route, name)
         else:
             self.content(kind, row, name, route, name)
+        return kind
 
 
 def export_fn(api, out, args):
     out.note("Drafts are excluded. Purged content or app internals may be inaccessible. Search indexing and concurrent edits can leave gaps.")
     if args.quick:
         out.note("Attachment binaries and space icons skipped by request.")
-    if out.progress:
-        out.progress.phase("known content")
-    with (closing(Jobs(out.tmp / "confluence-jobs.sqlite", out.progress)) as jobs,
+    progress = out.progress
+    if progress:
+        progress.phase("listing spaces and pages")
+    with (closing(Jobs(out.tmp / "confluence-jobs.sqlite")) as jobs,
           closing(GroupedRows()) as comments, closing(GroupedRows()) as revisions,
           WorkPool(args.workers) as pool):
         export = Export(api, out, args, jobs)
         export.comment_rows, export.comment_versions = comments, revisions
         export.revision_pool = pool if args.workers > 1 else None
         export.inventory(pool)
+        if progress:
+            def context(p):
+                counts, totals = p.counts, jobs.totals
+                return (f"Spaces: {counts['spaces']}/{totals['spaces']}\n"
+                        f"Comments: {counts['comments']}/{sum(totals[k] for k in COMMENTS)}\n"
+                        f"Attachments: {counts['attachments']}/{totals['attachments']}")
+
+            # Space and tree traversal can still discover more pages.
+            jobs.progress = progress
+            progress.items("pages", jobs.totals["pages"], context=context)
         site = pool.submit(export.site, pool)
-        for _ in independent_reads(export.process, jobs.take, pool):
-            if out.progress:
-                out.progress.advance(steps=1)
+        for kind in independent_reads(export.process, jobs.take, pool):
+            if progress:
+                progress.advance(steps=int(kind == "pages"), count="comments" if kind in COMMENTS else kind)
         site.result()
+        if progress:
+            progress.advance(force=True)
+            progress.phase("writing comment history")
         export.publish_comments()
 
 

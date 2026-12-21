@@ -364,7 +364,7 @@ class Reviews:
         if not self.requests:
             return
         if self.client.progress:
-            self.client.progress.phase("pull requests", len(self.requests))
+            self.client.progress.items("pull requests", len(self.requests))
         combined = staging / "pull-requests.jsonl"
         with combined.open("wb") as out, prefetch(
                 lambda req: self.fetch(req, staging), self.requests.values(), workers) as results:

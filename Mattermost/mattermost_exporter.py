@@ -22,7 +22,7 @@ from mm_inventory import Inventory, RESERVED, id_component, is_unavailable
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from shared.export_support import DEFAULT_WORKERS, Report, StagedMembers, archive_binary, archive_options, archive_path, csv_formatter, prefetch, worker_count
 from shared.http_support import AdaptiveLimit
-from shared.export_run import archive_only, export_run, retry_export, RetryGaps
+from shared.export_run import ItemProgress, archive_only, export_run, retry_export, RetryGaps
 from shared.export_index import IdSet, Index
 from shared.export_guard import selection, check_selection
 from shared.export_verify import verify_replacement
@@ -147,7 +147,7 @@ class AttachmentQueue:
             local.unlink(missing_ok=True)
             self.groups[row["channel_id"]]["files_saved_first_here"] += 1
             if progress := getattr(self.client, "progress", None):
-                progress.advance(objects=1)
+                progress.advance(count="files")
         self.record(position, row)
 
     def record(self, position, row):
@@ -255,6 +255,29 @@ def refresh_channel(client, directory, channel, include_deleted):
     return channel, spool, state, check, deleted_error
 
 
+class PostProgress(ItemProgress):
+    """Keep streaming channel discovery. Only finished spools establish the post total."""
+    def __init__(self):
+        self.channels = None
+        super().__init__("posts", self.context_lines)
+
+    def listing(self, channels):
+        count = 0
+        for channel in channels:
+            count += 1
+            yield channel
+        self.channels = count
+
+    def context_lines(self, p):
+        total = self.channels if self.channels is not None else "?"
+        return (f"Channels: {p.counts['channels']}/{total}\n"
+                f"Posts read: {p.objects}\nFiles saved: {p.counts['files']}")
+
+    def __call__(self, progress, now):
+        total = progress.objects if progress.counts["fetched"] == self.channels else None
+        return self.format(progress, now, total)
+
+
 def build_zip(client: Client, directory: Path, target: Path, full: bool, workers: int, replacing=False) -> dict:
     formatter = csv_formatter(COLUMNS)
     channel_dir = directory / "channel"
@@ -269,6 +292,9 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
     remember_author = lru_cache(maxsize=1024)(report.catalogs.user)
     r = report.data
     client.network_slots = AdaptiveLimit(workers)
+    progress = getattr(client, "progress", None)
+    if progress:
+        progress.phase("reading teams and directories")
 
     with ZipFile(target, "x", ZIP_DEFLATED, compresslevel=2) as archive:
         inventory = Inventory(client, archive, indexed=True) if full else None
@@ -286,11 +312,17 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
             inventory.site(workers)
             inventory.supplements(include_deleted)
         channels_iter = inventory.channels() if inventory else client.channels()
+        if progress:
+            posts = PostProgress()
+            progress.phase("posts", render=posts)
+            channels_iter = posts.listing(channels_iter)
         def fetch(channel):
             if full and replacing:
                 result = refresh_channel(client, directory, channel, include_deleted)
             else:
                 result = spool_channel(client, directory, channel, full, include_deleted)
+            if progress:
+                progress.advance(count="fetched")
             if not inventory or workers == 1:
                 return result, None
             # Keep each worker's ZIP writes and coverage private until its turn.
@@ -366,12 +398,16 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
                                                 file_ids=call_files, metadata={})], post["id"])
                         else:
                             stats["file_references"] += len(file_ids) + len(call_files)
+                        if progress:
+                            progress.advance(steps=1)
                 for call in call_index.rows():
                     if call.get("unmatched"):
                         stats["unmatched_call_assets"] = stats.get("unmatched_call_assets", 0) + 1
                     json_line(calls, call)
                 spool.replace(channel_dir / "posts.jsonl")
                 add_post_outputs(archive, channel_dir, f"channels/{id_component(channel_id)}/")
+                if progress:
+                    progress.advance(count="channels")
             if full:
                 checkpoint = getattr(client, "checkpoint", None)
                 if (checkpoint and not checkpoint.retrying and getattr(client, "retry_after", 0) <= time.monotonic() and
@@ -388,6 +424,9 @@ def build_zip(client: Client, directory: Path, target: Path, full: bool, workers
                         json_line(manifest, dict(source="mattermost", file_id=key, origin_kind="emoji",
                                                  origin_id=key, name=leaf, size=info.file_size,
                                                  status="saved", archive_path=info.filename))
+        if progress:
+            progress.advance(force=True)
+            progress.phase("writing calls and channel files")
         call_count = write_index(archive, calls_path, paths, denied)
         archive.write(channels_path, "channels.jsonl")
         add_post_outputs(archive, directory)

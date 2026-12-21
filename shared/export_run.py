@@ -1,6 +1,7 @@
 """CLI run state: resumable network reads, independent of temporary ZIP staging."""
 from __future__ import annotations
 
+from collections import Counter, deque
 from contextlib import ExitStack, contextmanager
 from functools import wraps
 import hashlib
@@ -783,30 +784,95 @@ def _run_state(client, service, output, scope):
         raise RuntimeError(f"Export checkpoint error: {exc} ({path})") from None
 
 
+def downloaded(size):
+    return f"{size / 1e9:.2f} GB" if size >= 1e9 else f"{size / 1e6:.0f} MB"
+
+
+class ItemProgress:
+    """Render a rate for one kind of completed work, independently of API traffic."""
+    def __init__(self, unit, context=None):
+        self.unit = unit
+        self.context = context
+        self.samples = deque()
+
+    def rate(self, progress, now):
+        # Sample only when rendering. Keep the last reading at or before the
+        # five-minute boundary as the baseline, or use the start of this phase.
+        if not self.samples:
+            self.samples.append((progress.since, 0))
+        if now > self.samples[-1][0]:
+            self.samples.append((now, progress.done))
+        while len(self.samples) > 1 and self.samples[1][0] <= now - 300:
+            self.samples.popleft()
+        start, previous = self.samples[0]
+        if now > start:
+            return (progress.done - previous) * 60 / (now - start)
+        return 0
+
+    def __call__(self, progress, now):
+        return self.format(progress, now, progress.total)
+
+    def format(self, progress, now, total, status=None):
+        done = progress.done
+        unit = self.unit
+        extra = self.context(progress) if callable(self.context) else self.context
+        lines = [extra] if extra else []
+        if total is not None and done > total:
+            total = None  # The source may have changed since discovery.
+        lines.append(f"{unit.capitalize()}: {done}/{total if total is not None else '?'}")
+        if total:
+            lines[-1] += f" ({done / total:.2%})"
+        size = f"Downloaded: {downloaded(progress.bytes)}"
+        if status or done == total:
+            lines.append(size)
+            if status:
+                lines.append(status)
+            return "\n".join(lines)
+        rate = self.rate(progress, now)
+        speed = eta = "--"
+        if rate:
+            speed = f"{rate:.0f}" if rate >= 1 else f"{rate:.2f}"
+            if total and done < total:
+                minutes = round((total - done) / rate)
+                eta = f"{minutes // 60}h {minutes % 60:02}m" if minutes else "<1m"
+        elif now - progress.since >= 300:
+            speed = "0"
+        return "\n".join([*lines, f"Speed: {speed} {unit}/min", size, f"ETA {unit}: {eta}"])
+
+
 class Progress:
     """Rate-limit stderr output. ETA refers only to the named, measurable phase."""
     def __init__(self, service):
         self.service = service
         self.lock = Lock()
-        self.start = self.last = time.monotonic()
+        self.last = time.monotonic()
         self.tty = sys.stderr.isatty()
         self.lines = 1
-        self.objects = self.bytes = 0
+        self.bytes = 0
         self.phase("reading")
 
     def phase(self, label, total=None, *, render=None):
         with self.lock:
+            self.counts = Counter()
+            self.objects = 0
             self.label = label
             self.render = render
             self.total = total
             self.done = 0
             self.since = time.monotonic()
 
-    def advance(self, objects=0, received=0, steps=0, discovered=0, *, force=False):
+    def items(self, unit, total=None, *, context=None):
+        self.phase(unit, total, render=ItemProgress(unit, context))
+
+    def advance(self, objects=0, received=0, steps=0, discovered=0, *, count=None, total=None, force=False):
         with self.lock:
             self.objects += objects
             self.bytes += received
             self.done += steps
+            if count:
+                self.counts[count] += 1
+            if total is not None:
+                self.total = total
             if discovered:
                 self.total = (self.total or 0) + discovered
             now = time.monotonic()
@@ -818,22 +884,24 @@ class Progress:
         if self.render is not None and final is None:
             self._write(self.render(self, now))
             return
-        elapsed = max(now - self.start, 0.001)
-        rate = self.objects / elapsed
-        text = (f"{self.service}: {self.objects} objects ({rate:.1f}/s), "
-                f"{self.bytes / 1e9:.3f} GB downloaded ({self.bytes / elapsed / 1e6:.2f} MB/s)")
         if final is not None:
             hits, continued = final
-            text += f", {hits} reads reused"
+            text = f"{self.service} | Downloaded: {downloaded(self.bytes)} | {hits} reads reused"
             if continued:
                 text += f", {continued / 1e6:.2f} MB resumed"
-        elif self.total and 0 < self.done <= self.total:
-            remaining = (self.total - self.done) * (now - self.since) / self.done
+            self._write(text, final=True)
+            return
+        elapsed = max(now - self.since, 0.001)
+        text = f"{self.service}: {self.label}"
+        if self.total is not None:
+            text += f" {self.done}/{self.total}"
+        if self.total and 0 < self.done <= self.total:
+            remaining = (self.total - self.done) * elapsed / self.done
             minutes, seconds = divmod(round(remaining), 60)
-            text += f" | {self.label} {self.done}/{self.total} ETA {minutes // 60}:{minutes % 60:02}:{seconds:02}"
-        else:
-            text += f" | {self.label} ETA --"
-        self._write(text, final is not None)
+            text += f" ETA {minutes // 60}:{minutes % 60:02}:{seconds:02}"
+        if self.objects:
+            text += f" | Rows: {self.objects} ({self.objects / elapsed:.1f}/s)"
+        self._write(f"{text} | Downloaded: {self.bytes / 1e9:.3f} GB")
 
     def _write(self, text, final=False):
         if self.tty:

@@ -320,6 +320,9 @@ def export_trello(api, out, args):
 
 def export_workspaces(api, out, args, store, cards, pool):
     boards, workspaces = set(), set()
+    progress = out.progress
+    if progress:
+        progress.phase("listing workspaces and boards")
 
     def remember_board(row):
         boards.add(row["id"])
@@ -339,6 +342,8 @@ def export_workspaces(api, out, args, store, cards, pool):
     if not boards and not workspaces and all(name + ".jsonl#list" in out.resources for name in ("boards", "workspaces")):
         raise ValueError("Neither the board nor the workspace directory could be read.")
 
+    if progress:
+        progress.items("workspaces", len(workspaces))
     for oid in sorted(workspaces):
         base = f"1/organizations/{part(oid)}"
         scope = f"workspaces/{segment(oid)}"
@@ -351,6 +356,8 @@ def export_workspaces(api, out, args, store, cards, pool):
         ], pool)
         save(out, scope, "history", pages(api, base + "/actions", ACTIONS), extra=True)
         out.groups[scope] = {"workspace_id": oid}
+        if progress:
+            progress.advance(steps=1)
 
     out.note("Trello exports are permission-limited, live reads. Action feeds omit some "
              "event types and cannot recover deleted data. See trello/README.md for scope.")
@@ -361,6 +368,8 @@ def export_workspaces(api, out, args, store, cards, pool):
     with closing(GroupedRows()) as listings:
         def discover(bid):
             discover_cards(api, out, bid, store, listings)
+            if progress:
+                progress.advance(steps=1)
 
         def jobs():
             # Alternate batches of independent metadata and unique cards so
@@ -374,23 +383,30 @@ def export_workspaces(api, out, args, store, cards, pool):
         def process(job):
             position, (bid, listing) = job
             if bid is not None:
-                return export_board(api, out, bid, pool)
+                export_board(api, out, bid, pool)
+                if progress:
+                    progress.advance(count="boards")
+                return
             member, row = export_card(api, out, listing, boards, not args.quick, store)
             cards.add(member, row, row["id"], position=position)
+            if progress:
+                progress.advance(steps=1)
 
-        if out.progress:
-            out.progress.phase("boards", len(boards))
+        if progress:
+            progress.items("boards", len(boards), context="Discovering cards")
         for _ in bounded_map(pool, discover, sorted(boards), args.workers):
-            if out.progress:
-                out.progress.advance(steps=1)
-        if out.progress:
-            out.progress.phase("board details and cards", len(boards) + listings.count("cards"))
+            pass
+        if progress:
+            progress.items("cards", listings.count("cards"),
+                           context=lambda p: f"Boards: {p.counts['boards']}/{len(boards)}")
         # Slow cards must not block other jobs or keep finished cards in RAM.
         queue = enumerate(jobs(), 1)
         for _ in independent_reads(process, lambda n: islice(queue, n), pool):
-            if out.progress:
-                out.progress.advance(steps=1)
+            pass
 
+    if progress:
+        progress.advance(force=True)
+        progress.phase("writing cards and history")
     for member in ("boards.jsonl", "workspaces.jsonl"):
         out.rows(member, store.encoded(member))
     for bid in sorted(boards):
