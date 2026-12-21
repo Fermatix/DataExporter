@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from contextlib import closing
+from contextlib import closing, nullcontext
 from http.client import IncompleteRead
 import sys
 from concurrent.futures import FIRST_COMPLETED, wait
@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from shared.export_index import EncodedRow, GroupedRows, IdSet, Index
 from shared.export_run import ItemProgress, checked_pages, downloaded, history_reads, validate_download
 from shared.export_support import WorkPool
-from shared.http_support import TruncatedJSON
+from shared.http_support import TruncatedJSON, _SIGNED_LINK
 from shared.service_export import ApiError, InvalidDownload, discovery_request, field_recovery, read_object, run_cli, segment
 if __package__:
     from .yt_schema import Catalog, ReadPlan, narrow_fields, selections
@@ -125,8 +125,10 @@ def _read_fields(api, path, fields, params, note, member=None, *, activity_page=
         except (ApiError, TruncatedJSON) as exc:
             if isinstance(exc, ApiError) and exc.status not in (400, 403, 413, 414, 422, 500):
                 raise
-            # Retry the original request before diagnosing any required field.
-            hints.clear()
+            # Only a rejected projection disables the optimization for the
+            # route. Timeouts, truncation and 500s can be specific to one page.
+            if isinstance(exc, ApiError) and exc.status in (400, 403, 414, 422):
+                hints.clear()
         else:
             def strip(row):
                 return _HintedRow(row, names) if isinstance(row, dict) else row
@@ -240,7 +242,11 @@ def pages(api, path, fields, note, *, compatibility=None, hints=None, on_omissio
             return
         fresh = 0
         for row in batch:
-            key = row.get("id")
+            # Reject unusable IDs inside the tracked page read, before the
+            # caller consumes the row and loses its checkpoint association.
+            key = identifier(row) if path in CHILDREN or (
+                path.startswith(PROJECTS + "/") and path.endswith(("/issues", "/articles"))
+            ) else row.get("id")
             if key is not None and not seen.add(key):
                 note(f"{path}: {key} appeared twice while paging (edited during the export); kept the first copy")
                 continue
@@ -338,6 +344,7 @@ class Export:
         self.hints = {route: list(names) for route, names in EMPTY_HINTS.items()}
         self.pool = None
         self.membership = {"issues": Index(), "articles": Index()}
+        self.projects = IdSet()
         self.issue_index_complete = True
         self.events = None
         self.api, self.out, self.catalog = api, out, catalog
@@ -458,11 +465,18 @@ class Export:
                 else:
                     records = fetch()
             else:
-                record = _read_fields(self.api, path, fields, {}, self.out.note, member + ".jsonl",
-                                      compatibility=compatibility, hints=self.hints.get(template),
-                                      on_omission=self.omissions(member + ".jsonl"))
+                with history_reads() as reads:
+                    record = _read_fields(self.api, path, fields, {}, self.out.note, member + ".jsonl",
+                                          compatibility=compatibility, hints=self.hints.get(template),
+                                          on_omission=self.omissions(member + ".jsonl"))
                 if not isinstance(record, dict):
                     raise ValueError(f"Expected an object from {path}")
+                if template == PROJECTS + "/{id}" and record.get("id") != unquote(path.rsplit("/", 1)[1]):
+                    if reads:
+                        self.api.checkpoint.forget_reads(reads)
+                    self.out.gap(member + ".jsonl", kind="jsonl", scope=path,
+                                 reason="Missing or mismatched project ID", retryable=True)
+                    return
                 records = (record,)
             for record in records:
                 if visit is not None:
@@ -503,7 +517,10 @@ class Export:
                     raise  # Archive.rows already records 403, 404 and other optional statuses.
                 self.out.gap(member, kind="jsonl", scope=path, status=exc.status,
                              reason=f"Article history request failed: HTTP {exc.status}")
-            except (ValueError, TruncatedJSON) as exc:
+            except (ConnectionError, TimeoutError, IncompleteRead) as exc:
+                self.out.gap(member, kind="jsonl", scope=path, retryable=True,
+                             reason=f"Interrupted article history: {type(exc).__name__}")
+            except ValueError as exc:
                 self.out.gap(member, kind="jsonl", scope=path, reason=str(exc))
         with self.out.history(member):
             self.out.rows(member, events(), scope=path)
@@ -553,6 +570,32 @@ class Export:
         if self.out.resources[member]["status"] == "saved":
             saved.add(key)
 
+    def refresh_links(self, path, directory, failed, attempted, saved, no_url):
+        # Try links already present in comments first. Refresh the owner once,
+        # even when several attachments on the same issue have expired.
+        pending = failed.keys() - saved
+        if not pending:
+            return
+        checkpoint = getattr(self.api, "checkpoint", None)
+        try:
+            with checkpoint.live() if checkpoint else nullcontext():
+                for item in pages(self.api, path + "/attachments", "id,url,size", self.out.note):
+                    key = item.get("id")
+                    if key not in pending or not item.get("url"):
+                        continue
+                    if failed[key] is not None and failed[key] != item.get("size"):
+                        continue
+                    self.attachment(item, directory, saved, no_url, attempted)
+                    if key in saved:
+                        pending.remove(key)
+                        if not pending:
+                            return
+        except ApiError as exc:
+            if exc.status not in self.out.optional and exc.status not in CHILD_ERRORS:
+                raise
+        except (ConnectionError, TimeoutError, IncompleteRead):
+            pass  # The failed file already has a gap in the report.
+
     def details(self, root, row):
         key = identifier(row)
         path = root + "/" + quote(key, safe="")
@@ -561,6 +604,7 @@ class Export:
         saved, no_url, attempted = set(), set(), {}
 
         if root == PROJECTS:
+            self.projects.add(key)
             def project_section(child):
                 if child == "settings":
                     self.read(template, path, directory + "/settings")
@@ -593,9 +637,15 @@ class Export:
                 self.out.gap(directory + "/observation.jsonl", kind="jsonl", scope=path,
                              reason="Article returned without readable text after individual lookup")
 
+        failed_links = {}
         def binary(item):
             if not self.quick:
                 self.attachment(item, directory, saved, no_url, attempted)
+                ident = item["id"]
+                if ident not in saved and ident in attempted and _SIGNED_LINK.search((item.get("url") or "").encode()):
+                    entry = self.out.resources[attempted[ident][0]]
+                    if entry.get("http_status") in (403, 404, 410, *CHILD_ERRORS):
+                        failed_links[ident] = item.get("size")
 
         comments = []
         def comment(item):
@@ -652,13 +702,21 @@ class Export:
                 self.out.gap(member, kind="jsonl", scope=path, reason="Source comments incomplete")
             elif any(member + "#" + segment(cid) in self.out.resources for cid in comments):
                 self.out.gap(member, kind="jsonl", scope=path, reason="Reactions missing for one or more comments")
+        if failed_links:
+            self.refresh_links(path, directory, failed_links, attempted, saved, no_url)
         for missing in sorted(no_url - saved):
             member = f"{directory}/files/{segment(missing)}"
             if missing not in attempted:
                 self.out.gap(member, kind="file", scope=directory, reason="No usable download URL in attachment metadata")
                 self.out.note(f"{member}: no download URL in attachment metadata")
         if root == "issues" and self.available(template + "/activitiesPage"):
-            project = (row.get("project") or {}).get("id") or self.membership["issues"].get(key)
+            listed = self.membership["issues"].get(key)
+            project = (row.get("project") or {}).get("id") or listed
+            if project and (project not in self.projects or listed and project != listed):
+                self.out.gap("issues.jsonl#membership/" + segment(key), kind="jsonl", scope=path,
+                             reason=f"Project {project} conflicts with project inventory (listed: {listed})")
+                if project not in self.projects:
+                    project = None
             parent = "projects/" + segment(project) if project else "issues/unassigned"
             member = parent + "/history.jsonl"
             route = template + "/activitiesPage"

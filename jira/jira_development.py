@@ -78,6 +78,19 @@ def _record(item, provider, instance, collection):
     return row
 
 
+def _identity(item, instance, key):
+    """Local PR numbers and branch names are unique only within a repository."""
+    if item.get("url"):
+        return key
+    destination = item.get("destination")
+    repository = item.get("repository") or (destination.get("repository") if isinstance(destination, dict) else None)
+    if isinstance(repository, dict):
+        repository = repository.get("id") or repository.get("url") or repository.get("name")
+    if isinstance(instance, dict):
+        instance = instance.get("id") or instance.get("baseUrl") or instance.get("name")
+    return str(instance), str(item.get("repositoryId") or repository), key
+
+
 def _detail(data, result, kind, provider, expected, gaps, seen):
     label = f"{provider}/{kind}"
     if data.get("errors") or data.get("errorMessages") or data.get("isLast") is False:
@@ -86,7 +99,7 @@ def _detail(data, result, kind, provider, expected, gaps, seen):
     if not isinstance(groups, list):
         gaps.append(f"{label}: invalid detail")
         return
-    found = 0
+    found = set()
     for group in groups:
         if not isinstance(group, dict):
             gaps.append(f"{label}: invalid instance")
@@ -112,14 +125,15 @@ def _detail(data, result, kind, provider, expected, gaps, seen):
                 if row not in matches:
                     matches.append(row)
                     result.setdefault(collection, []).append(row)
+                # Count this response independently of overlapping detail routes.
                 if collection == _COLLECTIONS[kind]:
-                    found += 1
+                    found.add(_identity(item, instance, key))
         if extra:
             result.setdefault("other", []).append(dict(provider=provider, dataType=kind,
                                                        _instance=instance, data=extra))
     # Repository totals represent commits, not the number of repositories.
-    if not found or (kind in ("pullrequest", "branch", "review") and expected and found < expected):
-        gaps.append(f"{label}: received {found}, expected {expected or 'records'}")
+    if not found or (kind in ("pullrequest", "branch", "review") and expected and len(found) < expected):
+        gaps.append(f"{label}: received {len(found)}, expected {expected or 'records'}")
 
 
 def _failure(exc):

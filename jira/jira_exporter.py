@@ -1091,13 +1091,13 @@ def export_issues(
             raise
         if file_format == "zip" and client.checkpoint:
             client.checkpoint.check_publication(dest, output, report)
+        if overwrite and client.checkpoint:
+            client.checkpoint.close_archive()
+            if client.checkpoint.selection is not None:
+                check_selection(output, "jira", "full" if full else "quick", client.checkpoint.selection)
+        if file_format == "zip":
+            verify_replacement(dest, output if overwrite else None, client.checkpoint, report, client.progress)
         if overwrite:
-            if client.checkpoint:
-                client.checkpoint.close_archive()
-                if client.checkpoint.selection is not None:
-                    check_selection(output, "jira", "full" if full else "quick", client.checkpoint.selection)
-            if file_format == "zip":
-                verify_replacement(dest, output, client.checkpoint, report, client.progress)
             os.replace(dest, output)
         else:
             try:

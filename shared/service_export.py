@@ -26,12 +26,13 @@ import zlib
 
 from .export_catalog import Catalogs
 from .export_index import EncodedRow, IdSet, Index
-from .export_guard import binary_key, selection, check_selection, lost_history, segment
-from .export_verify import verify_replacement
+from .export_guard import ActivityChecks, binary_key, selection, check_selection, lost_history, segment
+from .export_verify import design_version, verify_replacement
 from .export_report import EXPORTER_VERSION, finalize, write_json
 from .export_support import DEFAULT_WORKERS, archive_binary, archive_options, archive_path, timestamp
 from .export_stop import pause as wait_retry
 from .export_run import archive_only, checked_pages, download_file, export_run, retry_export, RetryGaps, history_reads
+from .export_run import PREFIX_BYTES, validate_prefix
 from .http_support import (RETRYABLE_STATUSES, AdaptiveLimit, ConnectionPool, TruncatedJSON,
                            error_preview, json_response, request_settings)
 
@@ -62,6 +63,29 @@ def field_recovery():
 
 class InvalidDownload(ValueError):
     """A rejected optional asset; other downloads can continue."""
+
+
+def download_asset(fetch, url, target, *, image=True):
+    """Reject web error pages without decoding images or limiting their formats."""
+    inspected = False
+
+    def check(head):
+        nonlocal inspected
+        inspected = True
+        head = head.removeprefix(b"\xef\xbb\xbf").lstrip().lower()
+        if head.startswith((b"<!--", b"<?xml")):
+            head = re.sub(br"<!--.*?-->|<\?xml[^>]+>", b"", head, flags=re.S).lstrip()
+        if not head or re.match(br"<!doctype\s+html\b|<(?:html|head|body|title)\b", head):
+            raise InvalidDownload("Expected an asset, received an empty response or HTML")
+        if image and (head.startswith((b"{", b"[")) or re.match(br"<error\b", head)):
+            raise InvalidDownload("Expected an image, received a service error")
+
+    with validate_prefix(check):
+        size = fetch(url, target)
+    if not inspected:
+        with target.open("rb") as stream:
+            check(stream.read(PREFIX_BYTES))
+    return size
 
 
 class ApiError(Exception):
@@ -577,6 +601,10 @@ class Archive:
         self.workers = workers
         self.started = timestamp()
         self.groups, self.resources, self.paths = {}, Index(), Index()
+        replacing = bool(checkpoint and checkpoint.prior_output and checkpoint.prior_output.is_file())
+        self.revision_reads = Index() if replacing else None
+        self.activities = ActivityChecks(replacing) if service == "youtrack" and checkpoint else None
+        self.check_designs = service == "figma" and not replacing
         self.active = {}
         self.sequence = 0
         self.mode = "full"
@@ -635,6 +663,8 @@ class Archive:
     @checked_pages(ValueError, KeyError, TypeError, AttributeError)
     def rows(self, path, iterable, *, scope=None):
         entry, local = self._begin(path, scope, "jsonl")
+        digest = hashlib.sha256() if self.activities and self.activities.matches(path) else None
+        versions = IdSet() if self.check_designs and path.startswith("files/") and path.endswith("/history.jsonl") else None
         with ExitStack() as stack:
             f = None
             small = bytearray()
@@ -643,6 +673,8 @@ class Archive:
                     line = None
                     if isinstance(row, EncodedRow):
                         row, line = row
+                    if versions is not None and not versions.add(design_version(path, row)):
+                        raise ValueError(f"{path}: duplicate design version")
                     self.catalogs.observe(path, row)
                     if self.progress:
                         self.progress.advance(objects=1)
@@ -650,6 +682,10 @@ class Archive:
                     if not document:
                         if line is None:
                             line = json.dumps(row, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+                        if digest is not None:
+                            self.activities.add(path, row)
+                            digest.update(line.encode("utf-8"))
+                            digest.update(b"\n")
                         if f is None and len(small) + len(line) < 8192:
                             encoded = line.encode("utf-8")
                             if len(small) + len(encoded) < 8192:
@@ -676,6 +712,8 @@ class Archive:
             else:
                 if entry["status"] == "reading":
                     entry["status"] = "read"
+        if digest is not None:
+            self.activities.digests[path] = digest.digest()
         if entry["count"] or entry["status"] == "read":
             with self.lock:
                 self.paths[path] = self.small.append(small) if small else (local if entry["count"] else None)
@@ -688,9 +726,12 @@ class Archive:
     @contextmanager
     def history(self, path):
         with history_reads() as keys:
-            yield
-        if self.checkpoint and self.resources[path]["status"] != "read":
-            self.checkpoint.forget_reads(keys)
+            yield keys
+        if self.checkpoint and keys:
+            if self.revision_reads is not None:
+                self.revision_reads[path] = list(keys)
+            if self.resources[path]["status"] != "read":
+                self.checkpoint.forget_reads(keys)
 
     def _records(self, path):
         local = self.paths.get(path)
@@ -749,13 +790,21 @@ class Archive:
         finalize(report, overwrite and os.path.lexists(output), self.checkpoint)
         self.small.flush()
         if overwrite and output.is_file() and self.service in ("confluence", "youtrack"):
-            loss = lost_history(output, self._records, self.paths)
-            if loss:
-                if self.checkpoint:
+            # There is only one retry pass. Evict every affected history before it starts.
+            reason = None
+            for root, message in lost_history(output, self._records, self.paths):
+                reason = reason or message
+                if not self.checkpoint:
+                    break
+                keys = self.revision_reads and self.revision_reads.get(root + "/history.jsonl")
+                if not keys:
                     self.checkpoint.discard_json()
+                    break
+                self.checkpoint.forget_reads(keys)
+            if reason:
                 if allow_retry:
                     raise RetryGaps
-                raise RuntimeError(f"Missing or changed previously saved history: {loss}. Previous ZIP preserved.")
+                raise RuntimeError(f"Missing or changed previously saved history: {reason}. Previous ZIP preserved.")
         zpath = self.tmp / "result.zip"
         if self.progress:
             self.progress.phase("packing", len(self.paths))
@@ -806,10 +855,11 @@ class Archive:
         zpath.chmod(0o600)
         if self.checkpoint:
             self.checkpoint.check_publication(zpath, output, report)
+        if overwrite and "selection" in report:
+            check_selection(output, self.service, self.mode, report["selection"])
+        verify_replacement(zpath, output if overwrite else None, self.checkpoint, report, self.progress,
+                           activities=self.activities)
         if overwrite:
-            if "selection" in report:
-                check_selection(output, self.service, self.mode, report["selection"])
-            verify_replacement(zpath, output, self.checkpoint, report, self.progress)
             os.replace(zpath, output)
         else:
             os.link(zpath, output)

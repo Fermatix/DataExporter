@@ -8,9 +8,17 @@ import sqlite3
 import zlib
 from zipfile import ZipFile, BadZipFile
 
-from .export_guard import FailedSections, binary_key, identities, protect_refresh, segment, stamp, tracked
+from .export_guard import ActivityChecks, FailedSections, binary_key, identities, protect_refresh, segment, stamp, tracked
 from .export_index import IdSet, Index
 from .export_report import read_large_report
+
+
+def design_version(name, row):
+    version = row["version"]["id"]
+    if "file" in row and (row["file"].get("version") != version or
+                          not isinstance(row["file"].get("document"), dict)):
+        raise ValueError(f"{name}: mismatched historical document")
+    return version
 
 
 class _Presence:
@@ -178,9 +186,7 @@ class HistoryLinks:
             return
         kind, parent, filename = parts
         if self.source == "figma" and kind == "files" and filename == "history.jsonl":
-            if "file" in row and (row["file"].get("version") != row["version"]["id"]
-                                  or not isinstance(row["file"].get("document"), dict)):
-                raise ValueError(f"{name}: mismatched historical document")
+            design_version(name, row)
         if not self.full:
             return
         if self.source == "jira" and kind == "projects":
@@ -263,6 +269,15 @@ def check_resources(report, totals, archive):
     groups = report.get("groups", {})
     resources = report.get("resources")
     current = report.get("schema_version", 0) >= 3
+    if current and source == "mattermost":
+        for item in report.get("inventory", {}).get("objects", ()):
+            path = item.get("path")
+            # Posts and profiles are merged; these other collections map
+            # one-to-one to ZIP members, including an empty successful list.
+            if (item.get("scope") in ("site", "team", "channel") and path
+                    and path not in ("channels.jsonl", "users.jsonl") and path.endswith(".jsonl")
+                    and item.get("status") in ("ok", "partial") and totals.get(path) != item["count"]):
+                raise ValueError(f"{path}: record count differs from inventory")
     if current and source in ("trello", "youtrack", "figma", "confluence") and not resources:
         raise ValueError("Missing resource inventory")
     if not resources:
@@ -301,22 +316,25 @@ def check_resources(report, totals, archive):
             raise ValueError(f"Unreported JSONL member: {name}")
 
 
-def verify_replacement(candidate, previous, checkpoint, report, progress):
-    """Check the closed staging ZIP before the atomic rename."""
-    if not previous.is_file():
-        return
+def verify_replacement(candidate, previous, checkpoint, report, progress, *, activities=None):
+    """Check the closed staging ZIP before publishing it, including first runs."""
+    if previous is not None and not previous.is_file():
+        previous = None
     try:
-        verify(candidate, previous=previous, checkpoint=checkpoint, prepared=report, progress=progress)
+        verify(candidate, previous=previous, checkpoint=checkpoint, prepared=report, progress=progress,
+               activities=activities)
     except (OSError, EOFError, ValueError, BadZipFile, KeyError, TypeError, AttributeError,
             RuntimeError, zlib.error) as exc:
         if checkpoint:
             checkpoint.discard_json()
         if isinstance(exc, RuntimeError) and "Previous ZIP preserved" in str(exc):
             raise
+        if previous is None:
+            raise RuntimeError(f"Cannot verify new ZIP: {exc}. Archive not published.") from exc
         raise RuntimeError(f"Cannot verify replacement: {exc}. Previous ZIP preserved.") from exc
 
 
-def verify(path, *, previous=None, checkpoint=None, prepared=None, progress=None):
+def verify(path, *, previous=None, checkpoint=None, prepared=None, progress=None, activities=None):
     with ZipFile(path) as archive:
         if len(archive.NameToInfo) != len(archive.filelist):
             raise ValueError("Duplicate archive member")
@@ -339,6 +357,8 @@ def verify(path, *, previous=None, checkpoint=None, prepared=None, progress=None
         sections = FailedSections(source, report) if previous else None
         retained_batch = []
         links = HistoryLinks(report) if report.get("schema_version", 0) >= 3 else None
+        if source == "youtrack" and activities is None and (links or previous):
+            activities = ActivityChecks(previous is not None)
         if "selection" in report and archive.comment != stamp(source, mode, report["selection"]):
             raise ValueError("Selection metadata mismatch")
         for name in ("report.txt", "users.jsonl", "files.jsonl"):
@@ -356,8 +376,12 @@ def verify(path, *, previous=None, checkpoint=None, prepared=None, progress=None
             name = info.filename
             if name == "report.json":
                 continue
+            binary = binary_key(source, name)
+            # The writer has already streamed these bytes. Validate names,
+            # sizes and references below; offline verification still reads CRCs.
+            if binary and prepared is not None and previous is None:
+                continue
             with archive.open(info) as stream:
-                binary = binary_key(source, name)
                 if name.endswith(".json") and not binary:
                     json.load(stream)
                     continue
@@ -368,6 +392,25 @@ def verify(path, *, previous=None, checkpoint=None, prepared=None, progress=None
                 totals[name] = 0
                 protected = links and tracked(source, name)
                 group = sections.group(name) if sections else None
+                activity = activities and activities.matches(name)
+                indexed = activity and name in activities.digests
+                # Large designs were checked before encoding. On a first export
+                # validate their CRC and row count without rebuilding the tree.
+                design = (source == "figma" and prepared is not None and previous is None
+                          and name.startswith("files/") and name.count("/") == 2
+                          and name.endswith(("/document.jsonl", "/history.jsonl")))
+                if (indexed and not group) or design:
+                    digest = hashlib.sha256() if indexed else None
+                    while chunk := stream.read(256 * 1024):
+                        if digest is not None:
+                            digest.update(chunk)
+                        totals[name] += chunk.count(b"\n")
+                    if digest is not None and digest.digest() != activities.digests[name]:
+                        raise ValueError(f"{name}: staged history differs from written records")
+                    records += totals[name]
+                    continue
+                if activity:
+                    protected = False
                 seen = IdSet() if protected else None
                 legacy_edits = Counter() if name.endswith("/edit_history.jsonl") else None
                 for i, line in enumerate(stream, 1):
@@ -378,12 +421,14 @@ def verify(path, *, previous=None, checkpoint=None, prepared=None, progress=None
                     records += 1
                     totals[name] += 1
                     if not isinstance(data, dict):
-                        if protected:
+                        if protected or activity:
                             raise ValueError(f"{name}:{i}: expected an object")
                         del data, line
                         continue
                     if group:
                         retained_batch.extend(json.dumps(identity) for identity in sections.identities(group, data))
+                    if activity and not indexed:
+                        activities.add(name, data)
                     if protected:
                         for identity in identities(source, name, data, mode == "full",
                                                    inventory=report.get("inventory", {}), replacing=previous is not None,
@@ -408,7 +453,8 @@ def verify(path, *, previous=None, checkpoint=None, prepared=None, progress=None
                             raise ValueError(f"{name}:{i}: invalid reference to the catalog")
                         if data.get("size") is not None and asset.file_size != data["size"]:
                             raise ValueError(f"{name}:{i}: wrong file size")
-                        files.add(asset.filename)
+                        if files.add(asset.filename) and links and source == "mattermost" and asset.filename.startswith("files/"):
+                            links.parent("call file", [data["file_id"], asset.filename], present=True)
                     if name == "issues.jsonl" and source == "jira":
                         for entry in (data.get("fields") or {}).get("attachment") or []:
                             if entry.get("archivePath"):
@@ -418,12 +464,17 @@ def verify(path, *, previous=None, checkpoint=None, prepared=None, progress=None
                             for item in data.get(key, []):
                                 if item.get("status") == "saved":
                                     archive.getinfo(item["archive_path"])
+                                    if links:
+                                        links.parent("call file", [item["file_id"], item["archive_path"]])
                     if source == "figma" and name.endswith(("renders.jsonl", "/fills.jsonl")):
                         if data.get("requested_path") and not data.get("error"):
                             archive.getinfo(data["requested_path"])
                     # A single Figma revision can occupy hundreds of MiB once parsed.
                     del data, line
         if links:
+            if activities:
+                for issue in activities.issues:
+                    links.parent("issue", issue)
             links.check(totals, archive)
             if not report.get("catalogs"):
                 raise ValueError("Missing archive catalog counts")
@@ -448,7 +499,7 @@ def verify(path, *, previous=None, checkpoint=None, prepared=None, progress=None
             if progress:
                 progress.phase("checking previous IDs")
             protect_refresh(previous, archive, source, checkpoint, retained=retained, full=mode == "full",
-                            report=report, sections=sections)
+                            report=report, sections=sections, activities=activities)
         return f"OK: {len(archive.filelist)} members, {records} JSONL rows. Export outcome: {report['outcome']}"
 
 

@@ -41,6 +41,8 @@ _SYNC_BYTES = 16 * 1024 * 1024
 
 
 _validation = ContextVar("download_validation", default=None)
+_prefix_check = ContextVar("download_prefix_check", default=None)
+PREFIX_BYTES = 4096
 _archive_only = ContextVar("archive_only", default=False)
 _asset = ContextVar("download_asset", default=None)
 
@@ -71,6 +73,16 @@ def archive_only(enabled=True, *, asset=None):
 
 class RetryPrior(Exception):
     """A previous ZIP failed its CRC while streaming; rebuild with normal downloads."""
+
+
+@contextmanager
+def validate_prefix(check):
+    """Inspect a bounded prefix before the transfer becomes a reusable file."""
+    token = _prefix_check.set(check)
+    try:
+        yield
+    finally:
+        _prefix_check.reset(token)
 
 
 @contextmanager
@@ -127,8 +139,9 @@ _history = ContextVar("history_reads", default=None)
 
 
 @contextmanager
-def history_reads():
-    keys = set()
+def history_reads(keys=None):
+    if keys is None:
+        keys = set()
     token = _history.set(keys)
     try:
         yield keys
@@ -230,6 +243,7 @@ class Download:
         self.conditional = False
         self.member = None
         self.deferred = False
+        self.prefix = None
 
     def restore(self, row):
         size, total, etag, source, checksum, complete, revalidate, request = row
@@ -333,6 +347,7 @@ class Download:
         else:
             raise ValueError("Unexpected partial file response.")
         start = saved = self.offset
+        capture = not start and _prefix_check.get() is not None
         if not start:
             # A full replacement can use the space held by the obsolete cached body.
             self.path.unlink(missing_ok=True)
@@ -348,6 +363,9 @@ class Download:
                         self.reset()
                         raise ValueError("File exceeds its expected size.")
                     target.write(chunk)
+                    if capture:
+                        self.prefix = chunk[:PREFIX_BYTES]
+                        capture = False
                     self.sha.update(chunk)
                     self.offset += len(chunk)
                     if self.progress:
@@ -426,6 +444,16 @@ def download_file(client, key, target, fetch, expected=None, *, replace=False, u
             try:
                 if not transfer.deferred and path.stat().st_size != transfer.total:
                     raise ValueError("Downloaded file size mismatch.")
+                if inspect := _prefix_check.get():
+                    # Resume and 304 reuse may have no fresh first chunk.
+                    head = transfer.prefix
+                    if head is None or len(head) < min(transfer.total, PREFIX_BYTES):
+                        try:
+                            with (checkpoint.prior.open(transfer.member) if transfer.deferred else path.open("rb")) as source:
+                                head = source.read(PREFIX_BYTES)
+                        except (BadZipFile, EOFError, zlib.error, KeyError) as exc:
+                            raise ValueError("Invalid cached asset") from exc
+                    inspect(head)
                 if check := _validation.get():
                     check(path, transfer.total)
             except ValueError:
@@ -571,6 +599,7 @@ class Checkpoint:
         with self.lock:
             self.invalid = True
             self.db.execute("DELETE FROM reads")
+            self.db.execute("DELETE FROM volatile")
             self.db.execute("UPDATE files SET revalidate=1 WHERE complete=1")
             self.commit()
 

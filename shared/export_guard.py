@@ -136,7 +136,8 @@ def lost_history(output, rows, members):
                 available = {(key, field): value for key, field, value in _revisions(root, rows, members)}
                 for key, field, value in _revisions(root, previous, old.NameToInfo):
                     if available.get((key, field)) != value:
-                        return f"{root}: revision {key} ({field})"
+                        yield root, f"{root}: revision {key} ({field})"
+                        break
     except (BadZipFile, EOFError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise RuntimeError("Could not verify previous article history. Previous ZIP preserved.") from exc
 
@@ -167,7 +168,7 @@ _TRACKED = {
     "jira": r"issues|(?:archived-)?projects|projects/[^/]+/(?:history|issue-details)|development/pull-requests",
     "mattermost": r"channels|posts|calls|channels/[^/]+/(?:history|reactions)|inventory/post/[^/]+/(?:edit_history|reactions)",
     "trello": r"boards|workspaces|boards/[^/]+/cards|(?:boards|workspaces)/[^/]+/history",
-    "youtrack": r"projects|issues|articles|(?:issues|articles)/[^/]+/comments|issues/[^/]+/activities|"
+    "youtrack": r"projects|issues|articles|(?:issues|articles)/activities|(?:issues|articles)/[^/]+/comments|issues/[^/]+/activities|"
                 r"(?:projects/[^/]+|issues/unassigned)/history",
     "confluence": r"spaces-(?:current|archived)|(?:pages|blogposts)(?:-archived|-trashed|-deleted)?|attachments|"
                   r"databases/[^/]+/(?:fields|views|entries)|"
@@ -180,6 +181,55 @@ _TRACKED = {service: re.compile(r"(?:" + paths + r")\.jsonl") for service, paths
 
 def tracked(service, path):
     return service in _TRACKED and _TRACKED[service].fullmatch(path)
+
+
+class ActivityChecks:
+    """One bounded index entry per YouTrack event, independent of project moves."""
+    matches = re.compile(r"(?:(?:issues|articles|issues/[^/]+)/activities|"
+                         r"(?:projects/[^/]+|issues/unassigned)/history)\.jsonl").fullmatch
+
+    def __init__(self, replacing):
+        self.replacing = replacing
+        self.events = Index()
+        self.issues = IdSet()
+        self.digests = {}
+
+    @staticmethod
+    def event(path, row):
+        if "issue_id" in row:
+            owner, event = "issue/" + segment(row["issue_id"]), row["activity"]
+        elif path.count("/") == 2:  # Older archives stored activities per issue.
+            owner, event = "issue/" + path.split("/")[1], row
+        else:
+            owner, event = path.split("/")[0], row
+        return owner + "/" + event["id"], event
+
+    @staticmethod
+    def fingerprint(value):
+        # Text is immutable, whereas embedded profiles can be renamed.
+        if isinstance(value, str):
+            return hashlib.sha256(value.encode()).hexdigest()
+        return True if value is not None and value != [] else None
+
+    def add(self, path, row):
+        key, event = self.event(path, row)
+        if "issue_id" in row:
+            self.issues.add(row["issue_id"])
+        fields = None
+        if self.replacing:
+            fields = (self.fingerprint(event.get("added")), self.fingerprint(event.get("removed")))
+        if not self.events.insert(key, fields):
+            raise ValueError(f"{path}: duplicate activity {key}")
+
+    def check_previous(self, path, row, fail):
+        key, event = self.event(path, row)
+        current = self.events.get(key)
+        if current is None:
+            fail(f"Missing previously saved activity in {path}: {key}")
+        for field, value in zip(("added", "removed"), current):
+            before = self.fingerprint(event.get(field))
+            if before is not None and (value is None or before is not True and before != value):
+                fail(f"Changed or missing {field} for event {event['id']} in {path}")
 
 
 def _jira_sections(row):
@@ -230,12 +280,19 @@ def _jira_details(path, row, inventory):
 
 
 def _geometry(root, version, document):
-    """Keep only one digest per path type and immutable version, not an index per node."""
+    """Keep bounded fingerprints for node structure, text and optional geometry."""
     digests = {}
     pending = [document]
     while pending:
         node = pending.pop()
-        pending.extend(node.get("children") or ())
+        children = node.get("children") or ()
+        pending.extend(children)
+        if version is not None and (node.get("id") or children or "characters" in node):
+            if "nodes/text" not in digests:
+                digests["nodes/text"] = hashlib.sha256()
+            digests["nodes/text"].update(json.dumps(
+                [node.get("id"), node.get("type"), len(children), node.get("characters")],
+                ensure_ascii=False, separators=(",", ":")).encode())
         for field in ("fillGeometry", "strokeGeometry"):
             paths = node.get(field)
             if not paths:
@@ -326,12 +383,7 @@ def identities(service, path, row, full, *, inventory=None, replacing=True, lega
     elif service == "trello":
         yield ("cards" if leaf == "cards" else root.split("/")[0] + " action"), key
     elif service == "youtrack":
-        if leaf == "history":
-            yield "activity", segment(row["issue_id"]), row["activity"]["id"]
-        elif leaf == "activities":
-            yield "activity", root.split("/")[-1], key
-        else:
-            yield "comment", root, key
+        yield "comment", root, key
     elif service == "confluence":
         if root.startswith("databases/") and leaf in ("fields", "views", "entries"):
             if key is not None:
@@ -541,7 +593,12 @@ class FailedSections:
         for gap in report.get("gaps", ()):
             path = gap["path"]
             member, _, suffix = path.partition("#")
-            if service == "youtrack" and suffix.startswith("fields/"):
+            if service == "jira" and path.startswith("issues/") and path.endswith(("/comment", "/worklog")):
+                _, issue, field = path.split("/", 2)
+                watch("issues.jsonl", issue, [field])
+            elif service == "trello" and member.endswith("/history.jsonl") and suffix == "board":
+                self.members.add(member)
+            elif service == "youtrack" and suffix.startswith("fields/"):
                 spec = report["resources"][path]["projection"]
                 for key in spec["ids"] or [None]:
                     watch(member, [spec["owner"], key], spec["fields"])
@@ -564,6 +621,8 @@ class FailedSections:
         if not self.members:
             return None
         # Cards can change boards, replies can move between comment groups.
+        if path in self.members:
+            return path
         if self.service in ("trello", "confluence"):
             path = path.rsplit("/", 1)[-1]
         return path if path in self.members else None
@@ -577,7 +636,17 @@ class FailedSections:
             for name, value in row.items():
                 if name != "source" and _filled(value):
                     yield "profile", uid, name
-        if self.service == "youtrack":
+        if self.service == "jira":
+            for field in watched(str(row.get("key") or uid)):
+                collection = (row.get("fields") or {}).get(field) or {}
+                for item in collection.get(field + "s") or ():
+                    for attr in (("body",) if field == "comment" else ("timeSpentSeconds", "started", "comment")):
+                        if item.get(attr) is not None:
+                            yield _partial_detail(("section", uid, field, str(item.get("id")), attr), item[attr])
+        elif self.service == "trello" and member.endswith("/history.jsonl"):
+            for reaction in row.get("reactions") or ():
+                yield _partial_detail(("reaction", member, uid), reaction)
+        elif self.service == "youtrack":
             record = row.get("activity") or row
             owner = row.get("issue_id") or row.get("comment_id")
             key = str(record["id"]) if record.get("id") is not None else None
@@ -599,7 +668,8 @@ class FailedSections:
                     yield _partial_detail(("section", key, field), value)
 
 
-def protect_refresh(output, new, service, checkpoint, *, retained=None, full=True, report=None, sections=None):
+def protect_refresh(output, new, service, checkpoint, *, retained=None, full=True, report=None, sections=None,
+                    activities=None):
     if not output.is_file() or service not in _PRIMARY:
         return
     primary = re.compile("|".join(re.escape(s).replace(r"\*", "[^/]+") for s in _PRIMARY[service]))
@@ -640,6 +710,7 @@ def protect_refresh(output, new, service, checkpoint, *, retained=None, full=Tru
                 group = sections.group(path) if sections else None
                 protected = tracked(service, path)
                 if retained is not None and (protected or group):
+                    activity = activities and activities.matches(path)
                     legacy_edits = Counter() if path.endswith("/edit_history.jsonl") else None
                     with old.open(info) as stream:
                         for line in stream:
@@ -654,6 +725,9 @@ def protect_refresh(output, new, service, checkpoint, *, retained=None, full=Tru
                                         fail(f"Incomplete previously saved {kind} in {path}: {detail}")
                             if not protected:
                                 continue
+                            if activity:
+                                activities.check_previous(path, row, fail)
+                                continue
                             for identity in identities(service, path, row, full, legacy_edits=legacy_edits):
                                 if json.dumps(identity) not in retained:
                                     if identity[0] == "changelog" and len(identity) > 3:
@@ -665,7 +739,7 @@ def protect_refresh(output, new, service, checkpoint, *, retained=None, full=Tru
                                         continue
                                     if identity[0] == "current geometry":
                                         key = identity[1].split("/")[1]
-                                        if (report or {}).get("groups", {}).get(key, {}).get("geometry_unavailable"):
+                                        if identity[3] != "nodes/text" and (report or {}).get("groups", {}).get(key, {}).get("geometry_unavailable"):
                                             fail(f"Missing current vector geometry for {key}")
                                         version = ("current version", *identity[1:3])
                                         if json.dumps(version) not in retained:

@@ -18,9 +18,9 @@ from urllib.parse import parse_qs, quote, urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from shared.export_index import GroupedRows, Index
 from shared.export_support import WorkPool, independent_reads, bounded_map
-from shared.export_run import validate_download
-from shared.service_export import read_object, ApiError, InvalidDownload, run_cli, segment
-from confluence.confluence_reads import ATTACHMENT_PARENTS, Jobs, check_attachment, pages
+from shared.export_run import history_reads, validate_download
+from shared.service_export import download_asset, read_object, ApiError, InvalidDownload, run_cli, segment
+from confluence.confluence_reads import ATTACHMENT_PARENTS, IncompleteListing, Jobs, check_attachment, pages
 
 
 STORAGE = {"body-format": "storage"}
@@ -68,7 +68,7 @@ class Export:
         self.revision_pool = None
 
     def many(self, name, path, params=None, *, visit=None, scope=None, offset=False):
-        def read():
+        def listing():
             for item in pages(self.api, path, params, offset=offset):
                 nested = item.get("content")
                 if item.get("status") == "draft" or (isinstance(nested, dict) and nested.get("status") == "draft"):
@@ -76,6 +76,14 @@ class Export:
                 if visit:
                     visit(item)
                 yield item
+
+        def read():
+            try:
+                yield from listing()
+            except IncompleteListing as exc:
+                # checked_pages has already retried the inconsistent listing.
+                self.out.gap(name + ".jsonl", kind="jsonl", scope=scope, reason=str(exc))
+
         return self.out.rows(name + ".jsonl", read(), scope=scope)
 
     def one(self, name, path, params=None, *, scope=None, expected_id=None, attachment=None):
@@ -84,21 +92,29 @@ class Export:
 
         def read():
             nonlocal value, owner
-            value = read_object(self.api, name + ".jsonl", path, params)
+            with history_reads() as reads:
+                value = read_object(self.api, name + ".jsonl", path, params)
             if not isinstance(value, dict):
                 raise ValueError(f"{path}: expected an object")
             if attachment is not None:
                 owner = check_attachment(attachment, value)
                 if self.jobs is not None:
                     owner = self.jobs.add("attachments", value)
-            if expected_id is not None and str(value.get("id")) != str(expected_id):
-                self.out.gap(name + ".jsonl", kind="jsonl", scope=scope, reason="Unexpected content ID")
-                value = None
-                return
-            if expected_id is not None and value.get("status") == "draft":
-                self.out.gap(name + ".jsonl", kind="jsonl", scope=scope, reason="Only draft content returned")
-                value = None
-                return
+            if expected_id is not None:
+                wrong = str(value.get("id")) != str(expected_id)
+                draft = value.get("status") == "draft"
+                body = ((value.get("body") or {}).get("storage") or {}).get("value")
+                if wrong or draft or not isinstance(body, str):
+                    if reads:
+                        self.api.checkpoint.forget_reads(reads)
+                    if wrong or draft:
+                        reason = "Unexpected content ID" if wrong else "Only draft content returned"
+                        self.out.gap(name + ".jsonl", kind="jsonl", scope=scope, reason=reason, retryable=not draft)
+                        value = None
+                        return
+                    yield value
+                    self.out.gap(name + ".jsonl", kind="jsonl", scope=scope, reason="Missing storage body", retryable=True)
+                    return
             yield value
 
         self.out.rows(name + ".jsonl", read(), scope=scope)
@@ -302,13 +318,10 @@ class Export:
                         if (not url.netloc or url.netloc.lower() == urlsplit(self.api.base_url).netloc.lower()):
                             if not url.path.startswith(("/wiki/download/", "/download/")):
                                 raise InvalidDownload("Unsupported local image URL")
-                            size = self.file_link(link, target)
+                            download = self.file_link
                         else:
-                            size = self.api.external_download(link, target)
-                        with target.open("rb") as stream:
-                            if not size or stream.read(1024).lstrip().lower().startswith((b"<!doctype html", b"<html")):
-                                raise InvalidDownload("Expected an image, received an empty response or HTML")
-                        return size
+                            download = self.api.external_download
+                        return download_asset(download, link, target)
                     except (ValueError, socket.gaierror, ssl.SSLError, ConnectionError, TimeoutError, HTTPException) as exc:
                         raise InvalidDownload("Invalid or inaccessible embedded image") from exc
                 self.out.file(path, fetch, scope=scope, recoverable=(401, 500, 502, 503, 504))
@@ -451,10 +464,6 @@ class Export:
             detail = self.one(name + "/detail", route, params, scope=scope,
                               expected_id=row["id"] if kind in ("pages", "blogposts") else None,
                               attachment=row if attachment else None)
-        if kind in ("pages", "blogposts") and detail is not None:
-            if not isinstance(((detail.get("body") or {}).get("storage") or {}).get("value"), str):
-                self.out.gap(name + "/detail.jsonl", kind="jsonl", scope=scope,
-                             reason="Missing storage body")
         record = {**row, **(detail or {})}
         self.embedded(record, name, scope)
         self.many(name + "/properties", route + "/properties", scope=scope)
@@ -490,12 +499,12 @@ class Export:
             for c in COMMENTS if kind in ("pages", "blogposts") else COMMENTS[:1]:
                 self.comment_list(c, route + "/" + c, owner=name)
         if kind in ("pages", "blogposts"):
-            with self.out.history(name + "/history.jsonl"):
-                self.history(kind, record, name, route, scope, params.get("body-format"))
+            with self.out.history(name + "/history.jsonl") as reads:
+                self.history(kind, record, name, route, scope, params.get("body-format"), reads=reads)
         elif kind in TEXT or custom or attachment:
             self.history(kind, record, name, route, scope, params.get("body-format"))
 
-    def history(self, kind, row, name, route, scope, fmt):
+    def history(self, kind, row, name, route, scope, fmt, *, reads=None):
         attachment = kind == "attachments"
         current = (row.get("version") or {}).get("number")
         if attachment:
@@ -542,7 +551,10 @@ class Export:
                 stem = name + "/versions/" + segment(number)
                 def read(part, url, query=None):
                     def single():
-                        yield self.api.get(url, query)
+                        # Version bodies can run on a different worker from the listing.
+                        with history_reads(reads):
+                            value = self.api.get(url, query)
+                        yield value
                     return next(self.out.optional_rows(label + "/" + part, single(), scope=scope), None)
 
                 detail = read("detail", route + "/versions/" + component(number))
@@ -646,9 +658,13 @@ def export_fn(api, out, args):
             jobs.progress = progress
             progress.items("pages", jobs.totals["pages"], context=context)
         site = pool.submit(export.site, pool)
-        for kind in independent_reads(export.process, jobs.take, pool):
-            if progress:
-                progress.advance(steps=int(kind == "pages"), count="comments" if kind in COMMENTS else kind)
+        def drain():
+            for kind in independent_reads(export.process, jobs.take, pool):
+                if progress:
+                    progress.advance(steps=int(kind == "pages"), count="comments" if kind in COMMENTS else kind)
+        drain()
+        jobs.release_deferred()
+        drain()
         site.result()
         if progress:
             progress.advance(force=True)

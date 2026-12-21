@@ -95,10 +95,10 @@ class ChannelCalls:
         unmatched = {}
         for post_id, parent, root, group, job_id, files, captions in self.replies:
             # A call can itself be a reply to an unrelated thread.
-            row = next((self.calls[k] for k in (parent, self.jobs.get(post_id), root) if k in self.calls), None)
+            ref = parent or self.jobs.get(post_id)
+            row = self.calls.get(ref or root)
             if row is None:
                 # A bot reply proves the asset exists, not the identity or date of a missing call.
-                ref = parent or self.jobs.get(post_id)
                 row = unmatched.setdefault((ref, None if ref else post_id), {
                     **call_row({"id": ref}, self.channel_id), "unmatched": True,
                     "reply_root_id": root, "status": "missing_call_post"})

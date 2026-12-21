@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from shared.export_support import WorkPool
 from shared.export_run import checked_pages, validate_download
 from shared.export_stop import check_stop
-from shared.service_export import read_object, ApiError, InvalidDownload, run_cli, segment
+from shared.service_export import download_asset, read_object, ApiError, InvalidDownload, run_cli, segment
 
 
 def valid_key(raw):
@@ -386,7 +386,7 @@ def export(api, out, args):
             nodes = list(render_targets(current["document"]))
             current.clear()
             if thumbnail:
-                out.file(prefix+"thumbnail", lambda target:api.external_download(thumbnail, target), direct=True,
+                out.file(prefix+"thumbnail", lambda target: download_asset(api.external_download, thumbnail, target), direct=True,
                          scope=key, recoverable=(500, 502, 503, 504))
             stats["render_targets"] = len(nodes)
             def render_format(fmt):
@@ -400,7 +400,8 @@ def export(api, out, args):
             ref, url = item
             member = prefix+"fills/"+segment(ref) if url else None
             if member:
-                out.file(member, lambda t: api.external_download(url, t), scope=key, direct=True, recoverable=(500, 502, 503, 504))
+                out.file(member, lambda t: download_asset(api.external_download, url, t), scope=key, direct=True,
+                         recoverable=(500, 502, 503, 504))
                 if out.resources[member]["status"] != "saved":
                     return dict(image_ref=ref, requested_path=None, error=out.resources[member]["reason"])
             return dict(image_ref=ref, requested_path=member)

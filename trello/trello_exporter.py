@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from shared.export_support import WorkPool, bounded_map, independent_reads
 from shared.export_index import GroupedRows, IdSet
 from shared.export_run import archive_only, checked_pages, validate_download
-from shared.service_export import read_object, ApiError, run_cli, segment
+from shared.service_export import download_asset, read_object, ApiError, run_cli, segment
 
 
 ME = "1/members/me"
@@ -32,11 +32,16 @@ def part(value):
     return quote(value, safe="")
 
 
-def objects(api, path, params=None):
+def _objects(api, path, params):
     data = api.get(path, params)
     if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
         raise ValueError(f"Expected a list of Trello records at {path}")
-    yield from data
+    return data
+
+
+@checked_pages(ValueError)
+def objects(api, path, params=None):
+    yield from _objects(api, path, params)
 
 
 @checked_pages(ValueError)
@@ -56,7 +61,7 @@ def pages(api, path, params, limit=500):
         query = {**params, "limit": limit}
         if before is not None:
             query["before"] = before
-        page = list(objects(api, path, query))
+        page = _objects(api, path, query)
         if not page:
             return
         cursor = page[-1]["id"]
@@ -176,12 +181,7 @@ def attachment_files(api, out, scope, card_id, attachments):
                 out.gap(target, kind="file", scope=scope, reason="External attachment needs a public HTTPS URL")
                 continue
             def external(dest):
-                size = api.external_download(link, dest)
-                with dest.open("rb") as stream:
-                    head = stream.read(1024).lstrip().lower()
-                if not size or head.startswith((b"<!doctype html", b"<html")):
-                    raise ValueError("External link returned a web page")
-                return size
+                return download_asset(api.external_download, link, dest, image=False)
             optional_file(out, scope, target, external, att.get("bytes"))
             continue
         # fileName is stable after display-name edits. Older records only have a URL.
@@ -300,9 +300,8 @@ def export_card(api, out, listing, boards, files, store):
         scope = f"boards/{segment(confirmed)}"
         member = scope + "/cards.jsonl"
     values = dict(record or {})
-    for name in (("checkItemStates", "customFieldItems", "membersVoted", "pluginData", "stickers")
-                 if record is None else ("pluginData",)):
-        if name not in values:
+    for name in ("checkItemStates", "customFieldItems", "membersVoted", "pluginData", "stickers"):
+        if not isinstance(values.get(name), list):
             params = None if name in ("pluginData", "customFieldItems") else ALL
             values[name] = list(optional(name, objects(api, f"{card_base}/{name}", params)))
     if not isinstance(values.get("attachments"), list):

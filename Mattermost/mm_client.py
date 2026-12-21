@@ -411,9 +411,11 @@ class Client:
             return "bin"
         return self._get(f"/emoji/{_id(emoji_id)}/image", copy)
 
+    @checked_pages(ExportError)
     def bookmarks(self, channel_id: str) -> Iterator[dict]:
         yield from _records(self._json(f"/channels/{_id(channel_id)}/bookmarks"), set())
 
+    @checked_pages(ExportError)
     def edit_history(self, post_id: str) -> Iterator[dict]:
         data = self._json(f"/posts/{_id(post_id)}/edit_history")
         # Preserve the order and every version, even if IDs repeat.
@@ -425,6 +427,7 @@ class Client:
             _id(version.get("id"))
             yield version
 
+    @checked_pages(ExportError)
     def pinned(self, channel_id: str) -> Iterator[dict]:
         data = self._json(f"/channels/{_id(channel_id)}/pinned")
         for post in _listed_posts(data):
@@ -432,12 +435,14 @@ class Client:
                 raise ExportError("Pinned post belongs to another channel.")
             yield post
 
+    @checked_pages(ExportError)
     def user(self, user_id: str) -> dict:
         data = self._json(f"/users/{_id(user_id)}")
         if not isinstance(data, dict) or data.get("id") != user_id:
             raise ExportError("Invalid Mattermost user profile.")
         return data
 
+    @checked_pages(ExportError)
     def reactions(self, post_id: str) -> Iterator[dict]:
         data = self._json(f"/posts/{_id(post_id)}/reactions")
         if not isinstance(data, list):
@@ -448,6 +453,7 @@ class Client:
             _id(reaction.get("user_id"))
             yield reaction
 
+    @checked_pages(ExportError)
     def can_read_deleted_posts(self) -> bool:
         """Check the account's role; a particular channel request can still be denied."""
         me = self._json("/users/me")
@@ -493,13 +499,18 @@ class Client:
                     raise ExportError("Mattermost returned an empty page with more history.")
                 return
 
-    def download(self, file_id: str, dest: Path) -> dict:
-        """Publish the size-checked file at dest and return its original API metadata."""
-        path = f"/files/{_id(file_id)}"
+    @checked_pages(ExportError)
+    def _file_info(self, path, file_id):
         info = self._json(path + "/info")
         if (not isinstance(info, dict) or info.get("id") != file_id
                 or type(info.get("size")) is not int or info["size"] < 0):
             raise ExportError("Invalid Mattermost file metadata.")
+        return info
+
+    def download(self, file_id: str, dest: Path) -> dict:
+        """Publish the size-checked file at dest and return its original API metadata."""
+        path = f"/files/{_id(file_id)}"
+        info = self._file_info(path, file_id)
         size = info["size"]
 
         def fetch(transfer):

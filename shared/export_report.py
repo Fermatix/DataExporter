@@ -86,11 +86,18 @@ class _ReportReader:
                 report[name] = self.value()
             elif name == "resources":
                 report[name] = Index.from_json((key, self.value(raw=True)) for key in self.entries("{"))
-            elif name == "groups" or (name == "inventory" and replacing):
+            elif name == "groups" or name == "inventory":
                 report[name] = index = Index()
                 for key in self.entries("{"):
                     if name == "inventory" and key == "objects" and self.peek() == "[":
-                        self.skip_array()
+                        objects = Records()
+                        for _ in self.entries("["):
+                            item = self.value()
+                            if item.get("scope") in ("site", "team", "channel") and item.get("path"):
+                                objects.append(item)
+                        report[name] = {"objects": objects}
+                    elif name == "inventory" and not replacing:
+                        self.value()
                     else:
                         index[key] = self.value()
             elif name == "gaps" and replacing:

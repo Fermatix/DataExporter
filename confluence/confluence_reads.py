@@ -11,6 +11,10 @@ from shared.export_run import checked_pages
 ATTACHMENT_PARENTS = {"pages": "pageId", "blogposts": "blogPostId", "custom-content": "customContentId"}
 
 
+class IncompleteListing(ValueError):
+    """The offset or total announced by a v1 collection disagrees with its rows."""
+
+
 def check_attachment(expected, actual):
     """Compare both owner type and ID; a listing may omit the owner."""
     key = expected["id"]
@@ -28,11 +32,25 @@ def pages(api, path, params=None, *, offset=False):
     """Continue on the original authenticated route, never on a server-supplied host."""
     query = {"limit": 25, **(params or {})}
     seen = set()
+    expected = None
+    received = 0
     while True:
         page = api.get(path, query.copy())
         if not isinstance(page, dict) or not isinstance(page.get("results"), list):
             raise ValueError(f"{path}: expected a paginated results array")
         rows = page["results"]
+        if offset:
+            start = int(page.get("start", query.get("start", 0)))
+            if start != int(query.get("start", 0)) and "cursor" not in query:
+                raise IncompleteListing(f"{path}: unexpected start {start}")
+            total = page.get("totalSize")
+            if type(total) is int:
+                if expected is not None and expected != total:
+                    raise IncompleteListing(f"{path}: totalSize changed during pagination")
+                expected = total
+            received += len(rows)
+            if expected is not None and (received > expected or (not rows and received < expected)):
+                raise IncompleteListing(f"{path}: received {received} of {expected} records")
         if path.endswith("/versions") and any(
             not isinstance(item, dict) or type(item.get("number")) is not int or item["number"] < 1
             for item in rows
@@ -53,10 +71,8 @@ def pages(api, path, params=None, *, offset=False):
         elif offset and rows:
             # Some v1 collections expose start/limit but omit next. Respect the
             # server's effective page size, which may be lower than requested.
-            start = int(page.get("start", query.get("start", 0)))
             end = start + len(rows)
-            total = page.get("totalSize")
-            done = (end >= total if isinstance(total, int)
+            done = (received == expected if expected is not None
                     else len(rows) < int(page.get("limit", query["limit"])))
             if done:
                 return
@@ -79,7 +95,8 @@ class Jobs:
         self.totals = Counter()
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.lock = Lock()
-        self.db.execute("CREATE TABLE jobs (kind TEXT, id TEXT, data TEXT, UNIQUE(kind,id))")
+        self.db.execute("CREATE TABLE jobs (kind TEXT, id TEXT, data TEXT, deferred INTEGER, UNIQUE(kind,id))")
+        self.deferred = False
         self.last = 0
 
     def add(self, kind, row):
@@ -88,8 +105,12 @@ class Jobs:
                 "title", "version", "fileSize", "downloadLink")
         data = {k: row[k] for k in keys if k in row}
         with self.lock:
-            inserted = self.db.execute("INSERT OR IGNORE INTO jobs VALUES (?,?,?)",
-                                       (kind, str(row["id"]), json.dumps(data))).rowcount
+            # A global attachment may have no download route until a later
+            # traversal discovers its parent. Keep it in the second wave.
+            defer = self.deferred or (kind == "attachments" and not any(
+                data.get(k) for k in ATTACHMENT_PARENTS.values()))
+            inserted = self.db.execute("INSERT OR IGNORE INTO jobs VALUES (?,?,?,?)",
+                                       (kind, str(row["id"]), json.dumps(data), defer)).rowcount
             if kind == "attachments":
                 previous = data
                 if not inserted:
@@ -111,12 +132,17 @@ class Jobs:
 
     def take(self, limit):
         with self.lock, closing(self.db.execute(
-            "SELECT rowid,kind,data FROM jobs WHERE rowid>? ORDER BY rowid LIMIT ?", (self.last, limit)
+            "SELECT rowid,kind,data FROM jobs WHERE rowid>? AND deferred=? ORDER BY rowid LIMIT ?",
+            (self.last, self.deferred, limit)
         )) as cursor:
             batch = cursor.fetchall()
             if batch:
                 self.last = batch[-1][0]
         return [(kind, json.loads(data)) for _, kind, data in batch]
+
+    def release_deferred(self):
+        self.deferred = True
+        self.last = 0
 
     def close(self):
         self.db.close()

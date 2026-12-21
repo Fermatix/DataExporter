@@ -474,12 +474,12 @@ def export_archive(client: Client, output: Path, *, full: bool = False,
         target.chmod(0o600)
         if checkpoint:
             checkpoint.check_publication(target, output, report)
+        if overwrite and checkpoint:
+            checkpoint.close_archive()
+            if checkpoint.selection is not None:
+                check_selection(output, "mattermost", "full" if full else "quick", checkpoint.selection)
+        verify_replacement(target, output if overwrite else None, checkpoint, report, getattr(client, "progress", None))
         if overwrite:
-            if checkpoint:
-                checkpoint.close_archive()
-                if checkpoint.selection is not None:
-                    check_selection(output, "mattermost", "full" if full else "quick", checkpoint.selection)
-            verify_replacement(target, output, checkpoint, report, getattr(client, "progress", None))
             os.replace(target, output)
         else:
             # Atomically publish without clobbering a concurrent export.
