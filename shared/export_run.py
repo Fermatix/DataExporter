@@ -790,17 +790,19 @@ class Progress:
         self.lock = Lock()
         self.start = self.last = time.monotonic()
         self.tty = sys.stderr.isatty()
+        self.lines = 1
         self.objects = self.bytes = 0
         self.phase("reading")
 
-    def phase(self, label, total=None):
+    def phase(self, label, total=None, *, render=None):
         with self.lock:
             self.label = label
+            self.render = render
             self.total = total
             self.done = 0
             self.since = time.monotonic()
 
-    def advance(self, objects=0, received=0, steps=0, discovered=0):
+    def advance(self, objects=0, received=0, steps=0, discovered=0, *, force=False):
         with self.lock:
             self.objects += objects
             self.bytes += received
@@ -808,11 +810,14 @@ class Progress:
             if discovered:
                 self.total = (self.total or 0) + discovered
             now = time.monotonic()
-            if now - self.last >= (1 if self.tty else 30):
+            if force or now - self.last >= (1 if self.tty else 30):
                 self._show(now)
                 self.last = now
 
     def _show(self, now, final=None):
+        if self.render is not None and final is None:
+            self._write(self.render(self, now))
+            return
         elapsed = max(now - self.start, 0.001)
         rate = self.objects / elapsed
         text = (f"{self.service}: {self.objects} objects ({rate:.1f}/s), "
@@ -828,10 +833,15 @@ class Progress:
             text += f" | {self.label} {self.done}/{self.total} ETA {minutes // 60}:{minutes % 60:02}:{seconds:02}"
         else:
             text += f" | {self.label} ETA --"
+        self._write(text, final is not None)
+
+    def _write(self, text, final=False):
         if self.tty:
-            print("\r\033[K" + text, end="\n" if final is not None else "", file=sys.stderr, flush=True)
+            clear = f"\r\033[{self.lines - 1}A\033[J" if self.lines > 1 else "\r\033[K"
+            self.lines = text.count("\n") + 1
+            print(clear + text, end="\n" if final else "", file=sys.stderr, flush=True)
         else:
-            print(text, file=sys.stderr)
+            print(text.replace("\n", " | "), file=sys.stderr, flush=True)
 
     def finish(self, reused, continued=0):
         with self.lock:

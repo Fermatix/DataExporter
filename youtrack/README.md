@@ -9,3 +9,5 @@ make youtrack REFRESH=1  # Update the existing ZIP
 ```
 
 Enter your site URL without `/api` and a permanent token with the YouTrack scope, or set `YOUTRACK_URL` and `YOUTRACK_TOKEN`.
+
+If `api/openapi.json` is unavailable (15s timeout), export uses bundled field lists. Check `report.txt` for differences and skipped fields.

@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 import base64
 from collections import OrderedDict
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from email.utils import parsedate_to_datetime
 import hashlib
@@ -37,6 +37,17 @@ from .http_support import (RETRYABLE_STATUSES, AdaptiveLimit, ConnectionPool, Tr
 
 
 _field_recovery = ContextVar("field_recovery", default=False)
+_probe_timeout = ContextVar("probe_timeout", default=None)
+
+
+@contextmanager
+def discovery_request(timeout):
+    """Try optional API discovery once, without changing regular requests or pooled sockets."""
+    token = _probe_timeout.set(timeout)
+    try:
+        yield
+    finally:
+        _probe_timeout.reset(token)
 
 
 @contextmanager
@@ -220,14 +231,17 @@ class Api:
         self.slots = AdaptiveLimit(workers)
         self.timeout, self.retries = request_settings()
         self.tls = ssl.create_default_context()
-        self.connections = ConnectionPool(lambda: HTTPSConnection(
-            self.base.hostname, self.base.port or 443, timeout=self.timeout, context=self.tls), workers)
+        self.connections = self._api_pool(workers)
         self.public_pools = OrderedDict()
         self.denied = Index()
         self.failed_links = IdSet()
         self.retry_after = 0
         self.blocked_until = {}
         self.rate_lock = Lock()
+
+    def _api_pool(self, capacity, timeout=None):
+        return ConnectionPool(lambda: HTTPSConnection(
+            self.base.hostname, self.base.port or 443, timeout=timeout or self.timeout, context=self.tls), capacity)
 
     def _local(self, path, params):
         if not isinstance(path, str) or path.startswith("//"):
@@ -279,7 +293,9 @@ class Api:
         else:
             request_headers.update(self.headers)
             request_headers.update(headers or {})
-            with self.connections.request(path, request_headers) as response:
+            timeout = _probe_timeout.get()
+            pool = closing(self._api_pool(1, min(timeout, self.timeout))) if timeout else nullcontext(self.connections)
+            with pool as connections, connections.request(path, request_headers) as response:
                 yield response
 
     def _read(self, url, transfer, headers, external=False):
@@ -296,7 +312,7 @@ class Api:
             raise
 
     def _request(self, url, transfer, headers, external=False, *, validator=None):
-        retries = 0 if self.checkpoint and self.checkpoint.retrying else self.retries
+        retries = 0 if _probe_timeout.get() or (self.checkpoint and self.checkpoint.retrying) else self.retries
         for attempt in range(retries + 1):
             current, public = url, external
             limited = False

@@ -1,5 +1,8 @@
 """Build explicit YouTrack field selections from the installation's public OpenAPI."""
+from dataclasses import dataclass
 from functools import lru_cache
+import json
+from pathlib import Path
 
 
 # These relationships have a paginated endpoint, or are derivable from the
@@ -131,8 +134,54 @@ class Catalog:
     def supports(self, path):
         return "get" in self.paths.get("/" + path, {})
 
-    @lru_cache(maxsize=None)
-    def response(self, path):
+    def model(self, path):
         get = self.paths["/" + path]["get"]
         schema = get["responses"]["200"]["content"]["application/json"]["schema"]
-        return self.fields(ref(schema)), schema.get("type") == "array"
+        return ref(schema), schema.get("type") == "array"
+
+    def response(self, path):
+        name, collection = self.model(path)
+        return self.fields(name), collection
+
+
+@dataclass
+class ReadPlan:
+    """Only GET templates and projections, never server URLs, examples or response data."""
+    version: str | None
+    collections: dict[str, str]
+    objects: dict[str, str]
+    projections: dict[str, str]
+
+    @classmethod
+    def from_openapi(cls, schema, templates):
+        catalog = Catalog(schema)
+        plan = cls(schema.get("info", {}).get("version"), {}, {}, {})
+        for path in sorted(templates):
+            if not catalog.supports(path):
+                continue
+            if path.endswith("activitiesPage"):
+                # history() builds the cursor envelope itself.
+                name, collection = "ActivityItem", False
+            else:
+                name, collection = catalog.model(path)
+            routes = plan.collections if collection else plan.objects
+            routes[path] = name
+            plan.projections[name] = catalog.fields(name)
+        if not plan.collections.get("issues") or not plan.projections[plan.collections["issues"]]:
+            raise ValueError("Missing YouTrack issues collection or fields")
+        return plan
+
+    @classmethod
+    def bundled(cls):
+        path = Path(__file__).with_name("yt_fallback.json")
+        return cls(**json.loads(path.read_text(encoding="utf-8")))
+
+    def supports(self, path):
+        return path in self.collections or path in self.objects
+
+    def fields(self, name):
+        return self.projections[name]
+
+    def response(self, path):
+        name = self.collections.get(path) or self.objects[path]
+        return self.fields(name), path in self.collections

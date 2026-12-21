@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+from collections import deque
 from contextlib import closing
+from http.client import IncompleteRead
 import sys
 from concurrent.futures import FIRST_COMPLETED, wait
 from pathlib import Path
@@ -11,14 +13,14 @@ from urllib.parse import quote, unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from shared.export_index import GroupedRows, IdSet, Index
-from shared.export_run import checked_pages, validate_download
+from shared.export_run import checked_pages, history_reads, validate_download
 from shared.export_support import WorkPool
 from shared.http_support import TruncatedJSON
-from shared.service_export import ApiError, field_recovery, read_object, run_cli, segment
+from shared.service_export import ApiError, discovery_request, field_recovery, read_object, run_cli, segment
 if __package__:
-    from .yt_schema import Catalog, narrow_fields, selections
+    from .yt_schema import Catalog, ReadPlan, narrow_fields, selections
 else:
-    from yt_schema import Catalog, narrow_fields, selections
+    from yt_schema import Catalog, ReadPlan, narrow_fields, selections
 
 
 BUNDLES = "admin/customFieldSettings/bundles/"
@@ -44,6 +46,13 @@ CHILDREN = {
     CUSTOM_FIELDS: ("fieldDefaults", "instances"),
     **{BUNDLES + n: ("values",) for n in ("build", "enum", "ownedField", "state", "version")},
     BUNDLES + "user": ("aggregatedUsers", "individuals", "groups"),
+}
+SCHEMA_TIMEOUT = 15
+TEMPLATES = set(ROOTS) | {
+    PROJECTS + "/{id}", "activitiesPage", "issues/{id}/activitiesPage",
+    "issues/{id}/links/{issueLinkId}/issues", "issues/{id}/comments/{issueCommentId}/reactions",
+    "articles/{id}/comments/{articleCommentId}/reactions",
+    *(f"{root}/{{id}}/{child}" for root, children in CHILDREN.items() for child in children),
 }
 # /activitiesPage requires explicit ActivityCategory IDs, even without a filter.
 ISSUE_CATEGORIES = (
@@ -76,8 +85,12 @@ def objects(value, path):
 
 
 @field_recovery()
-def _read_fields(api, path, fields, params, note, member=None, *, activity_page=None):
+def _read_fields(api, path, fields, params, note, member=None, *, activity_page=None, compatibility=None):
     """Read one consistent response. Never use probe rows as archive data."""
+    def recoverable(exc):
+        return (isinstance(exc, TruncatedJSON) or exc.status == 500 or
+                (compatibility is not None and exc.status in (400, 422)))
+
     def fetch(projection, target=None):
         if activity_page is not None:
             projection = f"activities({projection}),afterCursor,hasAfter"
@@ -87,13 +100,18 @@ def _read_fields(api, path, fields, params, note, member=None, *, activity_page=
     try:
         return fetch(fields, member)
     except (ApiError, TruncatedJSON) as exc:
-        if isinstance(exc, ApiError) and exc.status != 500:
+        if not recoverable(exc):
             raise
-        reason = "HTTP 500" if isinstance(exc, ApiError) else "truncated JSON"
+        reason = f"HTTP {exc.status}" if isinstance(exc, ApiError) else "truncated JSON"
         failure = exc
+
+    incompatible = getattr(failure, "status", None) in (400, 422)
 
     def finish(projection, omitted):
         result = fetch(projection, member)
+        # A multi-field reduction could hide healthy fields on another page.
+        if incompatible and len(omitted) == 1:
+            compatibility[fields] = projection, omitted
         if omitted and note is not None:
             location = path
             if activity_page is not None:
@@ -109,22 +127,27 @@ def _read_fields(api, path, fields, params, note, member=None, *, activity_page=
         try:
             return fetch(projection) if omitted is None else finish(projection, omitted)
         except (ApiError, TruncatedJSON) as exc:
-            if isinstance(exc, ApiError) and exc.status != 500:
+            if not recoverable(exc):
                 raise
             return failed
 
     parts = list(selections(fields))
-    # Only a 500 is the known startingNumber bug. A cut-off project response
-    # should get the same full retry as other reads, including ID-only pages.
+    # A different installation may reject newer fields. Reuse a working reduction
+    # only after the full projection fails again, never on a healthy endpoint.
+    if incompatible and fields in compatibility:
+        result = attempt(*compatibility[fields])
+        if result is not failed:
+            return result
+    # A cut-off project response still gets a full retry, including ID-only pages.
     retrying = getattr(getattr(api, "checkpoint", None), "retrying", False)
-    known_failure = isinstance(failure, ApiError) and "startingNumber" in parts
+    known_failure = incompatible or (isinstance(failure, ApiError) and "startingNumber" in parts)
     if not known_failure and getattr(api, "retries", 1) and not retrying:
         result = attempt(fields, [])
         if result is not failed:
             return result
     if "id" not in parts or len(parts) == 1:
         raise failure
-    if "startingNumber" in parts:
+    if not incompatible and "startingNumber" in parts:
         reduced = ",".join(p for p in parts if p != "startingNumber")
         result = attempt(reduced, ["startingNumber"])
         if result is not failed:
@@ -161,7 +184,7 @@ def _read_fields(api, path, fields, params, note, member=None, *, activity_page=
 
 
 @checked_pages(ValueError, KeyError, TypeError)
-def pages(api, path, fields, note):
+def pages(api, path, fields, note, *, compatibility=None):
     skip = 0
     seen = IdSet()
     while True:
@@ -170,7 +193,7 @@ def pages(api, path, fields, note):
             # The default order is "updated desc", so an edit during the export moves rows
             # between pages. Creation order is stable while paging by offset.
             params["query"] = "sort by: created asc"
-        response = _read_fields(api, path, fields, params, note)
+        response = _read_fields(api, path, fields, params, note, compatibility=compatibility)
         batch = objects(response, path)
         if not batch:
             return
@@ -189,12 +212,12 @@ def pages(api, path, fields, note):
 
 
 @checked_pages(ValueError, KeyError, TypeError)
-def history(api, path, fields, categories, note=None):
+def history(api, path, fields, categories, note=None, *, compatibility=None):
     params = {"categories": ",".join(categories), "reverse": "false", "$top": 100}
     seen = IdSet()
     number = 1
     while True:
-        page = _read_fields(api, path, fields, params, note, activity_page=number)
+        page = _read_fields(api, path, fields, params, note, activity_page=number, compatibility=compatibility)
         if not isinstance(page, dict) or not isinstance(page.get("activities"), list):
             raise ValueError(f"Expected an activities page from {path}")
         yield from objects(page["activities"], path)
@@ -236,10 +259,12 @@ def download_source(base_url, url):
 
 
 class Export:
-    def __init__(self, api, out, catalog, quick=False):
+    def __init__(self, api, out, catalog, quick=False, *, fallback=False):
         self.quick = quick
+        self.compatibility = {} if fallback else None
         self.pool = None
         self.membership = {"issues": Index(), "articles": Index()}
+        self.issue_index_complete = True
         self.events = None
         self.api, self.out, self.catalog = api, out, catalog
 
@@ -253,7 +278,7 @@ class Export:
             route = "api/" + path
             member = f"{root}.jsonl#" + segment(key)
             def fetch():
-                row = _read_fields(self.api, path, fields, {}, self.out.note)
+                row = _read_fields(self.api, path, fields, {}, self.out.note, compatibility=self.compatibility)
                 if not isinstance(row, dict) or row.get("id") != key:
                     self.out.gap(member, kind="jsonl", scope=route, reason="Missing or mismatched object ID")
                     return
@@ -264,7 +289,7 @@ class Export:
         listed = IdSet()
         interrupted = None
         try:
-            for row in pages(self.api, root, fields, self.out.note):
+            for row in pages(self.api, root, fields, self.out.note, compatibility=self.compatibility):
                 key = identifier(row)
                 listed.add(key)
                 if root == "articles" and not isinstance(row.get("content"), str):
@@ -305,9 +330,10 @@ class Export:
             if template in self.membership:
                 records = self.project_objects(template, fields)
             elif collection:
-                records = pages(self.api, path, fields, self.out.note)
+                records = pages(self.api, path, fields, self.out.note, compatibility=self.compatibility)
             else:
-                record = _read_fields(self.api, path, fields, {}, self.out.note, member + ".jsonl")
+                record = _read_fields(self.api, path, fields, {}, self.out.note, member + ".jsonl",
+                                      compatibility=self.compatibility)
                 if not isinstance(record, dict):
                     raise ValueError(f"Expected an object from {path}")
                 records = (record,)
@@ -324,7 +350,8 @@ class Export:
     def activities(self, template, path, member, categories):
         if self.available(template):
             self.out.rows(member + ".jsonl",
-                          history(self.api, path, self.catalog.fields("ActivityItem"), categories, self.out.note),
+                          history(self.api, path, self.catalog.fields("ActivityItem"), categories, self.out.note,
+                                  compatibility=self.compatibility),
                           scope=path)
 
     def article_revisions(self, path, directory):
@@ -409,6 +436,10 @@ class Export:
                     self.membership[child][identifier(item)] = key
                 self.read(template + "/" + child, path + "/" + child, directory + "/" + child,
                           remember if child in self.membership else None)
+                if child == "issues":
+                    listing = self.out.resources.get(directory + "/issues.jsonl")
+                    if not listing or listing["status"] != "read":
+                        self.issue_index_complete = False
 
             sections = ("settings", *CHILDREN[root])
             reads = self.pool.ordered(project_section, sections) if self.pool else map(project_section, sections)
@@ -446,7 +477,7 @@ class Export:
             fields, _ = self.catalog.response(template_path)
             def fetch(cid):
                 route = path + "/comments/" + quote(cid, safe="") + "/reactions"
-                feed = pages(self.api, route, fields, self.out.note)
+                feed = pages(self.api, route, fields, self.out.note, compatibility=self.compatibility)
                 for reaction in self.out.optional_rows(directory + "/reactions.jsonl#" + segment(cid), feed, scope=route):
                     yield dict(reaction, comment_id=cid)
             if self.pool is None:
@@ -476,43 +507,122 @@ class Export:
             parent = "projects/" + segment(project) if project else "issues/unassigned"
             member = parent + "/history.jsonl"
             feed = history(self.api, path + "/activitiesPage", self.catalog.fields("ActivityItem"),
-                           ISSUE_CATEGORIES, self.out.note)
+                           ISSUE_CATEGORIES, self.out.note, compatibility=self.compatibility)
             for event in self.out.optional_rows(member + "#" + segment(key), feed, scope=path):
                 self.events.add(member, {"issue_id": key, "activity": event})
 
 
+def load_plan(api, out):
+    timeout = min(SCHEMA_TIMEOUT, getattr(api, "timeout", SCHEMA_TIMEOUT))
+    if out.progress:
+        out.progress.phase("loading api/openapi.json")
+        print(f"youtrack: loading api/openapi.json (timeout {timeout:g}s)...", file=sys.stderr, flush=True)
+    with history_reads() as reads:
+        try:
+            with discovery_request(timeout):
+                schema = api.get("api/openapi.json")
+            plan = ReadPlan.from_openapi(schema, TEMPLATES)
+        except ApiError as exc:
+            if exc.status not in (403, 404, 405, 408, 410) and not 500 <= exc.status < 600:
+                raise
+            reason = f"HTTP {exc.status}"
+        except TimeoutError:
+            reason = "timeout"
+        except (ConnectionError, IncompleteRead):
+            reason = "interrupted response"
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            reason = "invalid schema"
+        else:
+            if out.progress:
+                print("youtrack: server schema ready.", file=sys.stderr, flush=True)
+            return plan, None
+    if reads:
+        api.checkpoint.forget_reads(reads)
+    plan = ReadPlan.bundled()
+    warning = (f"api/openapi.json: {reason}. Using bundled YouTrack schema {plan.version}; "
+               "fields and endpoints may differ from this server.")
+    if out.progress:
+        print("youtrack: " + warning, file=sys.stderr, flush=True)
+    out.note(warning)
+    return plan, reason
+
+
+def downloaded(size):
+    return f"{size / 1e9:.2f} GB" if size >= 1e9 else f"{size / 1e6:.0f} MB"
+
+
+class IssueProgress:
+    """Project membership is an estimate until the global listing and recovery end."""
+    def __init__(self, projects, known):
+        self.projects = projects
+        self.known = known
+        self.listing = None
+        self.samples = deque()
+
+    def rate(self, progress, now):
+        # Sample only when rendering. Keep the last reading at or before the
+        # five-minute boundary as the baseline, or use the start of this phase.
+        if not self.samples:
+            self.samples.append((progress.since, 0))
+        if now > self.samples[-1][0]:
+            self.samples.append((now, progress.done))
+        while len(self.samples) > 1 and self.samples[1][0] <= now - 300:
+            self.samples.popleft()
+        start, previous = self.samples[0]
+        if now > start:
+            return (progress.done - previous) * 60 / (now - start)
+        return 0
+
+    def __call__(self, progress, now):
+        done = progress.done
+        listing = self.listing
+        known = self.known if listing is None else listing["status"] == "read"
+        total = progress.total if known else None
+        lines = [self.projects, f"Issues: {done}/{total if total is not None else '?'}"]
+        if total:
+            lines[-1] += f" ({done / total:.2%})"
+        size = f"Downloaded: {downloaded(progress.bytes)}"
+        if listing is not None and done >= listing["count"]:
+            return "\n".join([*lines, size, "Reading remaining collections"])
+        rate = self.rate(progress, now)
+        speed = eta = "--"
+        if rate:
+            speed = f"{rate:.0f}" if rate >= 1 else f"{rate:.2f}"
+            if total and done < total:
+                minutes = round((total - done) / rate)
+                eta = f"{minutes // 60}h {minutes % 60:02}m" if minutes else "<1m"
+        elif now - progress.since >= 300:
+            speed = "0"
+        return "\n".join([*lines, f"Speed: {speed} issues/min", size, f"ETA issues: {eta}"])
+
+
 def export_fn(api, out, args):
-    schema = api.get("api/openapi.json")
-    catalog = Catalog(schema)
-    export = Export(api, out, catalog, args.quick)
+    catalog, fallback = load_plan(api, out)
+    server_version = None if fallback else catalog.version
+    export = Export(api, out, catalog, args.quick, fallback=bool(fallback))
     if args.quick:
         out.note("Quick mode: attachment metadata only; history included where available.")
-    templates = set(ROOTS) | {"activitiesPage", "issues/{id}/activitiesPage",
-                              "issues/{id}/links/{issueLinkId}/issues",
-                              "issues/{id}/comments/{issueCommentId}/reactions",
-                              "articles/{id}/comments/{articleCommentId}/reactions"}
-    for root, children in CHILDREN.items():
-        templates.update(f"{root}/{{id}}/{child}" for child in children)
-    missing = sorted(t for t in templates if not export.available(t))
+    missing = sorted(t for t in TEMPLATES if not export.available(t))
     out.groups["knowledge_base_source"] = {
-        "source_url": api.base_url, "openapi_version": schema.get("info", {}).get("version"),
+        "source_url": api.base_url, "openapi_version": server_version,
         "article_history": "per-article activitiesPage; server-supplied title/body changes",
         "revision_categories": ARTICLE_REVISION_CATEGORIES,
     }
     out.note("Article history.jsonl contains visible creation and title/body change events. "
              "The UI history route is installation-dependent; check each resource outcome.")
-    out.groups["youtrack_api"] = {"version": schema.get("info", {}).get("version"),
+    out.groups["youtrack_api"] = {"version": server_version,
+                                  "schema_source": "bundled" if fallback else "server",
                                   "issue_activity_categories": ISSUE_CATEGORIES,
                                   "article_activity_categories": ARTICLE_CATEGORIES,
                                   "not_advertised": missing}
+    if fallback:
+        out.groups["youtrack_api"].update(bundled_version=catalog.version, fallback_reason=fallback)
     if missing:
         out.note("Endpoints absent from this installation's OpenAPI: " + ", ".join(missing))
     for root in ("articles", PROJECTS):
         if root in missing:
             out.gap(("projects" if root == PROJECTS else root) + ".jsonl", kind="jsonl", scope=root,
                     reason="Collection not advertised by this installation")
-    if not export.available("issues"):
-        raise ValueError("The configured site does not advertise the YouTrack issues REST endpoint")
     out.note("Visibility is limited to the token; pagination is not a point-in-time snapshot. "
              "See the YouTrack README for omitted resources and embedded collection limits.")
 
@@ -535,14 +645,24 @@ def export_fn(api, out, args):
                     for future in done:
                         future.result()
 
-        def collection(root):
-            visit = (lambda row: submit(export.details, root, row)) if root in CHILDREN else None
-            export.read(root, root, "projects" if root == PROJECTS else root, visit)
-            if out.progress:
-                out.progress.advance(steps=1)
+        progress = out.progress
 
-        if out.progress:
-            out.progress.phase("collections", len(ROOTS) + 1)
+        def details(root, row):
+            export.details(root, row)
+            if progress and root in (PROJECTS, "issues"):
+                progress.advance(steps=1)
+
+        def collection(root):
+            def visit(row):
+                if progress and root == "issues" and identifier(row) not in export.membership[root]:
+                    progress.advance(discovered=1)
+                submit(details, root, row)
+            export.read(root, root, "projects" if root == PROJECTS else root,
+                        visit if root in CHILDREN else None)
+
+        if progress:
+            progress.phase("projects", render=lambda p, now:
+                           f"Projects: {p.done}/?\nDownloaded: {downloaded(p.bytes)}")
         for root in ROOTS:
             # Only the producer submits child jobs. Leaf directories share the
             # same bounded queue as details and never wait for another worker.
@@ -555,18 +675,31 @@ def export_fn(api, out, args):
                 for future in pending:
                     future.result()
                 pending.clear()
+                if progress:
+                    projects = out.resources["projects.jsonl"]
+                    complete = projects["status"] == "read"
+                    count = projects["count"] if complete else "?"
+                    total = len(export.membership["issues"])
+                    known = complete and export.issue_index_complete and total > 0
+                    issues = IssueProgress(f"Projects: {progress.done}/{count}", known)
+                    progress.phase("issues", total, render=issues)
+                    progress.advance(force=True)
+            elif root == "issues" and progress:
+                # The last workers can still be reading details while articles start.
+                issues.listing = out.resources["issues.jsonl"]
         export.activities("activitiesPage", "activitiesPage", "articles/activities", ARTICLE_CATEGORIES)
         # The site-wide cursor can include events for issues missed by the per-issue traversal.
         if not args.quick:
             export.activities("activitiesPage", "activitiesPage", "issues/activities", ISSUE_CATEGORIES)
         for future in pending:
             future.result()
+        if progress:
+            progress.advance(force=True)
+            progress.phase("writing history")
         for member in events.buckets():
             if member.startswith("issues/unassigned/"):
                 out.note("Some issues lack a visible project. Their events are in " + member)
             out.rows(member, events.encoded(member), scope=member.rsplit("/", 1)[0])
-        if out.progress:
-            out.progress.advance(steps=1)
 
 
 if __name__ == "__main__":
