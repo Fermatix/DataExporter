@@ -131,6 +131,10 @@ def _bulk(client, ids):
         payload["nextPageToken"] = token
 
 
+def _valid_items(value):
+    return isinstance(value, list) and bool(value) and all(isinstance(item, dict) and item for item in value)
+
+
 def with_histories(client, issues):
     enabled = client.detect_type() == "cloud" and not getattr(client, "bulk_unavailable", False)
     source = iter(issues)
@@ -151,10 +155,16 @@ def with_histories(client, issues):
             history = results.pop(str(issue.get("id")), None)
             if history is not None:
                 history = list(history)
-            preview = issue.get("changelog") or {}
-            if history is not None and isinstance(preview, dict):
-                total = preview.get("total")
-                if type(total) is int and total != len(history):
+                preview = issue.get("changelog")
+                total = preview.get("total") if isinstance(preview, dict) else None
+                if ((type(total) is int and total != len(history))
+                        or any(not _valid_items(change.get("items")) for change in history)):
+                    # Individual access may be denied. Keep the known events as a
+                    # preview on this issue only, without mutating search results.
+                    fallback = {"startAt": 0, "total": len(history), "histories": history, "isLast": False}
+                    _merge_preview(fallback, preview, "histories")
+                    _restore_values(history, preview, "histories", "items")
+                    issue = {**issue, "changelog": fallback}
                     history = None
             yield issue, history
     if not enabled:
@@ -162,7 +172,7 @@ def with_histories(client, issues):
             yield issue, None
 
 
-def _merge_preview(detail, preview, member):
+def _merge_preview(detail, preview, member, *, partial=True):
     """Keep the fetched page in order; an overlapping detail supersedes preview fields."""
     records = detail[member]
     if not isinstance(preview, dict) or not isinstance(preview.get(member), list):
@@ -179,7 +189,28 @@ def _merge_preview(detail, preview, member):
             by_id[key] = item.copy()
             records.append(by_id[key])
     totals = (detail.get("total"), preview.get("total"), len(records))
-    detail.update(isLast=False, total=max(t for t in totals if type(t) is int), maxResults=len(records))
+    expected = max(t for t in totals if type(t) is int)
+    if partial or detail.get("total") != expected:
+        detail.update(isLast=False, total=expected, maxResults=len(records))
+
+
+def _restore_values(records, preview, member, field):
+    """Some successful responses contain only IDs. Never revive deleted rows or overwrite edits."""
+    def valid(value):
+        if field == "items":
+            return _valid_items(value)
+        if field == "timeSpentSeconds":
+            return type(value) is int and value >= 0
+        return isinstance(value, (str, dict)) and bool(value)
+
+    missing = {str(row["id"]): row for row in records if not valid(row.get(field))}
+    if missing and isinstance(preview, dict) and isinstance(preview.get(member), list):
+        for item in preview[member]:
+            if isinstance(item, dict) and item.get("id") is not None and valid(item.get(field)):
+                row = missing.pop(str(item.get("id")), None)
+                if row is not None:
+                    row[field] = item[field]
+    return len(missing)
 
 
 def enrich_issue(client: JiraClient, issue: dict[str, Any], skipped=None, histories=None) -> None:
@@ -196,9 +227,9 @@ def enrich_issue(client: JiraClient, issue: dict[str, Any], skipped=None, histor
     history = ((f"{base}?expand=changelog&fields=key", "histories") if server
                else (f"{base}/changelog", "values"))
     results = {}
-    for key, path, member in (("comment", f"{base}/comment", "comments"),
-                              ("worklog", f"{base}/worklog", "worklogs"),
-                              ("changelog", *history)):
+    for key, path, member, attr in (("comment", f"{base}/comment", "comments", "body"),
+                                    ("worklog", f"{base}/worklog", "worklogs", "timeSpentSeconds"),
+                                    ("changelog", *history, "items")):
         if key == "changelog" and histories is not None:
             results[key] = {"startAt": 0, "maxResults": len(histories), "total": len(histories), "histories": histories}
             continue
@@ -206,15 +237,24 @@ def enrich_issue(client: JiraClient, issue: dict[str, Any], skipped=None, histor
             before = len(skipped) if skipped is not None else 0
             results[key] = _read_collection(client, path, member, server=server,
                                             expanded=server and key == "changelog", partial=skipped)
-            if skipped is not None and len(skipped) > before:
-                collection = "histories" if key == "changelog" else member
-                preview = issue.get(key) if key == "changelog" else fields.get(key)
-                _merge_preview(results[key], preview, collection)
+            partial = skipped is not None and len(skipped) > before
+            collection = "histories" if key == "changelog" else member
+            preview = issue.get(key) if key == "changelog" else fields.get(key)
+            if partial or key == "changelog":
+                _merge_preview(results[key], preview, collection, partial=partial)
+            if partial:
                 skipped[-1]["saved"] = len(results[key][collection])
+            elif key == "changelog" and results[key].get("isLast") is False and skipped is not None:
+                skipped.append({"resource": key, "status": "partial", "saved": len(results[key][collection]),
+                                "note": "Individual history omitted known events; retained available previews."})
+            missing = _restore_values(results[key][collection], preview, collection, attr)
+            if missing and not partial and skipped is not None:
+                skipped.append({"resource": key, "status": "partial",
+                                "note": f"Missing {attr} in {missing} {collection} after preview lookup."})
         except JiraHTTPError as exc:
             if skipped is None or exc.status not in (403, 404):
                 raise
-            skipped.append({"resource": key, "status": exc.status, "note": "Search preview retained if present."})
+            skipped.append({"resource": key, "status": exc.status, "note": "Retained any available preview."})
     if "changelog" in results:
         issue["changelog"] = results.pop("changelog")
     fields.update(results)

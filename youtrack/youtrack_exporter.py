@@ -570,31 +570,53 @@ class Export:
         if self.out.resources[member]["status"] == "saved":
             saved.add(key)
 
-    def refresh_links(self, path, directory, failed, attempted, saved, no_url):
-        # Try links already present in comments first. Refresh the owner once,
-        # even when several attachments on the same issue have expired.
+    def refresh_links(self, path, directory, failed, comment_files, attempted, saved, no_url):
+        # A link can exist only on a comment. Scan each affected feed at most
+        # once, and stop as soon as the missing downloads are recovered.
         pending = failed.keys() - saved
         if not pending:
             return
         checkpoint = getattr(self.api, "checkpoint", None)
-        try:
-            with checkpoint.live() if checkpoint else nullcontext():
-                for item in pages(self.api, path + "/attachments", "id,url,size", self.out.note):
-                    key = item.get("id")
-                    if key not in pending or not item.get("url"):
+
+        def metadata(route, fields):
+            try:
+                yield from pages(self.api, route, fields, self.out.note)
+            except ApiError as exc:
+                if exc.status not in self.out.optional and exc.status not in CHILD_ERRORS:
+                    raise
+            except (ConnectionError, TimeoutError, IncompleteRead, ValueError, KeyError, TypeError, AttributeError) as exc:
+                # Only the optional lookup is isolated. The original download
+                # gap stays in the report; local I/O and login failures propagate.
+                self.out.note(f"{route}: could not refresh attachment links ({type(exc).__name__})")
+
+        def recover(item, comment=None):
+            if not isinstance(item, dict):
+                return
+            key = item.get("id")
+            if not isinstance(key, str) or key not in pending or not isinstance(item.get("url"), str) or not item["url"]:
+                return
+            if comment is not None and comment not in comment_files.get(key, ()):
+                return
+            if failed[key] is not None and failed[key] != item.get("size"):
+                return
+            self.attachment(item, directory, saved, no_url, attempted)
+            if key in saved:
+                pending.remove(key)
+
+        with checkpoint.live() if checkpoint else nullcontext():
+            for item in metadata(path + "/attachments", "id,url,size"):
+                recover(item)
+                if not pending:
+                    return
+            pending.intersection_update(comment_files)
+            if pending:
+                for comment in metadata(path + "/comments", "id,attachments(id,url,size)"):
+                    if not isinstance(comment.get("id"), str) or not isinstance(comment.get("attachments"), list):
                         continue
-                    if failed[key] is not None and failed[key] != item.get("size"):
-                        continue
-                    self.attachment(item, directory, saved, no_url, attempted)
-                    if key in saved:
-                        pending.remove(key)
-                        if not pending:
-                            return
-        except ApiError as exc:
-            if exc.status not in self.out.optional and exc.status not in CHILD_ERRORS:
-                raise
-        except (ConnectionError, TimeoutError, IncompleteRead):
-            pass  # The failed file already has a gap in the report.
+                    for item in comment["attachments"]:
+                        recover(item, comment["id"])
+                    if not pending:
+                        return
 
     def details(self, root, row):
         key = identifier(row)
@@ -637,15 +659,18 @@ class Export:
                 self.out.gap(directory + "/observation.jsonl", kind="jsonl", scope=path,
                              reason="Article returned without readable text after individual lookup")
 
-        failed_links = {}
-        def binary(item):
+        failed_links, comment_files = {}, {}
+        def binary(item, comment_id=None):
             if not self.quick:
                 self.attachment(item, directory, saved, no_url, attempted)
                 ident = item["id"]
                 if ident not in saved and ident in attempted and _SIGNED_LINK.search((item.get("url") or "").encode()):
                     entry = self.out.resources[attempted[ident][0]]
                     if entry.get("http_status") in (403, 404, 410, *CHILD_ERRORS):
-                        failed_links[ident] = item.get("size")
+                        if failed_links.get(ident) is None:
+                            failed_links[ident] = item.get("size")
+                        if comment_id:
+                            comment_files.setdefault(ident, set()).add(comment_id)
 
         comments = []
         def comment(item):
@@ -653,7 +678,7 @@ class Export:
             if "reactions" not in getattr(item, "empty", ()):
                 comments.append(cid)
             for att in item.get("attachments") or ():
-                binary(att)
+                binary(att, cid)
 
         def reactions():
             template_path = template + "/comments/{" + ("issue" if root == "issues" else "article") + "CommentId}/reactions"
@@ -703,7 +728,7 @@ class Export:
             elif any(member + "#" + segment(cid) in self.out.resources for cid in comments):
                 self.out.gap(member, kind="jsonl", scope=path, reason="Reactions missing for one or more comments")
         if failed_links:
-            self.refresh_links(path, directory, failed_links, attempted, saved, no_url)
+            self.refresh_links(path, directory, failed_links, comment_files, attempted, saved, no_url)
         for missing in sorted(no_url - saved):
             member = f"{directory}/files/{segment(missing)}"
             if missing not in attempted:

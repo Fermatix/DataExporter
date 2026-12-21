@@ -1,6 +1,7 @@
 """Read the optional Jira Development panel using only the configured Jira client."""
 from __future__ import annotations
 
+import re
 from urllib.parse import urlencode
 
 from jira_errors import ExportError, JiraHTTPError
@@ -78,17 +79,22 @@ def _record(item, provider, instance, collection):
     return row
 
 
-def _identity(item, instance, key):
+def _identity(item, instance, key, collection):
     """Local PR numbers and branch names are unique only within a repository."""
-    if item.get("url"):
+    if item.get("url") and collection != "pullRequests":
         return key
     destination = item.get("destination")
     repository = item.get("repository") or (destination.get("repository") if isinstance(destination, dict) else None)
     if isinstance(repository, dict):
         repository = repository.get("id") or repository.get("url") or repository.get("name")
+    repository = item.get("repositoryId") or repository
     if isinstance(instance, dict):
         instance = instance.get("id") or instance.get("baseUrl") or instance.get("name")
-    return str(instance), str(item.get("repositoryId") or repository), key
+    if repository and item.get("id") is not None:
+        key = str(item["id"])
+    elif item.get("url"):
+        return key
+    return str(instance), str(repository), key
 
 
 def _detail(data, result, kind, provider, expected, gaps, seen):
@@ -100,6 +106,7 @@ def _detail(data, result, kind, provider, expected, gaps, seen):
         gaps.append(f"{label}: invalid detail")
         return
     found = set()
+    scoped_urls = set()
     for group in groups:
         if not isinstance(group, dict):
             gaps.append(f"{label}: invalid instance")
@@ -121,16 +128,31 @@ def _detail(data, result, kind, provider, expected, gaps, seen):
                 # Branch and PR responses can include each other's records.
                 # Keep different repositories, providers and richer variants.
                 key = str(item.get("url") or item.get("id") or item.get("name") or "")
-                matches = seen.setdefault((provider, collection, key), [])
-                if row not in matches:
+                if collection == "pullRequests" and item.get("url"):
+                    key = re.sub(r"(/(?:pull|merge_requests)/\d+)/(?:files|commits|checks|diffs|pipelines)$", r"\1",
+                                 key.partition("#")[0].partition("?")[0].rstrip("/"))
+                identity = _identity(item, instance, key, collection)
+                matches = seen.setdefault((provider, collection, identity), [])
+                # Keep the richer copy when one PR row only adds fields (e.g. URL).
+                # Conflicting attributes remain available in separate raw variants.
+                for saved in matches:
+                    if saved == row:
+                        break
+                    if collection == "pullRequests" and (saved.items() <= row.items() or row.items() <= saved.items()):
+                        saved.update(row)
+                        break
+                else:
                     matches.append(row)
                     result.setdefault(collection, []).append(row)
                 # Count this response independently of overlapping detail routes.
                 if collection == _COLLECTIONS[kind]:
-                    found.add(_identity(item, instance, key))
+                    found.add(identity)
+                    if kind == "pullrequest" and item.get("url") and identity != key:
+                        scoped_urls.add(key)
         if extra:
             result.setdefault("other", []).append(dict(provider=provider, dataType=kind,
                                                        _instance=instance, data=extra))
+    found.difference_update(scoped_urls)  # URL-only copies of an already counted PR.
     # Repository totals represent commits, not the number of repositories.
     if not found or (kind in ("pullrequest", "branch", "review") and expected and len(found) < expected):
         gaps.append(f"{label}: received {len(found)}, expected {expected or 'records'}")

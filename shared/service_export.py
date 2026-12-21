@@ -26,13 +26,13 @@ import zlib
 
 from .export_catalog import Catalogs
 from .export_index import EncodedRow, IdSet, Index
-from .export_guard import ActivityChecks, binary_key, selection, check_selection, lost_history, segment
+from .export_guard import ActivityChecks, binary_key, selection, check_selection, comment_text, lost_history, segment
 from .export_verify import design_version, verify_replacement
 from .export_report import EXPORTER_VERSION, finalize, write_json
 from .export_support import DEFAULT_WORKERS, archive_binary, archive_options, archive_path, timestamp
 from .export_stop import pause as wait_retry
 from .export_run import archive_only, checked_pages, download_file, export_run, retry_export, RetryGaps, history_reads
-from .export_run import PREFIX_BYTES, validate_prefix
+from .export_run import PREFIX_BYTES, RetryHistory, validate_prefix
 from .http_support import (RETRYABLE_STATUSES, AdaptiveLimit, ConnectionPool, TruncatedJSON,
                            error_preview, json_response, request_settings)
 
@@ -65,19 +65,33 @@ class InvalidDownload(ValueError):
     """A rejected optional asset; other downloads can continue."""
 
 
+_IMAGE_ERROR = re.compile(
+    br"<(?:error|errors|exception)\b|(?:http/\S+\s+)?[45]\d\d\s+"
+    br"|(?:access\s*denied|forbidden|unauthorized|unauthenticated|not found|"
+    br"expiredtoken|request has expired|invalid signature|bad gateway|"
+    br"service unavailable|internal server error)\b"
+)
+
+
 def download_asset(fetch, url, target, *, image=True):
     """Reject web error pages without decoding images or limiting their formats."""
     inspected = False
 
-    def check(head):
+    def check(head, content_type=None):
         nonlocal inspected
         inspected = True
+        mime = (content_type or "").partition(";")[0].strip().lower()
         head = head.removeprefix(b"\xef\xbb\xbf").lstrip().lower()
         if head.startswith((b"<!--", b"<?xml")):
             head = re.sub(br"<!--.*?-->|<\?xml[^>]+>", b"", head, flags=re.S).lstrip()
-        if not head or re.match(br"<!doctype\s+html\b|<(?:html|head|body|title)\b", head):
+        if not head or mime in ("text/html", "application/xhtml+xml") or re.match(
+            br"<!doctype\s+html\b|<(?:html|head|body|title|script|meta|form|div|iframe)\b", head
+        ):
             raise InvalidDownload("Expected an asset, received an empty response or HTML")
-        if image and (head.startswith((b"{", b"[")) or re.match(br"<error\b", head)):
+        if not image or re.match(br"(?:<!doctype\s+svg|<svg)\b", head):
+            return
+        if (mime in ("application/json", "application/problem+json") or head.startswith((b"{", b"["))
+                or _IMAGE_ERROR.match(head) or (mime == "text/plain" and head.isascii() and b"\0" not in head)):
             raise InvalidDownload("Expected an image, received a service error")
 
     with validate_prefix(check):
@@ -479,27 +493,44 @@ class Api:
         return data
 
     def _renew_figma_links(self, data, path, params, headers, temporary):
+        def image_map(payload):
+            meta = payload.get("meta", payload)
+            images = meta.get("images") if isinstance(meta, dict) else None
+            return images if isinstance(images, dict) else {}
+
+        def valid_link(value):
+            if not isinstance(value, str):
+                return False
+            try:
+                _origin(_url(value))  # Also check the port before replacing a usable URL.
+            except ValueError:
+                return False
+            return True
+
         # Keep successful URLs so their binaries are reused on the recovery pass.
         if temporary:
-            images = data.get("meta", data).get("images") or {}
-            expired = [key for key, link in images.items() if link and link in self.failed_links]
+            images = image_map(data)
+            expired = [key for key, link in images.items() if isinstance(link, str) and link in self.failed_links]
             if not expired:
                 return
             if urlsplit(path).path.lstrip("/").startswith("v1/images/"):
                 params = {**(params or {}), "ids": ",".join(expired)}
-        elif "document" not in data or data.get("thumbnailUrl") not in self.failed_links:
+        elif ("document" not in data or not data.get("version") or not isinstance(data.get("thumbnailUrl"), str)
+              or data["thumbnailUrl"] not in self.failed_links):
             return
         try:
             fresh, _ = self._read(self._local(path, params), None, headers)
-        except ApiError:
-            # Retry the original download without losing the successful siblings.
+        except (ApiError, ValueError, ConnectionError, TimeoutError, socket.gaierror, ssl.SSLError, HTTPException):
+            # The original failed download remains visible in the report.
+            return
+        if not isinstance(fresh, dict):
             return
         if temporary:
-            links = fresh.get("meta", fresh).get("images") or {}
+            links = image_map(fresh)
             for key in expired:
-                if links.get(key):
+                if valid_link(links.get(key)):
                     images[key] = links[key]
-        elif fresh.get("version") == data.get("version") and fresh.get("thumbnailUrl"):
+        elif fresh.get("version") == data["version"] and valid_link(fresh.get("thumbnailUrl")):
             data["thumbnailUrl"] = fresh["thumbnailUrl"]
 
     def download(self, path, target, params=None, *, headers=None):
@@ -665,6 +696,9 @@ class Archive:
         entry, local = self._begin(path, scope, "jsonl")
         digest = hashlib.sha256() if self.activities and self.activities.matches(path) else None
         versions = IdSet() if self.check_designs and path.startswith("files/") and path.endswith("/history.jsonl") else None
+        comments = self.service in ("youtrack", "figma") and path.endswith("/comments.jsonl")
+        actions = self.service == "trello" and path.endswith("/history.jsonl")
+        missing_text = 0
         with ExitStack() as stack:
             f = None
             small = bytearray()
@@ -673,6 +707,10 @@ class Archive:
                     line = None
                     if isinstance(row, EncodedRow):
                         row, line = row
+                    if comments or (actions and row.get("type") == "commentCard"):
+                        if (comment_text(self.service, row) is None and row.get("deleted") is not True
+                                and not row.get("attachments") and not row.get("media")):
+                            missing_text += 1
                     if versions is not None and not versions.add(design_version(path, row)):
                         raise ValueError(f"{path}: duplicate design version")
                     self.catalogs.observe(path, row)
@@ -712,6 +750,9 @@ class Archive:
             else:
                 if entry["status"] == "reading":
                     entry["status"] = "read"
+        if missing_text:
+            self.gap(path + "#text", kind="jsonl", scope=scope,
+                     reason=f"Missing text in {missing_text} comment(s)")
         if digest is not None:
             self.activities.digests[path] = digest.digest()
         if entry["count"] or entry["status"] == "read":
@@ -790,7 +831,7 @@ class Archive:
         finalize(report, overwrite and os.path.lexists(output), self.checkpoint)
         self.small.flush()
         if overwrite and output.is_file() and self.service in ("confluence", "youtrack"):
-            # There is only one retry pass. Evict every affected history before it starts.
+            # Evict every affected history before the single revision retry.
             reason = None
             for root, message in lost_history(output, self._records, self.paths):
                 reason = reason or message
@@ -803,7 +844,7 @@ class Archive:
                 self.checkpoint.forget_reads(keys)
             if reason:
                 if allow_retry:
-                    raise RetryGaps
+                    raise RetryHistory
                 raise RuntimeError(f"Missing or changed previously saved history: {reason}. Previous ZIP preserved.")
         zpath = self.tmp / "result.zip"
         if self.progress:
@@ -927,15 +968,17 @@ def run_cli(service, export_fn, argv=None, configure=None, prepare=None):
                     if service == "figma":
                         out.optional.add(429)
                     export_fn(api, out, args)
-                    allow_retry = not api.checkpoint.retrying and getattr(api, "retry_after", 0) <= time.monotonic()
-                    if allow_retry and ((service == "figma" and getattr(api, "failed_links", None)) or any(
-                        e.get("http_status") in RETRYABLE_STATUSES or e.get("retryable")
-                        or e.get("reason") == "binary transfer failed" for e in out.resources.values()
-                    )):
-                        raise RetryGaps
+                    allow_retry = getattr(api, "retry_after", 0) <= time.monotonic()
+                    if allow_retry and RetryGaps not in api.checkpoint.retried:
+                        if (service == "figma" and getattr(api, "failed_links", None)) or any(
+                            e.get("http_status") in RETRYABLE_STATUSES or e.get("retryable")
+                            or e.get("reason") == "binary transfer failed" for e in out.resources.values()
+                        ):
+                            raise RetryGaps
                     if api.checkpoint.hits or api.checkpoint.resumed_bytes:
                         out.note(api.checkpoint.summary())
-                    out.finish(args.output, args.overwrite, allow_retry=allow_retry)
+                    out.finish(args.output, args.overwrite,
+                               allow_retry=allow_retry and RetryHistory not in api.checkpoint.retried)
 
             filters = {name + "s": sorted(set(settings[name]))
                        for name in ("file", "team", "folder", "custom_content_type") if name in settings}

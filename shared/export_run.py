@@ -130,6 +130,10 @@ class RetryGaps(Exception):
     """Discard only staging; the next pass replays successful requests."""
 
 
+class RetryHistory(RetryGaps):
+    """Re-read changed revision feeds independently of transient request errors."""
+
+
 class RetryPages(RuntimeError):
     """Rebuild staging because some rows of an invalid collection may already be written."""
 
@@ -209,10 +213,12 @@ def retry_export(client, operation):
             checkpoint.retry_pages = False
             print("Invalid pagination. Reading affected pages again.", file=sys.stderr)
             checkpoint.replay()
-        except RetryGaps:
-            if checkpoint.retrying:
+        except RetryGaps as exc:
+            if type(exc) in checkpoint.retried:
                 raise
-            print("Retrying temporary gaps using completed reads.", file=sys.stderr)
+            checkpoint.retried.add(type(exc))
+            label = "missing revisions" if isinstance(exc, RetryHistory) else "temporary gaps"
+            print(f"Retrying {label} using completed reads.", file=sys.stderr)
             checkpoint.retrying = True
             checkpoint.replay()
         client.progress.phase("retrying reads")
@@ -244,6 +250,7 @@ class Download:
         self.member = None
         self.deferred = False
         self.prefix = None
+        self.content_type = None
 
     def restore(self, row):
         size, total, etag, source, checksum, complete, revalidate, request = row
@@ -347,6 +354,7 @@ class Download:
         else:
             raise ValueError("Unexpected partial file response.")
         start = saved = self.offset
+        self.content_type = get("Content-Type")
         capture = not start and _prefix_check.get() is not None
         if not start:
             # A full replacement can use the space held by the obsolete cached body.
@@ -453,7 +461,7 @@ def download_file(client, key, target, fetch, expected=None, *, replace=False, u
                                 head = source.read(PREFIX_BYTES)
                         except (BadZipFile, EOFError, zlib.error, KeyError) as exc:
                             raise ValueError("Invalid cached asset") from exc
-                    inspect(head)
+                    inspect(head, transfer.content_type)
                 if check := _validation.get():
                     check(path, transfer.total)
             except ValueError:
@@ -505,6 +513,7 @@ class Checkpoint:
         self.selection = None
         self.identity = path.name.rpartition("-")[2]
         self.retrying = False
+        self.retried = set()
         self.retry_pages = False
         self.incomplete = False
         self.db = sqlite3.connect(path / "reads.sqlite", timeout=0, check_same_thread=False)

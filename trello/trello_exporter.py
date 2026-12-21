@@ -300,12 +300,17 @@ def export_card(api, out, listing, boards, files, store):
         scope = f"boards/{segment(confirmed)}"
         member = scope + "/cards.jsonl"
     values = dict(record or {})
-    for name in ("checkItemStates", "customFieldItems", "membersVoted", "pluginData", "stickers"):
+    for name in ("checkItemStates", "customFieldItems", "membersVoted", "pluginData", "stickers", "attachments"):
         if not isinstance(values.get(name), list):
             params = None if name in ("pluginData", "customFieldItems") else ALL
-            values[name] = list(optional(name, objects(api, f"{card_base}/{name}", params)))
-    if not isinstance(values.get("attachments"), list):
-        values["attachments"] = list(optional("attachments", objects(api, card_base + "/attachments", ALL)))
+            rows = list(optional(name, objects(api, f"{card_base}/{name}", params)))
+            # A denied subresource isn't an empty list. Keep the gap, but use
+            # the board listing for both the card and the download queue.
+            if not rows and f"{member}#{segment(cid)}/{name}" in out.resources:
+                fallback = listed.get(name)
+                if isinstance(fallback, list) and all(isinstance(item, dict) for item in fallback):
+                    rows = fallback
+            values[name] = rows
     if files:
         attachment_files(api, out, scope + "/attachments/" + segment(cid), cid, values["attachments"])
     actions(api, out, store, scope, card_base, cid)

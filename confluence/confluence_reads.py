@@ -5,6 +5,7 @@ import json
 import sqlite3
 from threading import Lock
 from urllib.parse import parse_qs, urlsplit
+from shared.export_index import IdSet
 from shared.export_run import checked_pages
 
 
@@ -32,6 +33,15 @@ def pages(api, path, params=None, *, offset=False):
     """Continue on the original authenticated route, never on a server-supplied host."""
     query = {"limit": 25, **(params or {})}
     seen = set()
+    if offset:
+        ids = IdSet()
+        id_fields = ("id",)
+        if path.endswith("/membersByGroupId"):
+            id_fields = ("accountId", "id")
+        elif "/template/" in path:
+            id_fields = ("templateId", "id")
+        elif path.endswith("/group"):
+            id_fields = ("id", "groupId")
     expected = None
     received = 0
     while True:
@@ -51,6 +61,17 @@ def pages(api, path, params=None, *, offset=False):
             received += len(rows)
             if expected is not None and (received > expected or (not rows and received < expected)):
                 raise IncompleteListing(f"{path}: received {received} of {expected} records")
+            # A shifted boundary can repeat a row while still satisfying totalSize.
+            # Audit events without identifiers may legitimately look identical.
+            for item in rows:
+                if not isinstance(item, dict):
+                    continue
+                for field in id_fields:
+                    key = item.get(field)
+                    if key is not None and key != "":
+                        if not ids.add(str(key)):
+                            raise IncompleteListing(f"{path}: duplicate {field} {key}")
+                        break
         if path.endswith("/versions") and any(
             not isinstance(item, dict) or type(item.get("number")) is not int or item["number"] < 1
             for item in rows

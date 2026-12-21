@@ -206,10 +206,20 @@ class ActivityChecks:
 
     @staticmethod
     def fingerprint(value):
-        # Text is immutable, whereas embedded profiles can be renamed.
+        # Activity values are immutable, embedded profiles and their order are not.
         if isinstance(value, str):
             return hashlib.sha256(value.encode()).hexdigest()
-        return True if value is not None and value != [] else None
+        if value is None or value == []:
+            return None
+        if isinstance(value, dict):
+            return "id:" + str(value["id"]) if value.get("id") is not None else True
+        if isinstance(value, list):
+            if len(value) == 1 and isinstance(value[0], dict) and value[0].get("id") is not None:
+                return "one:" + str(value[0]["id"])
+            # Preserve multiplicity even for entries without an ID.
+            keys = sorted(str(ActivityChecks.fingerprint(item)) for item in value)
+            return "list:" + hashlib.sha256(json.dumps(keys).encode()).hexdigest()
+        return "value:" + json.dumps(value)
 
     def add(self, path, row):
         key, event = self.event(path, row)
@@ -313,6 +323,28 @@ def _edit_ids(post, edits, occurrences):
                                    [edit.get("message"), edit.get("file_ids")])
         occurrences[identity] += 1
         yield (*identity, occurrences[identity])
+
+
+def comment_text(service, row):
+    """Read the native comment field without coercing nulls or malformed values."""
+    if service == "trello":
+        data = row.get("data")
+        value = data.get("text") if isinstance(data, dict) else None
+    else:
+        value = row.get("text" if service == "youtrack" else "message")
+    return value if isinstance(value, str) else None
+
+
+# Retained IDs are JSON arrays, so this prefix cannot collide with a real ID.
+NO_COMMENT_TEXT = "no-text:"
+
+
+def missing_comment_text(service, identity, row):
+    if service == "trello":
+        return (identity[0] in ("boards action", "workspaces action")
+                and row.get("type") in (None, "commentCard") and not comment_text(service, row))
+    return (service in ("youtrack", "figma") and identity[0] == "comment"
+            and row.get("deleted") is not True and not comment_text(service, row))
 
 
 def identities(service, path, row, full, *, inventory=None, replacing=True, legacy_edits=None):
@@ -494,6 +526,43 @@ def binary_key(service, path):
         return path
 
 
+def _corrected_call_assets(old, new):
+    """Prove a legacy thread-root link was already contradicted by the bot reply."""
+    def replies(archive):
+        with archive.open("posts.jsonl") as stream:
+            for line in stream:
+                post = json.loads(line)
+                if post.get("type") not in ("custom_calls_recording", "custom_calls_transcription"):
+                    continue
+                props = post.get("props")
+                parent = props.get("call_post_id") if isinstance(props, dict) else None
+                root = post.get("root_id")
+                if parent and root and parent != root:
+                    yield post["id"], (post.get("channel_id"), root, parent, post["type"])
+
+    prior = Index()
+    for reply, link in replies(old):
+        prior[reply] = link
+    confirmed = Index()
+    for reply, link in replies(new):
+        if prior.get(reply) == link:
+            confirmed[reply] = link
+    corrected = IdSet()
+    with new.open("calls.jsonl") as stream:
+        for line in stream:
+            call = json.loads(line)
+            for group in ("recordings", "transcriptions", "captions"):
+                for item in call.get(group) or ():
+                    reply = item.get("post_id")
+                    link = reply and confirmed.get(reply)
+                    if not link or (call.get("channel_id"), call.get("post_id")) != (link[0], link[2]):
+                        continue
+                    for field in ("job_id", "file_id"):
+                        if item.get(field):
+                            corrected.add(json.dumps([link[1], group, field, item[field], reply]))
+    return corrected
+
+
 def _personal_only(old):
     """Exclude a removed draft file only if no working reference also used it."""
     personal, work = IdSet(), IdSet()
@@ -593,9 +662,10 @@ class FailedSections:
         for gap in report.get("gaps", ()):
             path = gap["path"]
             member, _, suffix = path.partition("#")
-            if service == "jira" and path.startswith("issues/") and path.endswith(("/comment", "/worklog")):
+            if service == "jira" and path.startswith("issues/") and path.endswith(
+                    ("/comment", "/worklog", "/comments", "/worklogs")):
                 _, issue, field = path.split("/", 2)
-                watch("issues.jsonl", issue, [field])
+                watch("issues.jsonl", issue, [field.removesuffix("s")])
             elif service == "trello" and member.endswith("/history.jsonl") and suffix == "board":
                 self.members.add(member)
             elif service == "youtrack" and suffix.startswith("fields/"):
@@ -697,6 +767,7 @@ def protect_refresh(output, new, service, checkpoint, *, retained=None, full=Tru
                     continue
                 fail(f"Incomplete previously saved collection: {path} ({gap['reason']})")
             collections = _COLLECTIONS.get(service)
+            corrected_calls = None
             for info in old.infolist():
                 path = _current_name(service, info.filename)
                 if info.file_size and collections and collections.fullmatch(path) and path not in new.NameToInfo:
@@ -729,7 +800,20 @@ def protect_refresh(output, new, service, checkpoint, *, retained=None, full=Tru
                                 activities.check_previous(path, row, fail)
                                 continue
                             for identity in identities(service, path, row, full, legacy_edits=legacy_edits):
-                                if json.dumps(identity) not in retained:
+                                key = json.dumps(identity)
+                                if key not in retained:
+                                    if NO_COMMENT_TEXT + key in retained:
+                                        if not comment_text(service, row) or row.get("deleted") is True:
+                                            continue
+                                        fail(f"Missing previously saved comment text in {path}: {identity[-1]}")
+                                    if identity[0] == "call asset":
+                                        if corrected_calls is None:
+                                            corrected_calls = _corrected_call_assets(old, new)
+                                        _, post, group, field, value = identity
+                                        if any(item.get(field) == value and
+                                               json.dumps([post, group, field, value, item.get("post_id")]) in corrected_calls
+                                               for item in row[group]):
+                                            continue
                                     if identity[0] == "changelog" and len(identity) > 3:
                                         fail(f"Changed or missing changelog items in {path} for issue {identity[1]}, "
                                              f"event {identity[2]}")

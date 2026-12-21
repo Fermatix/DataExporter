@@ -8,7 +8,8 @@ import sqlite3
 import zlib
 from zipfile import ZipFile, BadZipFile
 
-from .export_guard import ActivityChecks, FailedSections, binary_key, identities, protect_refresh, segment, stamp, tracked
+from .export_guard import (NO_COMMENT_TEXT, ActivityChecks, FailedSections, binary_key, identities, missing_comment_text,
+                           protect_refresh, segment, stamp, tracked)
 from .export_index import IdSet, Index
 from .export_report import read_large_report
 
@@ -438,6 +439,9 @@ def verify(path, *, previous=None, checkpoint=None, prepared=None, progress=None
                                 if not seen.add(key):
                                     raise ValueError(f"{name}:{i}: duplicate ID {identity}")
                             if retained is not None:
+                                # Tag incomplete rows only after duplicate detection. Keep one key per comment.
+                                if missing_comment_text(source, identity, data):
+                                    key = NO_COMMENT_TEXT + key
                                 retained_batch.append(key)
                     if len(retained_batch) >= 1024:
                         retained.add_many(retained_batch)
