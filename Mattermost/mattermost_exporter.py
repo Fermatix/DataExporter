@@ -22,7 +22,7 @@ from mm_inventory import Inventory, RESERVED, id_component, is_unavailable
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from shared.export_support import DEFAULT_WORKERS, Report, StagedMembers, archive_binary, archive_options, archive_path, csv_formatter, prefetch, worker_count
 from shared.http_support import AdaptiveLimit
-from shared.export_run import ItemProgress, archive_only, export_run, retry_export, RetryGaps
+from shared.export_run import ItemProgress, archive_only, export_run, history_reads, retry_export, RetryGaps
 from shared.export_index import IdSet, Index
 from shared.export_guard import selection, check_selection
 from shared.export_verify import verify_replacement
@@ -193,6 +193,7 @@ def spool_channel(client, directory, channel, full, include_deleted, *, fresh=Fa
         return client.posts(channel["id"])
 
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=directory, delete=False) as spool, \
+            history_reads() as reads, \
             (checkpoint.live() if fresh and checkpoint else nullcontext()):
         while True:
             try:
@@ -232,6 +233,8 @@ def spool_channel(client, directory, channel, full, include_deleted, *, fresh=Fa
             check = {"status": "changed" if seen or extra else "matched",
                      "saved": saved, "on_recheck": saved - len(seen) + extra,
                      "only_in_archive": len(seen), "only_on_recheck": extra}
+            if reads and check["status"] == "changed":
+                checkpoint.forget_reads(reads)
     return channel, Path(spool.name), state, check, deleted_error
 
 

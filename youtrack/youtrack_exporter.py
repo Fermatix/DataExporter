@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from contextlib import closing
 from http.client import IncompleteRead
 import sys
@@ -11,7 +12,7 @@ from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from shared.export_index import GroupedRows, IdSet, Index
+from shared.export_index import EncodedRow, GroupedRows, IdSet, Index
 from shared.export_run import ItemProgress, checked_pages, downloaded, history_reads, validate_download
 from shared.export_support import WorkPool
 from shared.http_support import TruncatedJSON
@@ -104,7 +105,8 @@ class _HintedRow(dict):
 
 
 @field_recovery()
-def _read_fields(api, path, fields, params, note, member=None, *, activity_page=None, compatibility=None, hints=None):
+def _read_fields(api, path, fields, params, note, member=None, *, activity_page=None, compatibility=None,
+                 hints=None, on_omission=None):
     """Read one consistent response. Never use probe rows as archive data."""
     def recoverable(exc):
         return (isinstance(exc, TruncatedJSON) or exc.status == 500 or
@@ -151,7 +153,12 @@ def _read_fields(api, path, fields, params, note, member=None, *, activity_page=
                 location += f" on page {activity_page}"
             elif "$skip" in params:
                 location += f" at offset {params['$skip']}"
-            note(f"{location}: omitted {', '.join(omitted)} after {reason}")
+            message = f"{location}: omitted {', '.join(omitted)} after {reason}"
+            note(message)
+            if on_omission:
+                rows = result.get("activities") if activity_page is not None and isinstance(result, dict) else result
+                if rows:
+                    on_omission(location, message, omitted, rows if isinstance(rows, list) else [rows])
         return result
 
     failed = object()
@@ -217,7 +224,7 @@ def _read_fields(api, path, fields, params, note, member=None, *, activity_page=
 
 
 @checked_pages(ValueError, KeyError, TypeError)
-def pages(api, path, fields, note, *, compatibility=None, hints=None):
+def pages(api, path, fields, note, *, compatibility=None, hints=None, on_omission=None):
     skip = 0
     seen = IdSet()
     while True:
@@ -226,7 +233,8 @@ def pages(api, path, fields, note, *, compatibility=None, hints=None):
             # The default order is "updated desc", so an edit during the export moves rows
             # between pages. Creation order is stable while paging by offset.
             params["query"] = "sort by: created asc"
-        response = _read_fields(api, path, fields, params, note, compatibility=compatibility, hints=hints)
+        response = _read_fields(api, path, fields, params, note, compatibility=compatibility, hints=hints,
+                                on_omission=on_omission)
         batch = objects(response, path)
         if not batch:
             return
@@ -245,15 +253,46 @@ def pages(api, path, fields, note, *, compatibility=None, hints=None):
 
 
 @checked_pages(ValueError, KeyError, TypeError)
-def history(api, path, fields, categories, note=None, *, compatibility=None):
+def history(api, path, fields, categories, note=None, *, compatibility=None, on_omission=None, encoded=False):
     params = {"categories": ",".join(categories), "reverse": "false", "$top": 100}
     seen = IdSet()
+    events = {}
     number = 1
+
+    def encode(event):
+        return json.dumps(event, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+    def digest(line):
+        return hashlib.sha256(line.encode()).hexdigest()
+
     while True:
-        page = _read_fields(api, path, fields, params, note, activity_page=number, compatibility=compatibility)
+        page = _read_fields(api, path, fields, params, note, activity_page=number, compatibility=compatibility,
+                            on_omission=on_omission)
         if not isinstance(page, dict) or not isinstance(page.get("activities"), list):
             raise ValueError(f"Expected an activities page from {path}")
-        yield from objects(page["activities"], path)
+        # Compare short histories directly, holding at most one previous page.
+        # Long feeds spill fingerprints, reusing the JSONL encoding for site events.
+        if isinstance(events, dict) and page.get("hasAfter") and (encoded or number > 1):
+            previous_page, events = events, Index()
+            for key, event in previous_page.items():
+                events[key] = digest(encode(event))
+            del previous_page
+        for event in objects(page["activities"], path):
+            key = identifier(event)
+            if isinstance(events, dict):
+                if key not in events:
+                    events[key] = event
+                    yield event
+                    continue
+                value = event
+            else:
+                line = encode(event)
+                value = digest(line)
+                if events.insert(key, value):
+                    yield EncodedRow(event, line) if encoded else event
+                    continue
+            if events[key] != value:
+                raise ValueError(f"Conflicting activity {key} in {path}")
         if page.get("hasAfter") is False:
             return
         cursor = page.get("afterCursor")
@@ -309,8 +348,17 @@ class Export:
     def compatibility_for(self, template):
         return self.bundled_fields if template in getattr(self.catalog, "supplemental", {}) else self.compatibility
 
+    def omissions(self, member, owner=None):
+        # A reduced projection applies only to the rows on that page, not to
+        # healthy neighbours in the same JSONL. It is not a failed collection.
+        def record(location, message, fields, rows):
+            ids = [str(row["id"]) for row in rows if isinstance(row, dict) and row.get("id") is not None]
+            self.out.gap(member + "#fields/" + segment(location), kind="jsonl", scope=location, reason=message,
+                         projection=dict(fields=fields, ids=ids, owner=owner))
+        return record
+
     def child_rows(self, member, feed, scope):
-        """Only isolate a failed child. Authentication and local storage errors remain fatal."""
+        """Isolate supplementary reads. Authentication and local storage errors remain fatal."""
         try:
             yield from self.out.optional_rows(member, feed, scope=scope, extra=CHILD_ERRORS)
         except (ConnectionError, TimeoutError, IncompleteRead) as exc:
@@ -324,8 +372,13 @@ class Export:
             route = "api/" + path
             member = f"{root}.jsonl#" + segment(key)
             def fetch():
-                row = _read_fields(self.api, path, fields, {}, self.out.note, compatibility=self.compatibility)
-                if not isinstance(row, dict) or row.get("id") != key:
+                with history_reads() as reads:
+                    row = _read_fields(self.api, path, fields, {}, self.out.note, compatibility=self.compatibility,
+                                       on_omission=self.omissions(root + ".jsonl"))
+                valid = isinstance(row, dict) and row.get("id") == key
+                if reads and (not valid or root == "articles" and not isinstance(row.get("content"), str)):
+                    self.api.checkpoint.forget_reads(reads)
+                if not valid:
                     self.out.gap(member, kind="jsonl", scope=route, reason="Missing or mismatched object ID")
                     return
                 yield row
@@ -335,7 +388,7 @@ class Export:
         interrupted = None
         try:
             for row in pages(self.api, root, fields, self.out.note, compatibility=self.compatibility,
-                             hints=self.hints.get(root)):
+                             hints=self.hints.get(root), on_omission=self.omissions(root + ".jsonl")):
                 key = identifier(row)
                 listed.add(key)
                 if root == "articles" and not isinstance(row.get("content"), str):
@@ -363,7 +416,26 @@ class Export:
             # Archive.rows records the partial search even if every known ID was recovered.
             raise interrupted
 
-    def read(self, template, path, member, visit=None):
+    def checked_comments(self, fetch, member, path, expected):
+        """Recover missing IDs locally; never restart the whole export for a stale count."""
+        seen = IdSet()
+        for _ in range(2):
+            received = 0
+            with history_reads() as reads:
+                for comment in fetch():
+                    received += 1
+                    if seen.add(identifier(comment)):
+                        yield comment
+            if received == len(seen) == expected:
+                return
+            if reads:
+                self.api.checkpoint.forget_reads(reads)
+            if len(seen) > expected:
+                break
+        self.out.gap(member, kind="jsonl", scope=path,
+                     reason=f"commentsCount mismatch: expected {expected}, last read {received}, saved {len(seen)}")
+
+    def read(self, template, path, member, visit=None, *, expected_comments=None):
         if not self.available(template):
             self.out.gap(member + ".jsonl", kind="jsonl", scope=path, reason="No available API projection")
             return
@@ -378,11 +450,17 @@ class Export:
             if template in self.membership:
                 records = self.project_objects(template, fields)
             elif collection:
-                records = pages(self.api, path, fields, self.out.note, compatibility=compatibility,
-                                hints=self.hints.get(template))
+                def fetch():
+                    return pages(self.api, path, fields, self.out.note, compatibility=compatibility,
+                                 hints=self.hints.get(template), on_omission=self.omissions(member + ".jsonl"))
+                if type(expected_comments) is int and expected_comments >= 0:
+                    records = self.checked_comments(fetch, member + ".jsonl", path, expected_comments)
+                else:
+                    records = fetch()
             else:
                 record = _read_fields(self.api, path, fields, {}, self.out.note, member + ".jsonl",
-                                      compatibility=compatibility, hints=self.hints.get(template))
+                                      compatibility=compatibility, hints=self.hints.get(template),
+                                      on_omission=self.omissions(member + ".jsonl"))
                 if not isinstance(record, dict):
                     raise ValueError(f"Expected an object from {path}")
                 records = (record,)
@@ -391,30 +469,27 @@ class Export:
                     visit(record)
                 yield record
         if template == "users":
-            for user in self.out.optional_rows("users.jsonl#directory", rows(), scope=path):
+            for user in self.child_rows("users.jsonl#directory", rows(), path):
                 self.out.catalogs.observe("users.jsonl", user)
         else:
             feed = rows()
-            if "{id}" in template:
+            if template not in (PROJECTS, "issues", "articles"):
                 feed = self.child_rows(member + ".jsonl", feed, path)
             self.out.rows(member + ".jsonl", feed, scope=path)
 
     def activities(self, template, path, member, categories):
         if self.available(template):
             fields, _ = self.catalog.response(template)
-            feed = history(self.api, path, fields, categories, self.out.note, compatibility=self.compatibility_for(template))
+            feed = history(self.api, path, fields, categories, self.out.note, encoded=True,
+                           compatibility=self.compatibility_for(template), on_omission=self.omissions(member + ".jsonl"))
             self.out.rows(member + ".jsonl", self.child_rows(member + ".jsonl", feed, path), scope=path)
 
     def article_revisions(self, path, directory):
         member = directory + "/history.jsonl"
         def events():
-            seen = IdSet()
             try:
                 for event in history(self.api, path + "/activitiesPage", ARTICLE_REVISION_FIELDS,
-                                     ARTICLE_REVISION_CATEGORIES, self.out.note):
-                    eid = identifier(event)
-                    if not seen.add(eid):
-                        continue
+                                     ARTICLE_REVISION_CATEGORIES, self.out.note, on_omission=self.omissions(member)):
                     yield event
                     category = (event.get("category") or {}).get("id")
                     if category not in ARTICLE_REVISION_CATEGORIES or (
@@ -537,7 +612,8 @@ class Export:
             fields, _ = self.catalog.response(template_path)
             def fetch(cid):
                 route = path + "/comments/" + quote(cid, safe="") + "/reactions"
-                feed = pages(self.api, route, fields, self.out.note, compatibility=self.compatibility_for(template_path))
+                feed = pages(self.api, route, fields, self.out.note, compatibility=self.compatibility_for(template_path),
+                             on_omission=self.omissions(directory + "/reactions.jsonl", cid))
                 for reaction in self.child_rows(directory + "/reactions.jsonl#" + segment(cid), feed, route):
                     yield dict(reaction, comment_id=cid)
             if self.pool is None:
@@ -567,7 +643,8 @@ class Export:
                 self.out.rows(directory + "/" + child + ".jsonl", (), scope=path + "/" + child)
                 continue
             handler = {"attachments": binary, "comments": comment, "links": link, "timeTracking": tracker}.get(child)
-            self.read(template + "/" + child, path + "/" + child, directory + "/" + child, handler)
+            self.read(template + "/" + child, path + "/" + child, directory + "/" + child, handler,
+                      expected_comments=row.get("commentsCount") if child == "comments" else None)
         if root in ("issues", "articles"):
             member = directory + "/reactions.jsonl"
             self.out.rows(member, reactions(), scope=path)
@@ -587,7 +664,8 @@ class Export:
             route = template + "/activitiesPage"
             fields, _ = self.catalog.response(route)
             feed = history(self.api, path + "/activitiesPage", fields,
-                           ISSUE_CATEGORIES, self.out.note, compatibility=self.compatibility_for(route))
+                           ISSUE_CATEGORIES, self.out.note, compatibility=self.compatibility_for(route),
+                           on_omission=self.omissions(member, key))
             for event in self.child_rows(member + "#" + segment(key), feed, path):
                 self.events.add(member, {"issue_id": key, "activity": event})
 

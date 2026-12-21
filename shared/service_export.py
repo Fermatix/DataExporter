@@ -608,7 +608,7 @@ class Archive:
         with self.lock:
             self.resources[path] = self.active.pop(path)
 
-    def gap(self, path, *, kind, scope, reason, status=None, retryable=False):
+    def gap(self, path, *, kind, scope, reason, status=None, retryable=False, projection=None):
         """Record a service-specific optional failure, including midway through a stream."""
         with self.lock:
             entry = self.active.get(path) or self.resources.get(path) or dict(scope=scope, kind=kind, count=0)
@@ -617,6 +617,8 @@ class Archive:
                 entry["http_status"] = status
             if retryable:
                 entry["retryable"] = True
+            if projection is not None:
+                entry["projection"] = projection
             if path not in self.active:
                 self.resources[path] = entry
 

@@ -8,8 +8,9 @@ import sqlite3
 import zlib
 from zipfile import ZipFile, BadZipFile
 
-from .export_guard import binary_key, identities, protect_refresh, segment, stamp, tracked
+from .export_guard import FailedSections, binary_key, identities, protect_refresh, segment, stamp, tracked
 from .export_index import IdSet, Index
+from .export_report import read_large_report
 
 
 class _Presence:
@@ -321,17 +322,21 @@ def verify(path, *, previous=None, checkpoint=None, prepared=None, progress=None
             raise ValueError("Duplicate archive member")
         if progress:
             progress.phase("checking ZIP", len(archive.filelist))
-        if prepared is not None and archive.getinfo("report.json").file_size > 8 * 1024 * 1024:
+        large = archive.getinfo("report.json").file_size > 8 * 1024 * 1024
+        if large and prepared is not None:
             # Large reports already have disk-backed indexes in the writer.
             # Check the serialized CRC without materializing another full copy.
             with archive.open("report.json") as stream:
                 while stream.read(256 * 1024):
                     pass
             report = prepared
+        elif large:
+            report = read_large_report(archive, previous is not None)
         else:
             report = json.loads(archive.read("report.json"))
         source, mode = report["source"].lower(), report["mode"]
         retained = IdSet() if previous else None
+        sections = FailedSections(source, report) if previous else None
         retained_batch = []
         links = HistoryLinks(report) if report.get("schema_version", 0) >= 3 else None
         if "selection" in report and archive.comment != stamp(source, mode, report["selection"]):
@@ -362,6 +367,7 @@ def verify(path, *, previous=None, checkpoint=None, prepared=None, progress=None
                     continue
                 totals[name] = 0
                 protected = links and tracked(source, name)
+                group = sections.group(name) if sections else None
                 seen = IdSet() if protected else None
                 legacy_edits = Counter() if name.endswith("/edit_history.jsonl") else None
                 for i, line in enumerate(stream, 1):
@@ -376,6 +382,8 @@ def verify(path, *, previous=None, checkpoint=None, prepared=None, progress=None
                             raise ValueError(f"{name}:{i}: expected an object")
                         del data, line
                         continue
+                    if group:
+                        retained_batch.extend(json.dumps(identity) for identity in sections.identities(group, data))
                     if protected:
                         for identity in identities(source, name, data, mode == "full",
                                                    inventory=report.get("inventory", {}), replacing=previous is not None,
@@ -386,9 +394,9 @@ def verify(path, *, previous=None, checkpoint=None, prepared=None, progress=None
                                     raise ValueError(f"{name}:{i}: duplicate ID {identity}")
                             if retained is not None:
                                 retained_batch.append(key)
-                                if len(retained_batch) == 1024:
-                                    retained.add_many(retained_batch)
-                                    retained_batch.clear()
+                    if len(retained_batch) >= 1024:
+                        retained.add_many(retained_batch)
+                        retained_batch.clear()
                     if links:
                         for target in links.observe(name, data, line):
                             linked = archive.getinfo(target)
@@ -439,7 +447,8 @@ def verify(path, *, previous=None, checkpoint=None, prepared=None, progress=None
             retained.add_many(retained_batch)
             if progress:
                 progress.phase("checking previous IDs")
-            protect_refresh(previous, archive, source, checkpoint, retained=retained, full=mode == "full", report=report)
+            protect_refresh(previous, archive, source, checkpoint, retained=retained, full=mode == "full",
+                            report=report, sections=sections)
         return f"OK: {len(archive.filelist)} members, {records} JSONL rows. Export outcome: {report['outcome']}"
 
 

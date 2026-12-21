@@ -44,7 +44,7 @@ from shared.export_support import DEFAULT_WORKERS, Report, StagedMembers, archiv
 from shared.http_support import (DEFAULT_TIMEOUT, RETRYABLE_STATUSES, AdaptiveLimit, ConnectionPool,
                                  json_response, request_settings)
 from shared.export_stop import active_connection, pause
-from shared.export_run import ItemProgress, checked_pages, export_run, retry_export
+from shared.export_run import ItemProgress, checked_pages, export_run, history_reads, retry_export
 
 
 CSV_FIELDS = (
@@ -201,6 +201,7 @@ class JiraClient:
         self.progress = self.checkpoint = None
         self.service_projects = set()
         self.search_checks = {}
+        self.search_reads = {}
         self.review_sources = {}
         if not token:
             raise ExportError("Не задан токен Jira. Используйте JIRA_TOKEN или введите его при запуске.")
@@ -418,13 +419,22 @@ class JiraClient:
                 return
             start = end
 
+    def _search_page(self, jql, path, payload):
+        if not self.checkpoint or payload["fields"] == ["key"]:
+            return self.request(path, payload)
+        # Associate both offset and ID-window pages with the original query.
+        with history_reads() as keys:
+            page = self.request(path, payload)
+        self.search_reads.setdefault(jql, set()).update(keys)
+        return page
+
     def _issues_by_id(self, jql: str, fields: list[str], expected: int) -> Iterator[dict[str, Any]]:
         base = strip_order_by(jql)
         last = None
         while True:
             condition = f"({base}) AND id > {last}" if last is not None else f"({base})"
             payload = {"jql": f"{condition} ORDER BY id ASC", "fields": fields, "maxResults": self.page_size, "startAt": 0}
-            page = self.request("/rest/api/2/search", payload)
+            page = self._search_page(jql, "/rest/api/2/search", payload)
             batch = page.get("issues")
             if not isinstance(batch, list) or any(not isinstance(issue, dict) for issue in batch):
                 raise ExportError("Ответ Jira не содержит корректного списка issues.")
@@ -485,7 +495,7 @@ class JiraClient:
             else:
                 path = "/rest/api/2/search"
                 payload["startAt"] = start
-            page = self.request(path, payload)
+            page = self._search_page(jql, path, payload)
             batch = page.get("issues")
             if not isinstance(batch, list) or any(not isinstance(issue, dict) for issue in batch):
                 raise ExportError("Ответ Jira не содержит корректного списка issues.")
@@ -782,6 +792,7 @@ def attachment_workers(client, workers):
 def write_archive(client, jql, project, dest, staging, fields, extra_fields, delimiter, full, workers, replacing=False):
     client.network_slots = AdaptiveLimit(workers)
     client.search_checks.clear()
+    client.search_reads.clear()
     report = Report("Jira", full, workers if full or jql is None else 1, jql or "All projects returned by the project API")
     r = report.data
     seen_issues = Index()
@@ -973,6 +984,8 @@ def write_archive(client, jql, project, dest, staging, fields, extra_fields, del
                         "status": "matched" if saved == matched == len(again) else "changed",
                         "saved": saved, "on_recheck": len(again),
                         "only_in_archive": saved - matched, "only_on_recheck": len(again) - matched}
+                    if check["id_recheck"]["status"] == "changed" and client.checkpoint:
+                        client.checkpoint.forget_reads(client.search_reads.get(query, ()))
             with prefetch(recheck, r["search_queries"].items(), workers) as checks:
                 for _ in checks:
                     pass

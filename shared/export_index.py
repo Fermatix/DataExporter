@@ -49,8 +49,35 @@ class Index(MutableMapping):
         self.size = len(self.small)
         self.small.clear()
 
+    @classmethod
+    def from_json(cls, entries):
+        """Bulk-load a large map of already validated JSON values without re-encoding them."""
+        result = cls()
+        result._spill()
+        try:
+            result.size = result.db.executemany("INSERT INTO entries VALUES (?,?)",
+                                                ((key, "j" + raw) for key, raw in entries)).rowcount
+        except sqlite3.IntegrityError as exc:
+            raise ValueError("Duplicate key in report.json") from exc
+        return result
+
     def __len__(self):
         return len(self.small) if self.db is None else self.size
+
+    def insert(self, key, value):
+        """Store only new keys without a separate lookup in the common case."""
+        with self.lock:
+            if self.db is None:
+                before = len(self.small)
+                self.small.setdefault(key, value)
+                added = len(self.small) != before
+                if len(self.small) > self.limit:
+                    self._spill()
+                return added
+            data = "jnull" if value is None else self._encode(value)
+            added = self.db.execute("INSERT OR IGNORE INTO entries VALUES (?,?)", (key, data)).rowcount
+            self.size += added
+            return bool(added)
 
     def __setitem__(self, key, value):
         with self.lock:
@@ -117,17 +144,7 @@ class Index(MutableMapping):
 class IdSet(Index):
     def add(self, key):
         """Insert once and report whether this was a new ID, even after spilling."""
-        with self.lock:
-            if self.db is None:
-                before = len(self.small)
-                self.small[key] = None
-                added = len(self.small) != before
-                if len(self.small) > self.limit:
-                    self._spill()
-                return added
-            added = self.db.execute("INSERT OR IGNORE INTO entries VALUES (?, 'jnull')", (key,)).rowcount
-            self.size += added
-            return bool(added)
+        return self.insert(key, None)
 
     def add_many(self, keys):
         with self.lock:

@@ -10,6 +10,117 @@ from .export_guard import stamp
 EXPORTER_VERSION = "3.0.0"
 
 
+class _ReportReader:
+    """Stream the large maps and arrays emitted by write_json, one entry at a time."""
+    def __init__(self, stream):
+        self.stream = stream
+        self.decoder = json.JSONDecoder()
+        self.data = ""
+        self.pos = 0
+
+    def fill(self):
+        chunk = self.stream.read(64 * 1024)
+        self.data = self.data[self.pos:] + chunk
+        self.pos = 0
+        return bool(chunk)
+
+    def peek(self):
+        while True:
+            while self.pos < len(self.data):
+                char = self.data[self.pos]
+                if char not in " \t\r\n":
+                    return char
+                self.pos += 1
+            if not self.fill():
+                return ""
+
+    def expect(self, char):
+        if self.peek() != char:
+            raise ValueError(f"Invalid report.json: expected {char!r}")
+        self.pos += 1
+
+    def value(self, *, raw=False):
+        self.peek()
+        while True:
+            try:
+                value, end = self.decoder.raw_decode(self.data, self.pos)
+            except json.JSONDecodeError as exc:
+                # Strings, escapes and keywords can straddle block boundaries.
+                if exc.pos < len(self.data) - 8 and not exc.msg.startswith("Unterminated string"):
+                    raise
+                if not self.fill():
+                    raise
+                continue
+            # A number can end at a block boundary or just before a split exponent.
+            if type(value) in (int, float) and (end == len(self.data) or self.data[end] in ".eE"):
+                if self.fill():
+                    continue
+                raise ValueError("Invalid number at end of report.json")
+            if raw:
+                value = self.data[self.pos:end]
+            self.pos = end
+            return value
+
+    def entries(self, opening):
+        """Yield each key (None for arrays); the caller consumes its value."""
+        closing = "}" if opening == "{" else "]"
+        self.expect(opening)
+        if self.peek() != closing:
+            while True:
+                key = None
+                if opening == "{":
+                    if self.peek() != '"':
+                        raise ValueError("Expected object key in report.json")
+                    key = self.value()
+                    self.expect(":")
+                yield key
+                if self.peek() == closing:
+                    break
+                self.expect(",")
+        self.expect(closing)
+
+    def read(self, replacing):
+        report = {}
+        for name in self.entries("{"):
+            if name in ("source", "mode", "schema_version", "selection", "catalogs", "counts", "outcome"):
+                report[name] = self.value()
+            elif name == "resources":
+                report[name] = Index.from_json((key, self.value(raw=True)) for key in self.entries("{"))
+            elif name == "groups" or (name == "inventory" and replacing):
+                report[name] = index = Index()
+                for key in self.entries("{"):
+                    if name == "inventory" and key == "objects" and self.peek() == "[":
+                        self.skip_array()
+                    else:
+                        index[key] = self.value()
+            elif name == "gaps" and replacing:
+                report[name] = gaps = Records()
+                for _ in self.entries("["):
+                    gaps.append(self.value())
+            elif self.peek() == "{":
+                for _ in self.entries("{"):
+                    if self.peek() == "[":
+                        self.skip_array()
+                    else:
+                        self.value()
+            elif self.peek() == "[":
+                self.skip_array()
+            else:
+                self.value()
+        if self.peek():
+            raise ValueError("Extra data after report.json")
+        return report
+
+    def skip_array(self):
+        for _ in self.entries("["):
+            self.value()
+
+
+def read_large_report(archive, replacing):
+    with archive.open("report.json") as raw, TextIOWrapper(raw, encoding="utf-8", newline="") as stream:
+        return _ReportReader(stream).read(replacing)
+
+
 _CORE = {
     "figma": r"teams/[^/]+/folders|folders/[^/]+/(?:children|files)|files/[^/]+/document",
     "confluence": r"(?:spaces-current|spaces-archived|pages|blogposts)|spaces/[^/]+/(?:pages|blogposts)|(?:pages|blogposts)/[^/]+/detail",
@@ -96,7 +207,9 @@ class Gaps(Records):
                 discovery = e["object"] in ("joined_including_archived", "public_channels", "joined_teams", "visible_teams")
                 if e["object"] == "joined_including_archived" and e["scope"] == "site" and fallback:
                     discovery = False
-                self.add(e.get("path") or f"{e['object']}/{e['id']}", e.get("reason") or e["status"], critical=discovery)
+                details = {"profile_id": e["id"]} if e["object"] == "profile" else {}
+                self.add(e.get("path") or f"{e['object']}/{e['id']}", e.get("reason") or e["status"],
+                         critical=discovery, **details)
         elif source == "jira":
             for path, e in inventory.items():
                 if e["status"] != "complete" or e.get("unavailable"):

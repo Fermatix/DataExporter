@@ -297,7 +297,11 @@ def identities(service, path, row, full, *, inventory=None, replacing=True, lega
                 yield from _jira_details(path, row, inventory)
             return
         for item in (row.get("changelog") or {}).get("histories") or ():
-            yield "changelog", str(key), str(item["id"])
+            identity = ("changelog", str(key), str(item["id"]))
+            yield identity
+            if replacing and item.get("items"):
+                # The search preview may retain an ID but omit its actual changes.
+                yield _partial_detail((*identity, "items"), item["items"])
     elif service == "mattermost":
         post = row.get("post_id")
         if leaf == "edit_history":
@@ -357,9 +361,13 @@ def identities(service, path, row, full, *, inventory=None, replacing=True, lega
             identity = (*comment, row["version"]["number"])
             entity = row.get("content") or row["version"].get("comment") or {}
         yield identity
-        if any(isinstance(v, dict) and isinstance(v.get("value"), str)
-               for v in (entity.get("body") or {}).values()):
-            yield (*identity, "body")
+        for fmt, body in (entity.get("body") or {}).items():
+            if isinstance(body, dict) and isinstance(body.get("value"), str):
+                if replacing:
+                    yield (*identity, "body", fmt, hashlib.sha256(body["value"].encode()).hexdigest())
+                else:
+                    yield (*identity, "body")
+                    break
     elif service == "figma":
         if leaf == "document":
             if replacing and isinstance(row.get("document"), dict):
@@ -505,7 +513,93 @@ def _lost_image(old, new, missing):
         counts[key] -= 1
 
 
-def protect_refresh(output, new, service, checkpoint, *, retained=None, full=True, report=None):
+def _filled(value):
+    return value is not None and value != "" and value != [] and value != {}
+
+
+def _field_present(value, path):
+    if not path:
+        return _filled(value)
+    if isinstance(value, list):
+        return any(_field_present(v, path) for v in value)
+    return isinstance(value, dict) and _field_present(value.get(path[0]), path[1:])
+
+
+class FailedSections:
+    """Map a failed subrequest to just the affected records inside a combined JSONL."""
+    def __init__(self, service, report):
+        self.service = service
+        self.members = set()
+        self.fields = Index()
+        self.directory = False
+
+        def watch(member, key, fields):
+            self.members.add(member)
+            index = json.dumps([member, key])
+            self.fields[index] = self.fields.get(index, []) + fields
+
+        for gap in report.get("gaps", ()):
+            path = gap["path"]
+            member, _, suffix = path.partition("#")
+            if service == "youtrack" and suffix.startswith("fields/"):
+                spec = report["resources"][path]["projection"]
+                for key in spec["ids"] or [None]:
+                    watch(member, [spec["owner"], key], spec["fields"])
+            elif path in ("users.jsonl", "users.jsonl#directory") and service in ("mattermost", "youtrack"):
+                if gap.get("profile_id"):
+                    watch(member, str(gap["profile_id"]), ["profile"])
+                else:
+                    self.directory = True
+                    self.members.add(member)
+            elif service == "figma" and member.endswith("/reactions.jsonl") and suffix:
+                watch(member, suffix, ["reaction"])
+            elif service == "trello" and member.endswith("/cards.jsonl") and "/" in suffix:
+                card, field = suffix.split("/", 1)
+                watch("cards.jsonl", card, [field])
+            elif service == "confluence" and member.startswith(("inline-comments/", "footer-comments/")):
+                if suffix in ("detail", "properties", "operations", "likes/users", "likes/count"):
+                    watch("comments.jsonl", member, [suffix])
+
+    def group(self, path):
+        if not self.members:
+            return None
+        # Cards can change boards, replies can move between comment groups.
+        if self.service in ("trello", "confluence"):
+            path = path.rsplit("/", 1)[-1]
+        return path if path in self.members else None
+
+    def identities(self, member, row):
+        def watched(key):
+            return self.fields.get(json.dumps([member, key]), ())
+
+        uid = str(row.get("id"))
+        if member == "users.jsonl" and (self.directory or watched(uid)):
+            for name, value in row.items():
+                if name != "source" and _filled(value):
+                    yield "profile", uid, name
+        if self.service == "youtrack":
+            record = row.get("activity") or row
+            owner = row.get("issue_id") or row.get("comment_id")
+            key = str(record["id"]) if record.get("id") is not None else None
+            for field in watched([owner, key]):
+                if _field_present(record, field.split(".")):
+                    yield "projected field", member, owner, key, field
+        elif self.service == "figma":
+            comment = str(row["comment_id"])
+            if watched(comment):
+                yield _partial_detail(("reaction", member, comment), row)
+        elif self.service in ("trello", "confluence"):
+            key = (segment(uid) if self.service == "trello" else
+                   row["comment_type"] + "/" + segment(row["comment_id"]))
+            for field in watched(key):
+                value = row
+                for part in field.split("/"):
+                    value = value.get(part) if isinstance(value, dict) else None
+                if _filled(value):
+                    yield _partial_detail(("section", key, field), value)
+
+
+def protect_refresh(output, new, service, checkpoint, *, retained=None, full=True, report=None, sections=None):
     if not output.is_file() or service not in _PRIMARY:
         return
     primary = re.compile("|".join(re.escape(s).replace(r"\*", "[^/]+") for s in _PRIMARY[service]))
@@ -543,13 +637,30 @@ def protect_refresh(output, new, service, checkpoint, *, retained=None, full=Tru
                     moved_cards = service == "trello" and path.endswith("/cards.jsonl") and retained is not None
                     if member is None or (not member.file_size and not moved_cards):
                         fail(f"Previously populated collection is now empty: {path}")
-                if retained is not None and tracked(service, path):
+                group = sections.group(path) if sections else None
+                protected = tracked(service, path)
+                if retained is not None and (protected or group):
                     legacy_edits = Counter() if path.endswith("/edit_history.jsonl") else None
                     with old.open(info) as stream:
                         for line in stream:
                             row = json.loads(line)
+                            if group:
+                                for identity in sections.identities(group, row):
+                                    if json.dumps(identity) not in retained:
+                                        kind, *parts = identity
+                                        if kind in ("reaction", "section"):
+                                            parts.pop()  # Internal digest, not a record ID.
+                                        detail = " / ".join(str(p) for p in parts if p is not None and p != path)
+                                        fail(f"Incomplete previously saved {kind} in {path}: {detail}")
+                            if not protected:
+                                continue
                             for identity in identities(service, path, row, full, legacy_edits=legacy_edits):
                                 if json.dumps(identity) not in retained:
+                                    if identity[0] == "changelog" and len(identity) > 3:
+                                        fail(f"Changed or missing changelog items in {path} for issue {identity[1]}, "
+                                             f"event {identity[2]}")
+                                    if service == "confluence" and len(identity) > 3 and identity[3] == "body":
+                                        fail(f"Changed or missing revision body in {path}: {identity[:3]}")
                                     if identity[0] == "current version":
                                         continue
                                     if identity[0] == "current geometry":
