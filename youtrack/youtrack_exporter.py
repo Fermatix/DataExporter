@@ -74,6 +74,65 @@ def objects(value, path):
     return value
 
 
+def _project_fields(fields):
+    """Keep nested selections such as leader(id,name) together when probing."""
+    start = depth = 0
+    for i, char in enumerate(fields):
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        elif char == "," and not depth:
+            yield fields[start:i]
+            start = i + 1
+    yield fields[start:]
+
+
+def _project_metadata(api, path, params, note, member=None):
+    """Retry a failing project or page without changing other projects' fields."""
+    def fetch(fields, target=None):
+        return read_object(api, target, "api/" + path, {**params, "fields": fields})
+
+    fields = params["fields"]
+    try:
+        return fetch(fields, member)
+    except ApiError as exc:
+        if exc.status != 500 or fields == "id":
+            raise
+
+    selections = list(_project_fields(fields))
+
+    def without(omitted):
+        result = fetch(",".join(f for f in selections if f not in omitted), member)
+        names = ", ".join(f.partition("(")[0] for f in omitted)
+        location = path if member else f"{path} at offset {params['$skip']}"
+        note(f"{location}: omitted {names} after HTTP 500")
+        return result
+
+    # Some YouTrack installations fail on startingNumber for every project.
+    if "startingNumber" in selections:
+        try:
+            return without(["startingNumber"])
+        except ApiError as exc:
+            if exc.status != 500:
+                raise
+
+    # A server that cannot return IDs has not established a field-specific error.
+    # Probes must never be recorded as the settings.jsonl member for refresh.
+    fetch("id")
+    failed = []
+    for field in selections:
+        if field == "id":
+            continue
+        try:
+            fetch("id," + field)
+        except ApiError as exc:
+            if exc.status != 500:
+                raise
+            failed.append(field)
+    return without(failed) if failed else fetch(fields, member)
+
+
 @checked_pages(ValueError, KeyError, TypeError)
 def pages(api, path, fields, note):
     skip = 0
@@ -84,16 +143,10 @@ def pages(api, path, fields, note):
             # The default order is "updated desc", so an edit during the export moves rows
             # between pages. Creation order is stable while paging by offset.
             params["query"] = "sort by: created asc"
-        try:
+        if path == PROJECTS:
+            response = _project_metadata(api, path, params, note)
+        else:
             response = api.get("api/" + path, params)
-        except ApiError as exc:
-            # Some projects have no startingNumber, although the schema marks
-            # it as non-null. YouTrack can return 500 for the entire page.
-            if exc.status != 500 or path != PROJECTS or "startingNumber" not in fields.split(","):
-                raise
-            fields = ",".join(k for k in fields.split(",") if k != "startingNumber")
-            response = api.get("api/" + path, {**params, "fields": fields})
-            note(f"{path}: omitted startingNumber from offset {skip} after HTTP 500")
         batch = objects(response, path)
         if not batch:
             return
@@ -228,7 +281,10 @@ class Export:
             elif collection:
                 records = pages(self.api, path, fields, self.out.note)
             else:
-                record = read_object(self.api, member + ".jsonl", "api/" + path, {"fields": fields})
+                if template == PROJECTS + "/{id}":
+                    record = _project_metadata(self.api, path, {"fields": fields}, self.out.note, member + ".jsonl")
+                else:
+                    record = read_object(self.api, member + ".jsonl", "api/" + path, {"fields": fields})
                 if not isinstance(record, dict):
                     raise ValueError(f"Expected an object from {path}")
                 records = (record,)
