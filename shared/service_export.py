@@ -819,7 +819,7 @@ def run_cli(service, export_fn, argv=None, configure=None, prepare=None):
         "youtrack": "Skip attachment downloads, keep metadata and history",
         "figma": "Skip PNGs, fills, thumbnails and historical document bodies",
     }
-    archive_options(parser, quick_help[service])
+    archive_options(parser, quick_help[service], max_workers=12 if service == "youtrack" else DEFAULT_WORKERS)
     if configure:
         configure(parser)
     args = parser.parse_args(argv)

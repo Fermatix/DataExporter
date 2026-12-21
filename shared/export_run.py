@@ -200,6 +200,7 @@ class Download:
         self.path, self.expected, self.progress = path, expected, progress
         self.checkpoint, self.key = checkpoint, key
         self.allow_prior = True
+        self.counted = 0
         self.reset()
 
     def reset(self):
@@ -215,6 +216,7 @@ class Download:
 
     def restore(self, row):
         size, total, etag, source, checksum, complete, revalidate = row
+        self.counted = size
         if (revalidate or not complete) and not (source and etag and _STRONG_ETAG.fullmatch(etag)):
             return False
         if not complete and not 0 < size < total:
@@ -238,6 +240,12 @@ class Download:
         self.offset, self.total, self.etag, self.source = size, total, etag, source
         self.revalidate = bool(revalidate)
         return complete and not revalidate
+
+    def discard_bytes(self):
+        # A full replacement supersedes both cached and in-flight bytes for this key.
+        if self.progress and self.counted:
+            self.progress.adjust_files(-self.counted)
+        self.counted = 0
 
     def save(self, complete=False):
         if self.checkpoint and (complete or (self.etag and self.total and 0 < self.offset < self.total)):
@@ -310,6 +318,7 @@ class Download:
         if not start:
             # A full replacement can use the space held by the obsolete cached body.
             self.path.unlink(missing_ok=True)
+            self.discard_bytes()
         check_space(self.path.parent, (self.total or 0) - start)
         with self.path.open("r+b" if start else "wb") as target:
             target.seek(start)
@@ -324,7 +333,8 @@ class Download:
                     self.sha.update(chunk)
                     self.offset += len(chunk)
                     if self.progress:
-                        self.progress.advance(received=len(chunk))
+                        self.counted += len(chunk)
+                        self.progress.advance(file_bytes=len(chunk))
                     if self.offset - saved >= _SYNC_BYTES:
                         target.flush()
                         self.save()
@@ -395,6 +405,7 @@ def download_file(client, key, target, fetch, expected=None, *, replace=False):
                     check(path, transfer.total)
             except ValueError:
                 path.unlink(missing_ok=True)
+                transfer.discard_bytes()
                 if checkpoint:
                     checkpoint.forget_file(key)
                 if attempt:
@@ -424,8 +435,9 @@ def download_file(client, key, target, fetch, expected=None, *, replace=False):
 
 class Checkpoint:
     """Replay JSON from earlier attempts and verify downloads before reusing them."""
-    def __init__(self, path, prior_path=None):
+    def __init__(self, path, prior_path=None, *, progress=None):
         self.path = path
+        self.progress = progress
         self.lock = Lock()
         self.thread = local()
         self.active_files = {}
@@ -452,6 +464,14 @@ class Checkpoint:
             if "revalidate" not in {row[1] for row in self.db.execute("PRAGMA table_info(files)")}:
                 self.db.execute("ALTER TABLE files ADD COLUMN revalidate INTEGER DEFAULT 0")
             self.db.execute("CREATE TABLE IF NOT EXISTS attempt (started REAL)")
+            # File offsets already survive a restart, including in older checkpoints.
+            # Compressed JSON on disk cannot tell us how many API bytes arrived.
+            self.db.execute("CREATE TABLE IF NOT EXISTS traffic (id INTEGER PRIMARY KEY, api_bytes INTEGER)")
+            if progress:
+                progress.file_bytes = self.db.execute("SELECT COALESCE(SUM(size), 0) FROM files").fetchone()[0]
+                row = self.db.execute("SELECT api_bytes FROM traffic WHERE id=1").fetchone()
+                progress.api_bytes = row[0] if row else 0
+                self.saved_api_bytes = progress.api_bytes
             started = self.db.execute("SELECT started FROM attempt").fetchone()
             now = time.time()
             if not started or not 0 <= now - started[0] < _CACHE_TTL:
@@ -499,7 +519,16 @@ class Checkpoint:
             self.db.execute("INSERT OR REPLACE INTO reads(key,body) VALUES (?,?)", (key, body))
             self.saved += 1
             if self.saved % 32 == 0:
-                self.db.commit()
+                self.commit()
+
+    def commit(self):
+        # Piggyback on checkpoint commits, never write SQLite per network chunk.
+        if self.progress:
+            current = self.progress.api_bytes
+            if current != self.saved_api_bytes:
+                self.db.execute("INSERT OR REPLACE INTO traffic VALUES (1, ?)", (current,))
+                self.saved_api_bytes = current
+        self.db.commit()
 
     def _lookup(self, key):
         if not self.previous:
@@ -514,17 +543,17 @@ class Checkpoint:
             self.invalid = True
             self.db.execute("DELETE FROM reads")
             self.db.execute("UPDATE files SET revalidate=1 WHERE complete=1")
-            self.db.commit()
+            self.commit()
 
     def forget_reads(self, reads):
         with self.lock:
             for table in ("reads", "volatile"):
                 self.db.executemany(f"DELETE FROM {table} WHERE key=?", ((key,) for key in reads))
-            self.db.commit()
+            self.commit()
 
     def replay(self):
         """Rebuild staging from good reads; invalid pages have already been evicted."""
-        self.db.commit()
+        self.commit()
         self._recover_packed()
         self.deferred = Index()
         self.object_tags = Index()
@@ -592,13 +621,13 @@ class Checkpoint:
         with self.lock:
             self.db.execute("INSERT OR REPLACE INTO files "
                             "(key,size,total,etag,source,checksum,complete) VALUES (?,?,?,?,?,?,?)", record)
-            self.db.commit()
+            self.commit()
 
     def forget_file(self, key):
         with self.lock:
             self.db.execute("DELETE FROM files WHERE key=?", (key,))
             self.db.execute("DELETE FROM staged WHERE key=?", (key,))
-            self.db.commit()
+            self.commit()
 
     def _open_prior(self):
         """Called under the checkpoint lock, at most once and only for binary requests."""
@@ -757,11 +786,12 @@ def _run_state(client, service, output, scope):
     if path.is_symlink() or (os.name == "posix" and path.stat().st_mode & 0o077):
         raise ValueError(f"Expected a private checkpoint directory: {path}")
     try:
-        checkpoint = Checkpoint(path, prior_path=output)
+        progress = Progress(service)
+        checkpoint = Checkpoint(path, prior_path=output, progress=progress)
         client.checkpoint = checkpoint
-        client.progress = Progress(service)
+        client.progress = progress
         if checkpoint.has_data():
-            print(f"Resuming {service} from {path}.", file=sys.stderr)
+            print(f"Resuming {service} from {path}. Downloaded: {downloaded(progress.total_bytes)}", file=sys.stderr)
         complete = False
         try:
             yield
@@ -772,7 +802,7 @@ def _run_state(client, service, output, scope):
             try:
                 keep = not complete and checkpoint.has_data()
                 if keep:
-                    checkpoint.db.commit()
+                    checkpoint.commit()
             finally:
                 checkpoint.close_archive()
                 checkpoint.db.close()
@@ -822,7 +852,7 @@ class ItemProgress:
         lines.append(f"{unit.capitalize()}: {done}/{total if total is not None else '?'}")
         if total:
             lines[-1] += f" ({done / total:.2%})"
-        size = f"Downloaded: {downloaded(progress.bytes)}"
+        size = f"Downloaded: {downloaded(progress.total_bytes)}"
         if status or done == total:
             lines.append(size)
             if status:
@@ -848,8 +878,17 @@ class Progress:
         self.last = time.monotonic()
         self.tty = sys.stderr.isatty()
         self.lines = 1
-        self.bytes = 0
+        self.bytes = 0  # Network traffic in this process only.
+        self.api_bytes = self.file_bytes = 0
         self.phase("reading")
+
+    @property
+    def total_bytes(self):
+        return self.api_bytes + self.file_bytes
+
+    def adjust_files(self, delta):
+        with self.lock:
+            self.file_bytes += delta
 
     def phase(self, label, total=None, *, render=None):
         with self.lock:
@@ -864,10 +903,12 @@ class Progress:
     def items(self, unit, total=None, *, context=None):
         self.phase(unit, total, render=ItemProgress(unit, context))
 
-    def advance(self, objects=0, received=0, steps=0, discovered=0, *, count=None, total=None, force=False):
+    def advance(self, objects=0, received=0, steps=0, discovered=0, *, file_bytes=0, count=None, total=None, force=False):
         with self.lock:
             self.objects += objects
-            self.bytes += received
+            self.bytes += received + file_bytes
+            self.api_bytes += received
+            self.file_bytes += file_bytes
             self.done += steps
             if count:
                 self.counts[count] += 1
@@ -886,7 +927,7 @@ class Progress:
             return
         if final is not None:
             hits, continued = final
-            text = f"{self.service} | Downloaded: {downloaded(self.bytes)} | {hits} reads reused"
+            text = f"{self.service} | Downloaded: {downloaded(self.total_bytes)} | {hits} reads reused"
             if continued:
                 text += f", {continued / 1e6:.2f} MB resumed"
             self._write(text, final=True)
@@ -901,7 +942,7 @@ class Progress:
             text += f" ETA {minutes // 60}:{minutes % 60:02}:{seconds:02}"
         if self.objects:
             text += f" | Rows: {self.objects} ({self.objects / elapsed:.1f}/s)"
-        self._write(f"{text} | Downloaded: {self.bytes / 1e9:.3f} GB")
+        self._write(f"{text} | Downloaded: {self.total_bytes / 1e9:.3f} GB")
 
     def _write(self, text, final=False):
         if self.tty:

@@ -124,12 +124,13 @@ def worker_count(value):
     return count
 
 
-def archive_options(parser, quick_help):
+def archive_options(parser, quick_help, *, max_workers=DEFAULT_WORKERS):
     parser.add_argument("--preflight", action="store_true", help="Probe read access and sample sizes without writing a ZIP")
     parser.add_argument("--quick", action="store_true", help=quick_help + " (default: full export)")
     parser.add_argument("--output", type=Path, help="ZIP path (default directory: EXPORT_DIR or exports/)")
-    parser.add_argument("--workers", type=worker_count, default=DEFAULT_WORKERS,
-                        help="Maximum concurrent requests (1–8; default: %(default)s)")
+    parser.add_argument("--workers", type=int, choices=range(1, max_workers + 1),
+                        metavar="WORKERS", default=DEFAULT_WORKERS,
+                        help=f"Maximum concurrent requests (1–{max_workers}; default: %(default)s)")
     parser.add_argument("--overwrite", action="store_true", help="Replace the existing ZIP on success")
 
 

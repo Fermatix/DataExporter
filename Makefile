@@ -22,7 +22,7 @@ help:
 	@echo "make verify ARCHIVE=exports/jira.zip   Offline ZIP and JSONL check"
 	@echo "  QUICK=1      Skip file downloads; see README for each service"
 	@echo "  PROJECT=KEY  Jira: export one project"
-	@echo "  WORKERS=1..8 Maximum concurrent requests (default 8)"
+	@echo "  WORKERS=N    Maximum concurrent requests (1..12 for YouTrack, 1..8 otherwise; default 8)"
 	@echo "  EXPORT_DIR   Output directory (default exports/)"
 	@echo "  Network:     EXPORT_TIMEOUT (seconds, default 600), EXPORT_RETRIES (0..20)"
 	@echo "Repeat the same command after interruption to resume."

@@ -4,6 +4,7 @@ From the [repository root](../README.md):
 
 ```sh
 make youtrack            # Issues and knowledge base → exports/youtrack.zip
+make youtrack WORKERS=12 # Up to 12 concurrent requests (default: 8)
 make youtrack QUICK=1    # Keep history, skip attachment downloads
 make youtrack REFRESH=1  # Update the existing ZIP
 ```

@@ -627,7 +627,7 @@ def export_fn(api, out, args):
 
         if progress:
             progress.phase("projects", render=lambda p, now:
-                           f"Projects: {p.done}/?\nDownloaded: {downloaded(p.bytes)}")
+                           f"Projects: {p.done}/?\nDownloaded: {downloaded(p.total_bytes)}")
         for root in ROOTS:
             # Only the producer submits child jobs. Leaf directories share the
             # same bounded queue as details and never wait for another worker.
