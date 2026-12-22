@@ -129,6 +129,11 @@ def _read_fields(api, path, fields, params, note, member=None, *, activity_page=
         # A resume checkpoint is keyed by the exact URL, including parameter order.
         return read_object(api, target, "api/" + path, {"fields": projection, **params})
 
+    # Older checkpoints already have the full child pages, without optional
+    # nested ID hints. Replay those pages and walk their children as usual.
+    if (hints and path.startswith("issues/") and hasattr(type(api), "has_cached_page")
+            and api.has_cached_page("api/" + path, {"fields": fields, **params})):
+        hints = None
     if hints:
         names = tuple(hints)
         try:
@@ -250,6 +255,7 @@ def _incomplete_child(path, row):
 def pages(api, path, fields, note, *, compatibility=None, hints=None, on_omission=None, reads=None):
     skip = 0
     seen = IdSet()
+    first_permissions = None
     check_content = path.endswith(("/comments", "/attachments")) and getattr(api, "checkpoint", None)
     while True:
         params = {"$top": 100, "$skip": skip}
@@ -269,11 +275,21 @@ def pages(api, path, fields, note, *, compatibility=None, hints=None, on_omissio
             api.checkpoint.forget_reads(page_reads)
         if not batch:
             return
+        # Some YouTrack versions advertise paging for permissions but return
+        # the entire directory even for a one-row request past its end.
+        if path == "permissions":
+            if not skip and 1 < len(batch) < params["$top"]:
+                first_permissions = batch
+            elif (skip == len(batch) == len(seen) and batch == first_permissions
+                  and _read_fields(api, path, fields, {"$top": 1, "$skip": skip + 1}, note,
+                                   compatibility=compatibility) == batch):
+                note(f"permissions: server ignored $skip and $top; kept {skip} unique permissions once")
+                return
         fresh = 0
         for row in batch:
             # Reject unusable IDs inside the tracked page read, before the
             # caller consumes the row and loses its checkpoint association.
-            key = identifier(row) if path in CHILDREN or (
+            key = identifier(row) if path in CHILDREN or path == "permissions" or (
                 path.startswith(PROJECTS + "/") and path.endswith(("/issues", "/articles"))
             ) else row.get("id")
             if key is not None and not seen.add(key):
@@ -363,6 +379,21 @@ def download_source(base_url, url):
     if not path or path.startswith("/") or any(p in {".", ".."} for p in unquote(path).split("/")):
         raise ValueError("Invalid attachment path")
     return False, path + ("?" + src.query if src.query else "")
+
+
+def attachment_version(record, source):
+    """Only the local, original file can be identified independently of its signature."""
+    updated, size = record.get("updated"), record.get("size")
+    if type(updated) is not int or updated <= 0 or type(size) is not int or size < 0:
+        return None
+    parts = urlsplit(source)
+    if parts.path != "api/files/" + quote(identifier(record), safe="") or parts.scheme or parts.netloc:
+        return None
+    params = parts.query.split("&")
+    if (len(params) == 2 and f"updated={updated}" in params
+            and any(p.startswith("sign=") and p[5:] for p in params)):
+        return updated, size
+    return None
 
 
 class Export:
@@ -582,8 +613,9 @@ class Export:
 
         def fetch(target):
             download = self.api.external_download if external else self.api.download
+            version = None if external else attachment_version(record, source)
             try:
-                return checked_download(lambda dest: download(source, dest), target, validate)
+                return checked_download(lambda dest: download(source, dest), target, validate, version=version)
             except (ConnectionError, TimeoutError, IncompleteRead) as exc:
                 raise InvalidDownload(f"Interrupted attachment: {type(exc).__name__}") from exc
             except InvalidDownload:
@@ -636,13 +668,13 @@ class Export:
                 pending.remove(key)
 
         with checkpoint.live() if checkpoint else nullcontext():
-            for item in metadata(path + "/attachments", "id,url,size"):
+            for item in metadata(path + "/attachments", "id,url,size,updated"):
                 recover(item)
                 if not pending:
                     return
             pending.intersection_update(comment_files)
             if pending:
-                for comment in metadata(path + "/comments", "id,attachments(id,url,size)"):
+                for comment in metadata(path + "/comments", "id,attachments(id,url,size,updated)"):
                     if not isinstance(comment.get("id"), str) or not isinstance(comment.get("attachments"), list):
                         continue
                     for item in comment["attachments"]:
@@ -838,13 +870,46 @@ class IssueProgress(ItemProgress):
         super().__init__("issues", projects)
         self.known = known
         self.listing = None
+        self.remaining = "remaining collections"
+        self.cached = IdSet()
+        self.checkpoint = None
+        self.rebuilding = False
+
+    def find_cached(self, export):
+        # A cached last child is evidence of previous work, not permission to
+        # skip an issue. Earlier runs did not persist assembled rows or history.
+        api = export.api
+        checkpoint = getattr(api, "checkpoint", None)
+        route = "issues/{id}/vcsChanges"
+        if not checkpoint or not checkpoint.previous or not export.available(route):
+            return
+        self.checkpoint = checkpoint
+        params = {"fields": export.catalog.response(route)[0], "$top": 100, "$skip": 0}
+        for key in export.membership["issues"]:
+            if api.has_cached_page("api/issues/" + quote(key, safe="") + "/vcsChanges", params):
+                self.cached.add(key)
+        self.rebuilding = bool(self.cached)
 
     def __call__(self, progress, now):
         listing = self.listing
         known = self.known if listing is None else listing["status"] == "read"
         finished = listing is not None and progress.done >= listing["count"]
-        return self.format(progress, now, progress.total if known else None,
-                           "Reading remaining collections" if finished else None)
+        previous = len(self.cached)
+        if self.rebuilding and progress.counts["rebuilt"] < previous and not finished:
+            text = (f"{self.context}\nCached issues: {previous}/{progress.total if known else '?'}"
+                    f"\nRebuilt: {progress.counts['rebuilt']}/{previous}"
+                    f"\nDownloaded: {downloaded(progress.total_bytes)}")
+        else:
+            if self.rebuilding:
+                # Set a fresh baseline so replay never inflates the network rate.
+                self.samples.append((now, progress.done))
+                self.rebuilding = False
+            text = self.format(progress, now, progress.total if known else None,
+                               f"Reading {self.remaining} | ZIP pending" if finished else None)
+        if self.checkpoint and self.checkpoint.reused_files:
+            text += (f"\nFiles reused: {self.checkpoint.reused_files} "
+                     f"({downloaded(self.checkpoint.reused_file_bytes)})")
+        return text
 
 
 def export_fn(api, out, args):
@@ -899,7 +964,8 @@ def export_fn(api, out, args):
         def details(root, row):
             export.details(root, row)
             if progress and root in (PROJECTS, "issues"):
-                progress.advance(steps=1)
+                rebuilt = root == "issues" and identifier(row) in issues.cached
+                progress.advance(steps=1, count="rebuilt" if rebuilt else None)
 
         def collection(root):
             def visit(row):
@@ -915,6 +981,8 @@ def export_fn(api, out, args):
         for root in ROOTS:
             # Only the producer submits child jobs. Leaf directories share the
             # same bounded queue as details and never wait for another worker.
+            if progress and root not in (PROJECTS, "issues"):
+                issues.remaining = root
             if root in CHILDREN:
                 collection(root)
             else:
@@ -931,15 +999,22 @@ def export_fn(api, out, args):
                     total = len(export.membership["issues"])
                     known = complete and export.issue_index_complete and total > 0
                     issues = IssueProgress(f"Projects: {progress.done}/{count}", known)
+                    issues.find_cached(export)
                     progress.phase("issues", total, render=issues)
                     progress.advance(force=True)
             elif root == "issues" and progress:
                 # The last workers can still be reading details while articles start.
                 issues.listing = out.resources["issues.jsonl"]
+        if progress:
+            issues.remaining = "article activity"
         export.activities("activitiesPage", "activitiesPage", "articles/activities", ARTICLE_CATEGORIES)
         # The site-wide cursor can include events for issues missed by the per-issue traversal.
         if not args.quick:
+            if progress:
+                issues.remaining = "issue activity"
             export.activities("activitiesPage", "activitiesPage", "issues/activities", ISSUE_CATEGORIES)
+        if progress:
+            issues.remaining = "remaining collections"
         for future in pending:
             future.result()
         if progress:

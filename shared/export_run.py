@@ -42,6 +42,7 @@ _SYNC_BYTES = 16 * 1024 * 1024
 
 
 _validation = ContextVar("download_validation", default=None)
+_file_version = ContextVar("download_version", default=None)
 _prefix_check = ContextVar("download_prefix_check", default=None)
 PREFIX_BYTES = 4096
 _archive_only = ContextVar("archive_only", default=False)
@@ -91,7 +92,7 @@ def validate_download(check):
     return scoped(_validation, check)
 
 
-def checked_download(fetch, target, validate):
+def checked_download(fetch, target, validate, *, version=None):
     """Validate before caching, or here when an alternate client writes the file directly."""
     checked = False
 
@@ -100,7 +101,7 @@ def checked_download(fetch, target, validate):
         validate(path, size)
         checked = True
 
-    with validate_download(check):
+    with validate_download(check), scoped(_file_version, version):
         size = fetch(target)
     if not checked:
         validate(target, size)
@@ -438,14 +439,16 @@ def download_file(client, key, target, fetch, expected=None, *, replace=False, u
     if not replace and os.path.lexists(target):
         raise FileExistsError(target)
     checkpoint = client.checkpoint
-    key = download_key(key)
+    exact = key = download_key(key)
     request = None
     asset = _asset.get()
     if asset and url and _SIGNED_LINK.search(url.encode()):
-        # A new URL invalidates the fast cache hit, but not the verified bytes.
-        # Older checkpoints used only the exact request key; finish those in place.
+        # A service may confirm the version independently of an expiring signature.
+        # Without that evidence a changed URL still requires HTTP validation.
         if not checkpoint or not (checkpoint.path / key).is_file():
             request, key = key, download_key(("asset", asset))
+            if (version := _file_version.get()) is not None:
+                request = download_key(("asset-version", asset, version))
     with ExitStack() as stack:
         if checkpoint:
             stack.enter_context(checkpoint.file_lock(key))
@@ -455,6 +458,11 @@ def download_file(client, key, target, fetch, expected=None, *, replace=False, u
             path = Path(tmp) / "download"
         transfer = Download(path, expected, client.progress, checkpoint, key, request)
         row = checkpoint.file_row(key) if checkpoint else None
+        # Upgrade an older asset record only on an exact URL match. Persist
+        # the new fingerprint after both SHA-256 and service validation pass.
+        upgrade = row and request and request != exact and row[-1] == exact
+        if upgrade:
+            row = (*row[:-1], request)
         cached = row and transfer.restore(row)
         for attempt in range(2):
             if not cached:
@@ -494,7 +502,9 @@ def download_file(client, key, target, fetch, expected=None, *, replace=False, u
             if cached:
                 with checkpoint.lock:
                     checkpoint.hits += 1
-            else:
+                    checkpoint.reused_files += 1
+                    checkpoint.reused_file_bytes += transfer.total
+            if not cached or upgrade:
                 transfer.save(complete=True)
             break
         if replace and not checkpoint:
@@ -518,6 +528,7 @@ class Checkpoint:
         self.active_files = WeakValueDictionary()
         self.object_tags = Index()
         self.hits = self.resumed_bytes = 0
+        self.reused_files = self.reused_file_bytes = 0
         self.saved = 0
         self.invalid = False
         self.prior = None
@@ -617,6 +628,14 @@ class Checkpoint:
             return self.db.execute("SELECT body FROM reads WHERE key=? AND rowid<=?",
                                    (key, self.previous)).fetchone()
 
+    def has_json(self, key):
+        """Check for a replayable request without loading a potentially large response."""
+        if not self.previous or getattr(self.thread, "verifying", False):
+            return False
+        with self.lock:
+            return self.db.execute("SELECT 1 FROM reads WHERE key=? AND rowid<=?",
+                                   (_digest(["json", key]), self.previous)).fetchone() is not None
+
     def discard_json(self):
         """An inconsistent search invalidates the discovery pages and dependent details."""
         with self.lock:
@@ -636,6 +655,7 @@ class Checkpoint:
         """Rebuild staging from good reads; invalid pages have already been evicted."""
         self.commit()
         self._recover_packed()
+        self.reused_files = self.reused_file_bytes = 0
         self.deferred = Index()
         self.object_tags = Index()
         self.previous = self.db.execute("SELECT IFNULL(MAX(rowid),0) FROM reads").fetchone()[0]

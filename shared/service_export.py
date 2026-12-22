@@ -473,6 +473,9 @@ class Api:
             checkpoint.accept_object(member, request, validator.get("etag"), raw)
         return value, raw
 
+    def has_cached_page(self, path, params):
+        return bool(self.checkpoint and self.checkpoint.has_json((self._local(path, params), None)))
+
     def get(self, path, params=None, *, headers=None, member=None):
         url = self._local(path, params)
         def read():
