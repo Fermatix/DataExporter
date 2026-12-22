@@ -152,6 +152,7 @@ class ReadPlan:
     objects: dict[str, str]
     projections: dict[str, str]
     supplemental: dict[str, tuple[str, bool]] = field(default_factory=dict)
+    unsupported_group_fields: dict[str, list[str]] = field(default_factory=dict)
 
     @classmethod
     def from_openapi(cls, schema, templates):
@@ -170,6 +171,13 @@ class ReadPlan:
             plan.projections[name] = catalog.fields(name)
         if not plan.collections.get("issues") or not plan.projections[plan.collections["issues"]]:
             raise ValueError("Missing YouTrack issues collection or fields")
+        # /groups lists several subtypes under one set of routes. Only skip
+        # known inapplicable relations when the server's own schema agrees.
+        variants = catalog.types.get("UserGroup", {}).get("discriminator", {}).get("mapping", {})
+        for kind in ("ProjectTeam", "AllUsersGroup", "RegisteredUsersGroup"):
+            if kind in variants and kind in catalog.types:
+                children = ("subGroups",) if kind == "ProjectTeam" else ("subGroups", "ownUsers")
+                plan.unsupported_group_fields[kind] = [k for k in children if k not in catalog.properties(kind)]
         return plan
 
     @classmethod

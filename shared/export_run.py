@@ -854,7 +854,10 @@ class Checkpoint:
             return
         self.incomplete = True
         partial = publish_partial(candidate, output)
-        raise RuntimeError(f"Incomplete core data. Partial archive: {partial}. See report.txt for gaps.")
+        gaps = report["gaps"]
+        count = sum(1 for gap in gaps if gap.get("critical"))
+        raise RuntimeError(f"Incomplete core data ({count} critical). First: {gaps.blocker}. "
+                           f"Partial archive: {partial}. See report.txt for gaps.")
 
     def summary(self):
         return (f"Reused {self.hits} completed reads; continued downloads from "

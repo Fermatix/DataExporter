@@ -81,6 +81,27 @@ ARTICLE_REVISION_FIELDS = "id,timestamp,author(id,login,name),category(id),field
 ARTICLE_CATEGORIES = ("ArticleCommentAttachmentsCategory", "ArticleTagsCategory")
 
 
+def _blank_article(detail):
+    # YouTrack represents a blank body as an explicit null. A reduced projection
+    # or a missing key in the individual response cannot confirm a blank article.
+    return ("content" in detail and detail["content"] is None
+            and isinstance(detail.get("summary"), str) and bool(detail["summary"].strip())
+            and type(detail.get("updated")) is int)
+
+
+def _revision_readable(event, category):
+    if category == "ArticleCreatedCategory":
+        return True
+    if category not in ARTICLE_REVISION_CATEGORIES or "added" not in event or "removed" not in event:
+        return False
+    added, removed = event["added"], event["removed"]
+    if category == "ArticleDescriptionCategory" and (added is None or removed is None):
+        # First text added to a blank page, or all text removed. Two nulls
+        # provide no readable side of the edit, so keep that warning.
+        return isinstance(added, str) or isinstance(removed, str)
+    return isinstance(added, str) and isinstance(removed, str)
+
+
 def identifier(row):
     value = row.get("id")
     if not isinstance(value, str) or not value or value in {".", ".."}:
@@ -404,6 +425,7 @@ class Export:
         self.hints = {route: list(names) for route, names in EMPTY_HINTS.items()}
         self.pool = None
         self.membership = {"issues": Index(), "articles": Index()}
+        self.blank_articles = Index()
         self.projects = IdSet()
         self.issue_index_complete = True
         self.events = None
@@ -443,7 +465,9 @@ class Export:
                     row = _read_fields(self.api, path, fields, {}, self.out.note, compatibility=self.compatibility,
                                        on_omission=self.omissions(root + ".jsonl"))
                 valid = isinstance(row, dict) and row.get("id") == key
-                if reads and (not valid or root == "articles" and not isinstance(row.get("content"), str)):
+                if valid and root == "articles" and _blank_article(row):
+                    self.blank_articles[key] = list(reads)
+                elif reads and (not valid or root == "articles" and not isinstance(row.get("content"), str)):
                     self.api.checkpoint.forget_reads(reads)
                 if not valid:
                     self.out.gap(member, kind="jsonl", scope=route, reason="Missing or mismatched object ID")
@@ -487,23 +511,31 @@ class Export:
         """Recover missing IDs locally; never restart the whole export for a stale count."""
         seen = IdSet()
         missing = set(required)
+        saved_live = 0
         for _ in range(2):
-            received = 0
+            received = read_live = 0
             reads = set()
             for item in fetch(reads):
                 received += 1
                 key = identifier(item)
                 missing.discard(key)
+                # commentsCount excludes deleted comments. Keep their rows and
+                # IDs in the archive and still require all parent-listed IDs.
+                live = item.get("deleted") is not True
+                read_live += live
                 if seen.add(key):
+                    saved_live += live
                     yield item
-            if not missing and (expected is None or received == len(seen) == expected):
+            counts_match = received == len(seen) and read_live == saved_live == expected
+            if not missing and (expected is None or counts_match):
                 return
             if reads:
                 self.api.checkpoint.forget_reads(reads)
-            if not missing and expected is not None and len(seen) > expected:
+            if not missing and expected is not None and saved_live > expected:
                 break
         reason = (f"Missing {len(missing)} IDs listed by parent, including {min(missing)}" if missing else
-                  f"commentsCount mismatch: expected {expected}, last read {received}, saved {len(seen)}")
+                  f"commentsCount mismatch: expected {expected}, last read {read_live}, saved {saved_live} "
+                  f"(excluding {len(seen) - saved_live} deleted)")
         self.out.gap(member, kind="jsonl", scope=path, reason=reason)
 
     def read(self, template, path, member, visit=None, *, expected_comments=None, required_ids=()):
@@ -566,16 +598,17 @@ class Export:
 
     def article_revisions(self, path, directory):
         member = directory + "/history.jsonl"
+        last_has_text = False
         def events():
+            nonlocal last_has_text
             try:
                 for event in history(self.api, path + "/activitiesPage", ARTICLE_REVISION_FIELDS,
                                      ARTICLE_REVISION_CATEGORIES, self.out.note, on_omission=self.omissions(member)):
                     yield event
                     category = (event.get("category") or {}).get("id")
-                    if category not in ARTICLE_REVISION_CATEGORIES or (
-                        category != "ArticleCreatedCategory" and
-                        not all(isinstance(event.get(k), str) for k in ("added", "removed"))
-                    ):
+                    if category == "ArticleDescriptionCategory" and "added" in event:
+                        last_has_text = bool(event["added"])
+                    if not _revision_readable(event, category):
                         self.out.gap(member, kind="jsonl", scope=path,
                                      reason="An event lacks the requested category or readable revision text")
             except ApiError as exc:
@@ -588,8 +621,33 @@ class Export:
                              reason=f"Interrupted article history: {type(exc).__name__}")
             except ValueError as exc:
                 self.out.gap(member, kind="jsonl", scope=path, reason=str(exc))
-        with self.out.history(member):
+        with self.out.history(member) as reads:
             self.out.rows(member, events(), scope=path)
+        return last_has_text, reads
+
+    def article_observation(self, path, directory, row):
+        last_has_text, history_keys = self.article_revisions(path, directory)
+        member = directory + "/observation.jsonl"
+        content = row.get("content")
+        observation = {k: row[k] for k in ("id", "idReadable", "summary", "content", "created",
+                                            "updated", "updatedBy", "project") if k in row}
+        observation.update(observed_in_run_started_utc=self.out.started,
+                           history_kind="export_observation",
+                           content_sha256=(hashlib.sha256(content.encode("utf-8")).hexdigest()
+                                           if isinstance(content, str) else None))
+        self.out.record(member, observation, scope=path)
+        if isinstance(content, str):
+            return
+        detail_keys = self.blank_articles.get(row["id"])
+        if detail_keys is None:
+            reason = "Article returned without readable text after individual lookup"
+        elif last_has_text:
+            reason = "Blank article contradicts the last recorded body edit"
+            if history_keys or detail_keys:
+                self.api.checkpoint.forget_reads(history_keys.union(detail_keys))
+        else:
+            return
+        self.out.gap(member, kind="jsonl", scope=path, reason=reason)
 
     def attachment(self, record, directory, saved, no_url, attempted=None):
         key = identifier(record)
@@ -710,18 +768,7 @@ class Export:
                 pass
             return
         if root == "articles":
-            self.article_revisions(path, directory)
-            content = row.get("content")
-            observation = {k: row[k] for k in ("id", "idReadable", "summary", "content", "created",
-                                                "updated", "updatedBy", "project") if k in row}
-            observation.update(observed_in_run_started_utc=self.out.started,
-                               history_kind="export_observation",
-                               content_sha256=(hashlib.sha256(content.encode("utf-8")).hexdigest()
-                                               if isinstance(content, str) else None))
-            self.out.record(directory + "/observation.jsonl", observation, scope=path)
-            if not isinstance(content, str):
-                self.out.gap(directory + "/observation.jsonl", kind="jsonl", scope=path,
-                             reason="Article returned without readable text after individual lookup")
+            self.article_observation(path, directory, row)
 
         failed_links, comment_files = {}, {}
         def binary(item, comment_id=None):
@@ -787,7 +834,12 @@ class Export:
             elif getattr(item, "child_ids", None):
                 child_ids["timeTracking/workItems"] = item.child_ids.get("workItems", ())
 
+        unsupported = ()
+        if root == "groups":
+            unsupported = getattr(self.catalog, "unsupported_group_fields", {}).get(row.get("$type"), ())
         for child in CHILDREN[root]:
+            if child in unsupported and child not in row:
+                continue
             if child in empty:
                 # Preserve the same empty member, scope, counts and coverage.
                 self.out.rows(directory + "/" + child + ".jsonl", (), scope=path + "/" + child)
