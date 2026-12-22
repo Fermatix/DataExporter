@@ -696,9 +696,12 @@ class Export:
             if not self.quick:
                 self.attachment(item, directory, saved, no_url, attempted)
                 ident = item["id"]
-                if ident not in saved and ident in attempted and _SIGNED_LINK.search((item.get("url") or "").encode()):
+                if ident not in saved and ident in attempted:
                     entry = self.out.resources[attempted[ident][0]]
-                    if entry.get("http_status") in (403, 404, 410, *CHILD_ERRORS):
+                    # A 200 with a rejected body can also need a fresh URL.
+                    # The normal retry pass would replay the same metadata.
+                    if entry.get("retryable") or (entry.get("http_status") in (403, 404, 410, *CHILD_ERRORS)
+                                                  and _SIGNED_LINK.search((item.get("url") or "").encode())):
                         if failed_links.get(ident) is None:
                             failed_links[ident] = item.get("size")
                         if comment_id:
